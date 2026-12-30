@@ -15,12 +15,17 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
 import urllib.parse
 import urllib.request
 
-from ..v2.store import strict_json_dumps
+from ..v2.artifacts import ArtifactStore
+from ..v2.budgets import BudgetLedger
+from ..v2.compute import ComputeEngine
+from ..v2.gpu_allocator import GpuAllocator
+from ..v2.store import open_store, strict_json_dumps, strict_json_loads
 from .evidence import fold, scan_all_events
 from .session import CLASH_HTTP_PROXY, ResearchSession
 
@@ -164,6 +169,8 @@ class ResearchAgentLoop:
                 messages.append(dict(ev["payload"]["message"]))
                 for deid in ev["payload"].get("delivered_event_ids") or ():
                     delivered_ids.add(int(deid))
+            # Ack any outbox entries already persisted into agent.message before a crash (prevents stranded outbox!)
+            self._ack_delivered_outbox(seat_id, delivered_ids)
             # Crash-resume repair: if last stored turn is an assistant message with unresolved tool_calls,
             # recover matching job/idempotency output OR synthesize a tool reply so LLM API NEVER returns 400!
             self._repair_dangling_tool_calls(seat_id, messages, blind=blind)
@@ -213,18 +220,12 @@ class ResearchAgentLoop:
                 parsed_a = {}
             tc_op = str(parsed_a.get("op_id") or f"tc:{seat_id}:{tcid}")
             recovered: dict[str, Any] = {"status": "not_executed_before_interruption", "tool": tname}
-            # Match durable job/idempotency STRICTLY by per-tool-call op_id (never cross-attribute job A to unexecuted call B!)
+            # Match durable job/idempotency STRICTLY by exact per-tool-call op_id (never cross-attribute unrelated jobs!)
             if not blind and tname == "gx_run":
                 row = self.session.store.conn.execute(
                     "SELECT job_id, status, completion_ref FROM jobs WHERE run_id=? AND op_id=? LIMIT 1",
                     (self.session.run_id, tc_op),
                 ).fetchone()
-                if row is None and len(messages[asst_idx].get("tool_calls") or ()) == 1:
-                    # Fallback for legacy runs created before deterministic tc op_id ONLY when turn had a single gx_run call
-                    row = self.session.store.conn.execute(
-                        "SELECT job_id, status, completion_ref FROM jobs WHERE run_id=? ORDER BY rowid DESC LIMIT 1",
-                        (self.session.run_id,),
-                    ).fetchone()
                 if row is not None:
                     recovered["status"] = "recovered_after_interruption"
                     recovered["job_id"] = row["job_id"]
@@ -234,6 +235,17 @@ class ResearchAgentLoop:
                         recovered["completion_ref"] = row["completion_ref"]
                         recovered["scientific_verdict"] = comp.get("scientific_verdict")
                         recovered["outputs"] = {k: v.get("artifact_ref") for k, v in (comp.get("outputs") or {}).items() if isinstance(v, Mapping)}
+                else:
+                    idem_row = self.session.store.conn.execute(
+                        "SELECT response_json FROM idempotency WHERE run_id=? AND op_id=? AND response_json IS NOT NULL LIMIT 1",
+                        (self.session.run_id, tc_op),
+                    ).fetchone()
+                    if idem_row is not None:
+                        try:
+                            saved = strict_json_loads(idem_row["response_json"], require_object=True)
+                            recovered = {**saved, "job_status": saved.get("status"), "status": "recovered_after_interruption"}
+                        except Exception:
+                            pass
             tmsg = {"role": "tool", "tool_call_id": tcid, "name": tname, "content": strict_json_dumps(recovered)}
             self._append_msg(seat_id, tmsg)
             messages.append(tmsg)
@@ -277,6 +289,10 @@ class ResearchAgentLoop:
                         pass
                 notes.append(f"[Job finished]: job_id={p.get('job_id')} status={p.get('status')} verdict={p.get('scientific_verdict')}{out_summary}")
                 new_eids.append(eid)
+            elif k == "subagent.completed" and p.get("parent") == seat_id:
+                tail = str(p.get("output_tail") or p.get("error") or p.get("stderr_tail") or "")[-500:]
+                notes.append(f"[Subagent finished]: seat_id={p.get('seat_id')} status={p.get('status')} rc={p.get('returncode')} tail={tail}")
+                new_eids.append(eid)
         return notes, new_eids
 
     def _ack_delivered_outbox(self, seat_id: str, delivered_eids: set[int]) -> None:
@@ -307,6 +323,32 @@ class ResearchAgentLoop:
         else:
             prompt = question
         # No artificial 25-turn cap on child seats — inherit unlimited autonomy!
+        # When running on a background thread, use an independent SQLite WAL Store so parent tx_depth never collides!
+        if info.get("background") and threading.current_thread() is not threading.main_thread():
+            bg_store = open_store(self.session.store.path)
+            try:
+                bg_arts = ArtifactStore(bg_store, self.session.artifacts.root)
+                bg_bud = BudgetLedger(bg_store)
+                bg_gpu = GpuAllocator(self.session.engine.gpu_allocator.path) if self.session.engine.gpu_allocator is not None else None
+                bg_eng = ComputeEngine(
+                    bg_store, bg_arts, bg_bud, self.session.engine.jobs_root,
+                    verifier_registry=self.session.engine.verifier_registry,
+                    gpu_allocator=bg_gpu,
+                )
+                bg_sess = ResearchSession(
+                    bg_store, bg_arts, bg_bud, bg_eng,
+                    run_id=self.session.run_id, work_dir=self.session.work_dir,
+                    budget_ref=self.session.budget_ref, catalog=self.session.catalog,
+                    blind_root=self.session._blind_root, fetch_transport=self.session._fetch_transport,
+                    unshare_bin=self.session._unshare_bin,
+                )
+                try:
+                    bg_loop = ResearchAgentLoop(bg_sess, self.llm, issue=self.issue, system_prompt=self.system_prompt)
+                    return bg_loop.run(prompt, seat_id=child_seat_id, max_turns=None, wait_for_jobs=False)
+                finally:
+                    bg_sess.close()
+            finally:
+                bg_store.close()
         return self.run(prompt, seat_id=child_seat_id, max_turns=None, wait_for_jobs=False)
 
     def send_pi_message(self, text: str, *, to: str = "lead", refs: Sequence[str] = ()) -> int:
@@ -423,6 +465,9 @@ class ResearchAgentLoop:
                     except Exception as exc:
                         tresult = {"error": f"{type(exc).__name__}: {exc}"}
                         ok = False
+                # Note: native MCP delivers _mcp_image as an MCP image content block; Chat Completions tool replies carry text JSON.
+                if isinstance(tresult, dict) and "_mcp_image" in tresult:
+                    tresult = {k: v for k, v in tresult.items() if k != "_mcp_image"}
                 tool_events.append({"turn": turn, "tool": tname, "ok": ok, "result": tresult})
                 tmsg = {"role": "tool", "tool_call_id": str(tc["id"]), "name": tname, "content": strict_json_dumps(tresult)}
                 self._append_msg(seat_id, tmsg)

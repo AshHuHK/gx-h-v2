@@ -18,6 +18,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from typing import Any, Callable, Mapping, Sequence
 import urllib.parse
 import urllib.request
@@ -27,14 +28,24 @@ from ..errors import IdempotencyConflict, SchemaInvalid, ScopeDenied
 from ..v2.artifacts import ArtifactStore
 from ..v2.budgets import BudgetLedger
 from ..v2.compute import ComputeEngine
-from ..v2.store import Store, canonical_sha256, strict_json_dumps, strict_json_loads
+from ..v2.store import Store, canonical_sha256, open_store, strict_json_dumps, strict_json_loads
 from .blind import BlindSandbox
 from .catalog import MethodSpec, UnifiedCatalog, bio_library_paths, parse_seeds
-from .evidence import fold, publish_milestone, run_post_filter, scan_all_events, validate_post_refold_seeds
+from .evidence import (
+    collect_provenance_graph,
+    fold,
+    publish_milestone,
+    resolve_retraction,
+    run_post_filter,
+    scan_all_events,
+    validate_post_refold_seeds,
+)
+from .materials import load_rows_from_material, preview_material
 
 CLASH_HTTP_PROXY = "http://127.0.0.1:7890"
 CLASH_SOCKS_PROXY = "socks5h://127.0.0.1:7891"
 MAX_TOOL_SCHEMA_BYTES = 6144
+_CPU_LAUNCH_LOCK = threading.Lock()
 
 _EDGE_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -128,17 +139,38 @@ def resident_tool_schemas(*, blind: bool = False) -> list[dict[str, Any]]:
     return json.loads(raw)
 
 
+class _ClashProxyEnforcer(urllib.request.BaseHandler):
+    """Enforce mandatory Clash proxy for all non-loopback HTTP/HTTPS requests & redirects (ignores NO_PROXY)."""
+
+    handler_order = 550  # Run AFTER AbstractHTTPHandler sets destination Host header (prevents Host: 127.0.0.1:7890!)
+
+    def __init__(self, proxy_url: str) -> None:
+        parsed = urllib.parse.urlsplit(proxy_url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise SchemaInvalid(f"invalid Clash proxy URL: {proxy_url!r}")
+        if (parsed.hostname or "").lower() not in ("127.0.0.1", "localhost", "::1"):
+            raise SchemaInvalid(f"refusing non-local proxy override: {proxy_url!r}")
+        self._proxy_addr = parsed.netloc
+
+    def _apply(self, req: urllib.request.Request) -> urllib.request.Request:
+        parsed = urllib.parse.urlsplit(req.full_url)
+        if (parsed.hostname or "").lower() not in ("localhost", "127.0.0.1", "::1"):
+            req.add_unredirected_header("Host", parsed.netloc)
+            req.set_proxy(self._proxy_addr, parsed.scheme)
+        return req
+
+    http_request = _apply
+    https_request = _apply
+
+
 def _default_proxy_fetch(url: str) -> tuple[bytes, str]:
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise SchemaInvalid(f"unsupported fetch url: {url!r}")
-    host = (parsed.hostname or "").lower()
-    if host in ("localhost", "127.0.0.1", "::1"):
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    else:
-        http_p = os.environ.get("HTTP_PROXY") or os.environ.get("http_proxy") or CLASH_HTTP_PROXY
-        https_p = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or http_p
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": http_p, "https": https_p}))
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _ClashProxyEnforcer(CLASH_HTTP_PROXY),
+    )
     req = urllib.request.Request(url, headers={"User-Agent": "GX-v3/1.0"})
     with opener.open(req, timeout=30.0) as resp:
         ctype = resp.headers.get("Content-Type", "application/octet-stream").split(";")[0].strip()
@@ -179,6 +211,7 @@ class ResearchSession:
         self._blind_root = blind_root
         self._unshare_bin = unshare_bin
         self._blind: BlindSandbox | None = None  # LAZY: initialized ONLY when blind=True is requested!
+        self._has_detached_blind: bool = False
         self._child_runner = child_runner
         self._bg_threads: dict[str, threading.Thread] = {}
         self._seats: dict[str, dict[str, Any]] = {
@@ -244,7 +277,7 @@ class ResearchSession:
         return seat
 
     def close(self) -> None:
-        if self._blind is not None:
+        if self._blind is not None and not self._has_detached_blind:
             self._blind.cleanup()
         if getattr(self.engine, "gpu_allocator", None) is not None:
             try:
@@ -394,11 +427,37 @@ class ResearchSession:
         }
 
     # ------------------------------------------------------------ 2. gx_fetch
+    def _resolve_fetch_url(self, raw_url: str) -> str:
+        s = raw_url.strip()
+        low = s.lower()
+        if low.startswith("arxiv:"):
+            aid = s[6:].strip()
+            if aid.lower().endswith(".pdf"):
+                aid = aid[:-4]
+            return f"https://arxiv.org/pdf/{aid}.pdf"
+        if low.startswith("doi:"):
+            doi = s[4:].strip()
+            if self._fetch_transport is _default_proxy_fetch:
+                try:
+                    api = f"https://api.semanticscholar.org/graph/v1/paper/DOI:{urllib.parse.quote(doi, safe='/')}?fields=openAccessPdf,url"
+                    raw_meta, _ = _default_proxy_fetch(api)
+                    meta = json.loads(raw_meta.decode("utf-8"))
+                    oa = meta.get("openAccessPdf") if isinstance(meta, Mapping) else None
+                    if isinstance(oa, Mapping) and isinstance(oa.get("url"), str) and oa["url"].startswith(("http://", "https://")):
+                        return str(oa["url"])
+                except Exception:
+                    pass
+            return f"https://doi.org/{doi}"
+        return s
+
     def gx_fetch(self, url: str, *, output: str | None = None, seat_id: str = "lead") -> dict[str, Any]:
         seat = self._seat(seat_id)
         if seat["blind"]:
             raise ScopeDenied("blind=True seat cannot access network via gx_fetch")
-        data, media_type = self._fetch_transport(url)
+        resolved_url = self._resolve_fetch_url(url)
+        data, media_type = self._fetch_transport(resolved_url)
+        if data[:8].lstrip().startswith(b"%PDF-"):
+            media_type = "application/pdf"
         saved_path: str | None = None
         if output:
             dest = (self.work_dir / output).resolve()
@@ -410,16 +469,26 @@ class ResearchSession:
         with self.store.tx():
             self.store.append(
                 self.run_id, "source.acquired", seat_id,
-                {"origin_run": self.run_id, "source_id": src_id, "ref": art.ref, "sha256": art.sha256, "url": url},
+                {"origin_run": self.run_id, "source_id": src_id, "ref": art.ref, "sha256": art.sha256, "url": url, "resolved_url": resolved_url},
                 subject_id=art.ref,
             )
-        return {"ref": art.ref, "source_id": src_id, "sha256": art.sha256, "bytes": art.bytes, "media_type": media_type, "path": saved_path}
+        out_res = {"ref": art.ref, "source_id": src_id, "sha256": art.sha256, "bytes": art.bytes, "media_type": media_type, "path": saved_path}
+        if resolved_url != url:
+            out_res["resolved_url"] = resolved_url
+        return out_res
 
     # ------------------------------------------------------------ 3. gx_find
     def gx_find(self, *, query: str | None = None, kind: str | None = None, ref: str | None = None, seat_id: str = "lead") -> dict[str, Any]:
         seat = self._seat(seat_id)
         if seat["blind"]:
             info = self._ensure_blind_seat(seat)
+            if ref:
+                bdir = Path(str(info["bundle_dir"])).resolve()
+                cand = (bdir / ref).resolve()
+                if cand.parent != bdir or not cand.is_file():
+                    raise ScopeDenied("blind=True seat may only preview files inside $GX_BLIND_BUNDLE")
+                pm = preview_material(cand, query=query)
+                return {"blind": True, "seat_id": seat_id, "kind": "bundle_file", "name": cand.name, "bytes": cand.stat().st_size, **pm}
             return {"blind": True, "seat_id": seat_id, "bundle_dir": info.get("bundle_dir"), "bundle_files": info.get("bundle_files", [])}
 
         # Auto-reconcile any finished ComputeEngine jobs so status is ALWAYS fresh!
@@ -437,27 +506,34 @@ class ResearchSession:
                 if job.get("completion_ref"):
                     out["completion"] = self.artifacts.read_json(str(job["completion_ref"]), run_id=self.run_id)
                 return out
-            # 2. Artifact lookup + direct content preview (avoid reading huge blobs into RAM; handle NaN safely!)
-            art = self.artifacts.describe(ref, run_id=self.run_id)
-            bpath = self.artifacts.blob_path(ref, run_id=self.run_id)
-            preview: Any = None
-            if art.bytes <= 32_768:
-                raw = self.artifacts.read_bytes(ref, run_id=self.run_id)
-                try:
-                    preview = strict_json_loads(raw)
-                except Exception:
-                    try:
-                        preview = raw.decode("utf-8")[:4000]
-                    except UnicodeDecodeError:
-                        preview = f"<binary {len(raw)} bytes>"
-            else:
-                preview = f"<large artifact {art.bytes} bytes; blob={bpath}>"
-            return {
-                "kind": "artifact", "ref": art.ref, "sha256": art.sha256, "bytes": art.bytes,
-                "media_type": art.media_type, "object_type": art.object_type,
-                "blob_path": str(bpath),
-                "preview": preview,
-            }
+            # 2. Explicit method card lookup when kind=='method'
+            if kind == "method":
+                card = self.catalog.describe_method(ref, work_dir=self.work_dir)
+                if card is not None:
+                    return {**card, "kind": "method_card"}
+            # 3. Artifact lookup + multimodal / PDF / XLSX / CSV / JSON preview
+            arow = self.store.conn.execute("SELECT 1 FROM artifacts WHERE ref=? AND run_id=?", (ref, self.run_id)).fetchone()
+            if arow is not None:
+                art = self.artifacts.describe(ref, run_id=self.run_id)
+                bpath = self.artifacts.blob_path(ref, run_id=self.run_id)
+                pm = preview_material(bpath, media_type=art.media_type, query=query)
+                return {
+                    "kind": "artifact", "ref": art.ref, "sha256": art.sha256, "bytes": art.bytes,
+                    "media_type": art.media_type, "object_type": art.object_type,
+                    "blob_path": str(bpath),
+                    **pm,
+                }
+            # 4. Local workspace file preview (images, PDFs, XLSX, CSV/TSV, text)
+            cand = Path(ref) if Path(ref).is_absolute() else (self.work_dir / ref)
+            if cand.is_file():
+                pm = preview_material(cand, query=query)
+                return {"kind": "file", "path": str(cand.resolve()), "bytes": cand.stat().st_size, **pm}
+            # 5. On-demand Method Card lookup (e.g. gx_find(ref='deposited-macrocycle-qc@1') or 'post_filter')
+            card = self.catalog.describe_method(ref, work_dir=self.work_dir)
+            if card is not None:
+                return {**card, "kind": "method_card"}
+            # Fall through to standard artifact-not-found error
+            self.artifacts.describe(ref, run_id=self.run_id)
 
         if kind in ("hypothesis", "board"):
             return {"kind": "board", "board": fold(scan_all_events(self.store, self.run_id), primary_run_id=self.run_id)}
@@ -476,11 +552,39 @@ class ResearchSession:
 
         return {"kind": "catalog", "items": self.catalog.search(query=query, kind=kind)}
 
-    def _resolve_input_edges(self, inputs: Sequence[Mapping[str, Any]] | None, *, seat_id: str) -> list[dict[str, Any]]:
+    def _resolve_input_edges(
+        self,
+        inputs: Sequence[Mapping[str, Any]] | None,
+        *,
+        seat_id: str,
+        op_id: str | None = None,
+    ) -> list[dict[str, Any]]:
         """Accept artifact refs OR local workspace file paths (`path` or file-path `ref`) transparently."""
+        prior_by_slot: dict[tuple[str, int], tuple[str | None, str, str]] = {}
+        if op_id:
+            jrow = self.store.conn.execute(
+                "SELECT admission_ref FROM jobs WHERE run_id=? AND op_id=? ORDER BY attempt_id ASC LIMIT 1",
+                (self.run_id, op_id),
+            ).fetchone()
+            if jrow is not None and jrow["admission_ref"]:
+                try:
+                    padm = self.artifacts.read_json(str(jrow["admission_ref"]), run_id=self.run_id)
+                    for inp in (padm.get("inputs") or ()) if isinstance(padm, Mapping) else ():
+                        if isinstance(inp, Mapping) and inp.get("role") and inp.get("artifact_ref") and inp.get("sha256"):
+                            prior_by_slot[(str(inp["role"]), int(inp.get("seq", 0)))] = (
+                                inp.get("output"),
+                                str(inp["sha256"]),
+                                str(inp["artifact_ref"]),
+                            )
+                except Exception:
+                    pass
+        role_counts: dict[str, int] = {}
         out: list[dict[str, Any]] = []
         for raw in inputs or ():
             e = dict(raw)
+            role = str(e.get("role") or "")
+            seq = role_counts.get(role, 0)
+            role_counts[role] = seq + 1
             local_path = e.get("path")
             ref_val = e.get("ref")
             if not local_path and isinstance(ref_val, str):
@@ -494,14 +598,304 @@ class ResearchSession:
                 cand = Path(str(local_path)) if Path(str(local_path)).is_absolute() else (self.work_dir / str(local_path))
                 if not cand.is_file():
                     raise SchemaInvalid(f"input file not found: {local_path!r}")
-                sfx = cand.suffix.lower()
-                mt = "application/json" if sfx == ".json" else ("chemical/x-mmcif" if sfx in (".cif", ".mmcif") else ("chemical/x-pdb" if sfx == ".pdb" else "text/plain" if sfx in (".txt", ".csv", ".tsv", ".fasta", ".fa", ".a3m", ".yaml", ".yml") else "application/octet-stream"))
-                art = self.artifacts.seal(self.run_id, cand.read_bytes(), media_type=mt, object_type="gx.local_input/1", origin_ref=f"path:{seat_id}:{cand.name}")
-                e["ref"] = art.ref
+                data = cand.read_bytes()
+                sha = hashlib.sha256(data).hexdigest()
+                out_name = e.get("output") or cand.name
+                reused_prior_ref: str | None = None
+                prior = prior_by_slot.get((role, seq))
+                if prior is not None and prior[0] == out_name and prior[1] == sha:
+                    try:
+                        p_art = self.artifacts.verify(prior[2], run_id=self.run_id)
+                        if p_art.sha256 == sha:
+                            reused_prior_ref = p_art.ref
+                    except Exception:
+                        reused_prior_ref = None
+                if reused_prior_ref is not None:
+                    e["ref"] = reused_prior_ref
+                else:
+                    sfx = cand.suffix.lower()
+                    mt = "application/json" if sfx == ".json" else ("chemical/x-mmcif" if sfx in (".cif", ".mmcif") else ("chemical/x-pdb" if sfx == ".pdb" else "text/plain" if sfx in (".txt", ".csv", ".tsv", ".fasta", ".fa", ".a3m", ".yaml", ".yml") else "application/octet-stream"))
+                    art = self.artifacts.seal(self.run_id, data, media_type=mt, object_type="gx.local_input/1", origin_ref=f"path:{seat_id}:{cand.name}")
+                    e["ref"] = art.ref
                 e.setdefault("output", cand.name)
                 e.pop("path", None)
             out.append(e)
         return out
+
+    def _launch_with_cpu_spread(self, job_id: str, cpu_threads: int) -> dict[str, Any]:
+        """Spread concurrent jobs across least-loaded CPU cores at launch boundary (multi-process safe, STAGE0_DIFF=0)."""
+        cur_job = self.engine.get_job(job_id)
+        if cur_job["status"] != "CREATED":
+            return self.engine.launch(job_id, owner="host")
+        if not (hasattr(os, "sched_getaffinity") and hasattr(os, "sched_setaffinity")):
+            return self.engine.launch(job_id, owner="host")
+        with _CPU_LAUNCH_LOCK:
+            try:
+                orig_aff = set(os.sched_getaffinity(0))
+            except OSError:
+                return self.engine.launch(job_id, owner="host")
+            avail = sorted(orig_aff)
+            needed = max(1, int(cpu_threads))
+            if len(avail) < needed:
+                return self.engine.launch(job_id, owner="host")
+            now_s = time.time()
+            # Serialize core reservation across BOTH threads AND separate OS processes via SQLite BEGIN IMMEDIATE!
+            with self.store.tx():
+                cur_row = self.store.conn.execute("SELECT status, exec_json FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+                if cur_row is None or cur_row["status"] != "CREATED":
+                    return self.engine.launch(job_id, owner="host")
+                loads = {c: 0 for c in avail}
+                rows = self.store.conn.execute(
+                    "SELECT job_id, status, exec_json FROM jobs WHERE status IN ('CREATED', 'SUBMITTING', 'RUNNING') AND job_id != ?",
+                    (job_id,),
+                ).fetchall()
+                for r in rows:
+                    try:
+                        ex = strict_json_loads(r["exec_json"], require_object=True)
+                    except Exception:
+                        continue
+                    cores = ex.get("cpu_cores")
+                    if not cores:
+                        continue
+                    if r["status"] == "CREATED":
+                        ts = ex.get("cpu_cores_ts")
+                        if not isinstance(ts, (int, float)) or (now_s - float(ts)) > 60.0:
+                            continue
+                    jdir_s = ex.get("job_dir")
+                    if jdir_s:
+                        opath = Path(jdir_s) / "outcome.json"
+                        if opath.is_file():
+                            try:
+                                odoc = strict_json_loads(opath.read_bytes(), require_object=True)
+                                if "started" in odoc:
+                                    continue
+                            except Exception:
+                                pass
+                    for c in cores:
+                        if isinstance(c, int) and c in loads:
+                            loads[c] += 1
+                chosen = sorted(avail, key=lambda c: (loads[c], c))[:needed]
+                cur_ex = strict_json_loads(cur_row["exec_json"], require_object=True)
+                cur_ex["cpu_cores"] = chosen
+                cur_ex["cpu_cores_ts"] = now_s
+                self.store.conn.execute("UPDATE jobs SET exec_json=? WHERE job_id=?", (strict_json_dumps(cur_ex), job_id))
+            try:
+                if len(chosen) < len(avail):
+                    os.sched_setaffinity(0, set(chosen))
+                return self.engine.launch(job_id, owner="host")
+            except BaseException:
+                # Release reserved cpu_cores AND cancel unstarted CREATED job so budget reservation is never stranded!
+                try:
+                    with self.store.tx():
+                        r_fail = self.store.conn.execute("SELECT status, exec_json FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+                        if r_fail is not None and r_fail["status"] == "CREATED":
+                            ex_f = strict_json_loads(r_fail["exec_json"], require_object=True)
+                            ex_f.pop("cpu_cores", None)
+                            ex_f.pop("cpu_cores_ts", None)
+                            self.store.conn.execute("UPDATE jobs SET exec_json=? WHERE job_id=?", (strict_json_dumps(ex_f), job_id))
+                    cur_after = self.engine.get_job(job_id)
+                    if cur_after["status"] == "CREATED":
+                        self.engine.cancel(job_id, owner="host", reason="launch_failed_before_start")
+                except Exception:
+                    pass
+                raise
+            finally:
+                os.sched_setaffinity(0, orig_aff)
+
+    def _try_cross_run_reuse(
+        self,
+        *,
+        spec: MethodSpec,
+        call: Any,
+        in_list: Sequence[Mapping[str, Any]],
+        seat_id: str,
+        call_op: str,
+        explicit_op_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Opt-in safe cross-run reuse for deterministic installed methods (unified provenance, atomic idempotency & eligibility)."""
+        # If this op_id already ran as a real job (e.g. retry after a cache miss), let engine.submit() handle idempotency!
+        if self.store.conn.execute("SELECT 1 FROM jobs WHERE run_id=? AND op_id=? LIMIT 1", (self.run_id, call_op)).fetchone() is not None:
+            return None
+        # Bind request hash by content sha256 (not ephemeral local-input ref) so unchanged local retries stay idempotent!
+        input_sig = []
+        for e in in_list:
+            art_i = self.artifacts.describe(str(e["ref"]), run_id=self.run_id)
+            input_sig.append({"role": e.get("role"), "output": e.get("output"), "sha256": art_i.sha256})
+        req_sha = canonical_sha256({
+            "reuse": True, "capability_version": call.capability_version, "science_key": call.science_key,
+            "argv_template": list(call.argv_template), "env_python": call.env_python,
+            "launch_env": dict(call.launch_env or {}), "effective_seeds": call.effective_seeds,
+            "verifier": call.verifier, "inputs": input_sig,
+        })
+        row_id = self.store.conn.execute(
+            "SELECT request_sha, response_json FROM idempotency WHERE run_id=? AND op_id=?",
+            (self.run_id, call_op),
+        ).fetchone()
+        if row_id is not None:
+            if row_id["request_sha"] != req_sha:
+                raise IdempotencyConflict(f"op_id {call_op!r} reused with different payload")
+            if row_id["response_json"]:
+                return strict_json_loads(row_id["response_json"], require_object=True)
+
+        cands = self.store.conn.execute(
+            "SELECT job_id, run_id, admission_ref, completion_ref FROM jobs "
+            "WHERE science_key=? AND status='SUCCEEDED' AND completion_ref IS NOT NULL ORDER BY rowid DESC",
+            (call.science_key,),
+        ).fetchall()
+        if not cands:
+            return None
+        for row in cands:
+            cand_job_id, cand_run_id = str(row["job_id"]), str(row["run_id"])
+            try:
+                cand_adm = self.artifacts.read_json(str(row["admission_ref"]), run_id=cand_run_id)
+                cand_comp = self.artifacts.read_json(str(row["completion_ref"]), run_id=cand_run_id)
+            except Exception:
+                continue
+            if cand_comp.get("status") != "SUCCEEDED":
+                continue
+            if (
+                cand_adm.get("capability_version") != call.capability_version
+                or cand_adm.get("package_sha") != call.resolved.package_sha
+                or cand_adm.get("env_python") != call.env_python
+                or (cand_adm.get("launch_env") or {}) != (call.launch_env or {})
+                or cand_adm.get("effective_seeds") != call.effective_seeds
+                or cand_adm.get("verifier") != call.verifier
+                or list(cand_adm.get("argv_template") or ()) != list(call.argv_template)
+                or cand_adm.get("cwd") != call.cwd
+                or list(cand_adm.get("expected_outputs") or ()) != list(call.expected_outputs)
+            ):
+                continue
+            outputs_map = cand_comp.get("outputs") if isinstance(cand_comp.get("outputs"), Mapping) else {}
+            if not outputs_map:
+                continue
+            if call.verifier:
+                if cand_comp.get("scientific_verdict") not in ("VERIFIED", "NOT_REQUIRED"):
+                    continue
+                rec_ref = cand_comp.get("verification_receipt_ref")
+                if not rec_ref:
+                    continue
+                try:
+                    rec_doc = self.artifacts.read_json(str(rec_ref), run_id=cand_run_id)
+                except Exception:
+                    continue
+                if rec_doc.get("overall_scientific_verdict") not in ("VERIFIED", "NOT_REQUIRED"):
+                    continue
+                # Per-output eligibility check: never reuse a candidate carrying an ineligible/contradicted output!
+                elig = rec_doc.get("consumption_eligibility")
+                if isinstance(elig, list) and elig:
+                    elig_by_name: dict[str, list[str]] = {}
+                    for r in elig:
+                        if isinstance(r, Mapping) and r.get("output_name"):
+                            elig_by_name.setdefault(str(r["output_name"]), []).append(
+                                str(r.get("eligibility_status") or r.get("status") or "").upper()
+                            )
+                    if any(
+                        (not elig_by_name.get(str(oname))) or any(st not in ("ELIGIBLE", "PASS") for st in elig_by_name[str(oname)])
+                        for oname in outputs_map
+                    ):
+                        continue
+            # 1. Verify every output blob physically exists & passes SHA-256 integrity
+            verified_outs: list[tuple[str, Any]] = []
+            blobs_ok = True
+            for oname, ent in sorted(outputs_map.items()):
+                oref = ent.get("artifact_ref") if isinstance(ent, Mapping) else None
+                if not oref:
+                    blobs_ok = False
+                    break
+                try:
+                    verified_outs.append((str(oname), self.artifacts.verify(str(oref), run_id=cand_run_id)))
+                except Exception:
+                    blobs_ok = False
+                    break
+            if not blobs_ok:
+                continue
+            # 2. Verify R15 non-retraction using the EXACT SAME unified provenance collector as publish_milestone!
+            graph = collect_provenance_graph(self.store, self.artifacts, [cand_run_id, self.run_id])
+            brd = fold(graph["all_evs"], primary_run_id=cand_run_id)
+            r_src = {tuple(s.split("::", 1)) for s in brd["retracted_sources"]}
+            r_ref = {tuple(s.split("::", 1)) for s in brd["retracted_refs"]}
+            d_par = {tuple(k.split("::", 1)): v for k, v in brd["derived_parents"].items()}
+            d_row = {tuple(k.split("::", 2)): v for k, v in brd["derived_row_parents"].items()}
+            check_edges = [
+                {"origin_run": cand_run_id, "ref": str(inp["artifact_ref"])}
+                for inp in (cand_adm.get("inputs") or ()) if isinstance(inp, Mapping) and inp.get("artifact_ref")
+            ] + [
+                {"origin_run": cand_run_id, "ref": art.ref} for _n, art in verified_outs
+            ] + [
+                {"origin_run": self.run_id, "ref": str(e["ref"])} for e in in_list if e.get("ref")
+            ]
+            rstat, _ = resolve_retraction(check_edges, r_src, r_ref, d_par, derived_row_parents=d_row)
+            if rstat != "VALID":
+                continue
+            # 3. Atomic transaction: serialize idempotency + pre-commit retraction freshness + CAS blob registration!
+            prepared_outs = [
+                (oname, old_art, self.artifacts.prepare_file(self.artifacts.blob_path(old_art.ref, run_id=cand_run_id)))
+                for oname, old_art in verified_outs
+            ]
+            cur_parents = [{"origin_run": self.run_id, "role": e.get("role"), "ref": str(e["ref"])} for e in in_list if e.get("ref")]
+            new_outputs: dict[str, str] = {}
+            retracted_concurrently = False
+            with self.store.tx():
+                if self.store.conn.execute("SELECT 1 FROM jobs WHERE run_id=? AND op_id=? LIMIT 1", (self.run_id, call_op)).fetchone() is not None:
+                    return None
+                is_new, existing_res = self.store.begin_idempotent(self.run_id, call_op, req_sha)
+                if not is_new and existing_res is not None:
+                    return existing_res
+                for rr_k, old_head in graph["run_heads"].items():
+                    row_h = self.store.conn.execute(
+                        "SELECT MAX(event_id) AS mx FROM events WHERE run_id=? AND kind='source.retracted'",
+                        (rr_k,),
+                    ).fetchone()
+                    if row_h and row_h["mx"] is not None and int(row_h["mx"]) > int(old_head):
+                        retracted_concurrently = True
+                        break
+                if retracted_concurrently:
+                    # Delete uncompleted idempotency row before trying next candidate
+                    self.store.conn.execute("DELETE FROM idempotency WHERE run_id=? AND op_id=? AND response_json IS NULL", (self.run_id, call_op))
+                else:
+                    for oname, old_art, prep in prepared_outs:
+                        new_art = self.artifacts.register_prepared(
+                            self.run_id, prep, media_type=old_art.media_type, object_type=old_art.object_type,
+                            origin_ref=f"reused:{cand_run_id}:{cand_job_id}:{old_art.ref}",
+                        )
+                        new_outputs[oname] = new_art.ref
+                        self.store.append(
+                            self.run_id, "source.derived", "engine",
+                            {
+                                "origin_run": self.run_id, "ref": new_art.ref,
+                                "parent_edges": [*cur_parents, {"origin_run": cand_run_id, "role": "reused_from", "ref": old_art.ref}],
+                            },
+                            subject_id=new_art.ref,
+                        )
+                        self.store.append(
+                            self.run_id, "job.reused", "engine",
+                            {
+                                "capability_version": call.capability_version, "science_key": call.science_key,
+                                "reused_from_run": cand_run_id, "reused_from_job": cand_job_id,
+                                "reused_from_ref": old_art.ref, "output_name": oname, "ref": new_art.ref,
+                                "scientific_verdict": cand_comp.get("scientific_verdict"),
+                            },
+                            subject_id=new_art.ref,
+                        )
+                    out_res = {
+                        "kind": "job",
+                        "method": spec.method_id,
+                        "job_id": None,
+                        "op_id": call_op,
+                        "status": "SUCCEEDED",
+                        "reused": True,
+                        "reused_from_run": cand_run_id,
+                        "reused_from_job": cand_job_id,
+                        "science_key": call.science_key,
+                        "scientific_verdict": cand_comp.get("scientific_verdict"),
+                        "env_python": call.env_python,
+                        "outputs": new_outputs,
+                    }
+                    self.store.complete_idempotent(self.run_id, call_op, out_res)
+                    return out_res
+            if retracted_concurrently:
+                continue
+        return None
 
     # ------------------------------------------------------------ 4. gx_run
     def gx_run(
@@ -520,15 +914,40 @@ class ResearchSession:
         if seat["blind"]:
             raise ScopeDenied("blind=True seat cannot dispatch project-scoped gx_run; use gx_exec on local bundle")
 
-        in_list = self._resolve_input_edges(inputs, seat_id=seat_id)
+        in_list = self._resolve_input_edges(inputs, seat_id=seat_id, op_id=op_id)
         p_dict = dict(params or {})
         ops_dict = dict(ops or {})
 
-        # 1. Built-in 0-GPU deterministic OpenDDE post_filter
-        if method == "post_filter":
+        # 1. Built-in 0-GPU deterministic OpenDDE post_filter (accepts inline rows OR CSV/TSV/JSON/XLSX artifact ref!)
+        if method in ("post_filter", "post_filter@builtin"):
+            if "rows" in p_dict and in_list:
+                raise SchemaInvalid("post_filter accepts either params.rows or inputs, not both")
+            in_sig = [{"role": e.get("role"), "sha256": self.artifacts.describe(str(e["ref"]), run_id=self.run_id).sha256} for e in in_list if e.get("ref")]
+            req_sha = canonical_sha256({"method": "post_filter", "inputs": in_sig, "params": p_dict})
+            selected_edge: Mapping[str, Any] | None = None
+            if "rows" in p_dict:
+                rows = p_dict["rows"]
+            elif in_list:
+                table_edges = [e for e in in_list if e.get("role") == "table"]
+                if len(table_edges) == 1:
+                    selected_edge = table_edges[0]
+                elif len(in_list) == 1:
+                    selected_edge = in_list[0]
+                else:
+                    raise SchemaInvalid("post_filter requires a single input edge (or exactly one edge with role='table')")
+                t_ref = str(selected_edge["ref"])
+                t_art = self.artifacts.verify(t_ref, run_id=self.run_id)
+                rows = load_rows_from_material(
+                    self.artifacts.blob_path(t_ref, run_id=self.run_id),
+                    sheet=p_dict.get("sheet"),
+                    media_type=t_art.media_type,
+                )
+            else:
+                raise SchemaInvalid("post_filter requires either params.rows or an input table ref/path")
+            cver = str(p_dict.get("criteria_version") or f"v:{p_dict['metric']}_{p_dict.get('direction', 'le')}_{p_dict['threshold']}")
             res = run_post_filter(
-                p_dict["rows"],
-                criteria_version=str(p_dict["criteria_version"]),
+                rows,
+                criteria_version=cver,
                 metric=str(p_dict["metric"]),
                 threshold=float(p_dict["threshold"]),
                 direction=str(p_dict.get("direction", "le")),
@@ -537,9 +956,34 @@ class ResearchSession:
                 post_hoc=bool(p_dict.get("post_hoc", False)),
                 prior_criteria_version=p_dict.get("prior_criteria_version"),
             )
+            if p_dict.get("sheet") is not None:
+                res["sheet"] = str(p_dict["sheet"])
+            blob = self.artifacts.prepare_bytes(strict_json_dumps(res).encode("utf-8"))
+            parent_edges = (
+                [{"origin_run": self.run_id, "role": selected_edge.get("role"), "ref": str(selected_edge["ref"])}]
+                if selected_edge and selected_edge.get("ref")
+                else []
+            )
             with self.store.tx():
-                eid = self.store.append(self.run_id, "filter.applied", seat_id, {"issue": issue, **res})
-            return {"kind": "post_filter", "event_id": eid, **res}
+                if op_id:
+                    is_new, existing_pf = self.store.begin_idempotent(self.run_id, op_id, req_sha)
+                    if not is_new and existing_pf is not None:
+                        return existing_pf
+                art_out = self.artifacts.register_prepared(
+                    self.run_id, blob, media_type="application/json",
+                    object_type="gx.post_filter_result/1", origin_ref=f"post_filter:{issue}",
+                )
+                if parent_edges:
+                    self.store.append(
+                        self.run_id, "source.derived", seat_id,
+                        {"origin_run": self.run_id, "ref": art_out.ref, "parent_edges": parent_edges},
+                        subject_id=art_out.ref,
+                    )
+                eid = self.store.append(self.run_id, "filter.applied", seat_id, {"issue": issue, "artifact_ref": art_out.ref, **res})
+                out_pf = {"kind": "post_filter", "event_id": eid, "artifact_ref": art_out.ref, "sha256": art_out.sha256, **res}
+                if op_id:
+                    self.store.complete_idempotent(self.run_id, op_id, out_pf)
+            return out_pf
 
         # 2. Registered Python callable / MCP tool (instant execution, auto-sealed + source.derived!)
         fn = self.catalog.get_callable(method)
@@ -568,6 +1012,11 @@ class ResearchSession:
             return out
 
         # 3. Unified MethodSpec resolution: ANY `.py` script in `work/` OR ANY of the 224 installed GX tools!
+        raw_reuse = ops_dict.pop("reuse", False)
+        if not isinstance(raw_reuse, bool):
+            raise SchemaInvalid(f"ops.reuse must be a boolean, got {raw_reuse!r}")
+        want_reuse = raw_reuse is True
+
         spec = self.catalog.resolve_method(
             method,
             work_dir=self.work_dir,
@@ -588,12 +1037,25 @@ class ResearchSession:
 
         call_op = op_id or f"run:{spec.method_id}:{uuid.uuid4().hex[:12]}"
         call = spec.to_bound_call(
-            run_id=self.run_id, op_id=call_op, edges=in_list, params=p_dict, ops=ops_dict,
+            run_id=self.run_id, op_id=call_op, edges=in_list, params=p_dict, ops=ops_dict or None,
             artifacts=self.artifacts, store=self.store, budget_ref=self.budget_ref,
             effective_seeds=effective_seeds,
         )
+
+        # Opt-in cross-run compute reuse for deterministic reusable installed methods (never for live search, heldout_seeds, or free scripts!)
+        if want_reuse and spec.source_mode == "installed" and spec.reusable and "heldout_seeds" not in p_dict:
+            reused_res = self._try_cross_run_reuse(
+                spec=spec, call=call, in_list=in_list, seat_id=seat_id, call_op=call_op, explicit_op_id=op_id
+            )
+            if reused_res is not None:
+                return reused_res
+
+        existed_before_submit = self.store.conn.execute(
+            "SELECT 1 FROM jobs WHERE run_id=? AND op_id=? LIMIT 1",
+            (self.run_id, call_op),
+        ).fetchone() is not None
         job = self.engine.submit(call)
-        job = self.engine.launch(job["job_id"], owner="host")
+        job = self._launch_with_cpu_spread(job["job_id"], int(call.resolved.cpu_threads))
         if "heldout_seeds" in p_dict:
             with self.store.tx():
                 self.store.append(
@@ -601,7 +1063,14 @@ class ResearchSession:
                     {"issue": issue, "job_id": job["job_id"], "search_seeds": parse_seeds(p_dict.get("search_seeds")), "heldout_seeds": effective_seeds},
                     subject_id=job["job_id"],
                 )
-        out: dict[str, Any] = {"kind": "job", "method": spec.method_id, "job_id": job["job_id"], "op_id": call_op, "status": job["status"], "science_key": call.science_key}
+        out: dict[str, Any] = {
+            "kind": "job", "method": spec.method_id, "job_id": job["job_id"], "op_id": call_op,
+            "status": job["status"], "science_key": call.science_key, "env_python": call.env_python or sys.executable,
+        }
+        if want_reuse:
+            out["reused"] = False
+        if (job.get("exec") or {}).get("cpu_cores"):
+            out["cpu_cores"] = list(job["exec"]["cpu_cores"])
         if wait:
             done = self.engine.wait(job["job_id"], timeout_seconds=float(call.resolved.wall_seconds or 60) + 15.0)
             out["status"] = done["status"]
@@ -617,9 +1086,16 @@ class ResearchSession:
                 comp = self.artifacts.read_json(str(done["completion_ref"]), run_id=self.run_id)
                 out["completion_ref"] = done["completion_ref"]
                 out["scientific_verdict"] = comp.get("scientific_verdict")
+                if "exit_code" in comp:
+                    out["exit_code"] = comp.get("exit_code")
+                for diag_k in ("timed_out", "cancelled", "guard_abort", "integrity_error", "reason", "cleanup_failed_at_exit", "had_rogue_descendants"):
+                    if comp.get(diag_k):
+                        out[diag_k] = comp.get(diag_k)
+                if (done.get("exec") or {}).get("unknown_reason"):
+                    out["unknown_reason"] = done["exec"]["unknown_reason"]
                 out["outputs"] = {k: v.get("artifact_ref") for k, v in (comp.get("outputs") or {}).items() if isinstance(v, Mapping)}
-                # Auto-record source.derived for every job output so multi-hop retraction requires ZERO manual copying!
-                if in_list and out["outputs"]:
+                # Auto-record source.derived for every job output (skip on idempotent retry so provenance isn't duplicated!)
+                if not existed_before_submit and in_list and out["outputs"]:
                     parent_edges = [{"origin_run": self.run_id, "role": e.get("role"), "ref": str(e["ref"])} for e in in_list if e.get("ref")]
                     with self.store.tx():
                         for oref in out["outputs"].values():
@@ -669,18 +1145,65 @@ class ResearchSession:
         self._sync_seats()
 
         res: dict[str, Any] = {"seat_id": child_id, "kind": kind, "blind": eff_blind, "event_id": eid, "refs": ref_list, "sandbox": sandbox_info}
-        # If a live AgentLoop child runner is attached, run inline OR in background thread!
+        # If a live AgentLoop / Codex child runner is attached, run inline OR durably in background!
         if self._child_runner is not None:
             if background:
+                db_path = self.store.path
+                run_id_local = self.run_id
+                res["background"] = True
+                res["parent"] = seat_id
+                res["issue"] = issue
+
+                def _persist_bg_completion(child_res: Any = None, err: Exception | None = None) -> None:
+                    rc = child_res.get("returncode") if isinstance(child_res, Mapping) else None
+                    st_raw = str(child_res.get("status") or "").lower() if isinstance(child_res, Mapping) else ""
+                    ok = (err is None) and (rc is None or rc == 0) and st_raw not in ("codex_unavailable", "error", "failed")
+                    out_tail = ""
+                    err_tail = ""
+                    if isinstance(child_res, Mapping):
+                        out_tail = str(child_res.get("output_tail") or child_res.get("final_message") or "")[-2000:]
+                        err_tail = str(child_res.get("stderr_tail") or "")[-1000:]
+                    err_msg = f"{type(err).__name__}: {err}" if err is not None else (st_raw if not ok and st_raw else None)
+                    payload_c = {
+                        "issue": issue,
+                        "seat_id": child_id,
+                        "parent": seat_id,
+                        "blind": eff_blind,
+                        "status": "OK" if ok else "FAILED",
+                        "returncode": rc,
+                        "output_tail": out_tail,
+                        "stderr_tail": err_tail,
+                        "error": err_msg,
+                    }
+                    # Use an independent SQLite WAL connection from the background thread so main-thread tx_depth never collides!
+                    with open_store(db_path) as bg_store:
+                        with bg_store.tx():
+                            ceid = bg_store.append(run_id_local, "subagent.completed", child_id, payload_c, subject_id=child_id)
+                            bg_store.enqueue_outbox(f"subagent.completed:{run_id_local}:{child_id}:{ceid}", ceid)
+
+                # If child runner natively supports detached background subprocesses (survives MCP server exit!), invoke directly!
+                if getattr(self._child_runner, "_supports_detached_bg", False):
+                    det = self._child_runner(child_id, question, res)
+                    if isinstance(det, Mapping) and det.get("detached"):
+                        if eff_blind:
+                            self._has_detached_blind = True
+                        res["status"] = "RUNNING"
+                        res["detached_pid"] = det.get("pid")
+                        return res
+                    _persist_bg_completion(child_res=det)
+                    res["status"] = "COMPLETED"
+                    return res
+
                 def _run_bg() -> None:
                     try:
-                        self._child_runner(child_id, question, res)
+                        cres = self._child_runner(child_id, question, res)
+                        _persist_bg_completion(child_res=cres)
                     except Exception as exc:
-                        self.gx_send(seat_id, f"[Subagent {child_id} failed]: {type(exc).__name__}: {exc}", seat_id=child_id, issue=issue)
+                        _persist_bg_completion(err=exc)
+
                 t = threading.Thread(target=_run_bg, name=f"gx-child-{child_id}", daemon=True)
                 self._bg_threads[child_id] = t
                 t.start()
-                res["background"] = True
                 res["status"] = "RUNNING"
             else:
                 res["child_result"] = self._child_runner(child_id, question, res)
@@ -719,7 +1242,7 @@ class ResearchSession:
                 self.run_id, "message.sent", seat_id,
                 {"issue": issue, "from": seat_id, "to": to, "text": text, "refs": ref_list, "submissions": submissions},
             )
-            if to == "board" or hypothesis_id or relation or prediction:
+            if hypothesis_id or relation in ("propose", "predict") or prediction is not None:
                 self.store.append(
                     self.run_id, "hypothesis.noted", seat_id,
                     {"issue": issue, "id": hypothesis_id or f"hyp:{eid}", "relation": relation or "note", "text": text, "refs": ref_list, "prediction": dict(prediction) if prediction else None},

@@ -32,7 +32,48 @@ _PARAM_PH_RE = re.compile(r"\{param\.([A-Za-z0-9_-]+)\}")
 _BRACED_RE = re.compile(r"\{([^{}]+)\}")
 _ENV_VAR_RE = re.compile(r"\$\{([A-Za-z0-9_]+)\}")
 _DEFAULT_RESOURCES: dict[str, Any] = {"cpu_threads": 1, "wall_seconds": 60, "memory_mib": 256}
+_DEFAULT_SCRIPT_RESOURCES: dict[str, Any] = {"cpu_threads": 1, "wall_seconds": 60, "memory_mib": None}
+_NON_REUSABLE_FAMILIES: frozenset[str] = frozenset({
+    "public_literature_search",
+    "public_literature_acquisition",
+    "public_archive_search",
+    "public_archive_acquisition",
+    "community_source_search",
+})
 _SITE_ENV_CACHE: dict[tuple[str, str, str], dict[str, dict[str, Any]]] = {}
+
+_BUILTIN_POST_FILTER_CARD: dict[str, Any] = {
+    "id": "post_filter",
+    "capability_version": "post_filter@builtin",
+    "kind": "filter",
+    "source_mode": "builtin",
+    "description": "Deterministic 0-GPU table filter preserving full denominator, excluding failed/retracted rows, and logging post-hoc threshold shifts.",
+    "inputs": ["table"],
+    "optional_inputs": ["table"],
+    "params": {
+        "rows": "optional inline list[dict] (omit when passing inputs=[{'role':'table','ref':...}])",
+        "metric": "required numeric column name to filter on",
+        "threshold": "required numeric threshold",
+        "direction": "optional comparison: le|lt|ge|gt|eq|abs_le|abs_lt|abs_ge|abs_gt (default le)",
+        "id_field": "optional row identifier column (default id)",
+        "sheet": "optional Excel sheet name when input table is .xlsx",
+        "criteria_version": "optional version tag (auto-generated if omitted)",
+        "missing_rule": "exclude|include (default exclude)",
+        "post_hoc": "optional bool",
+    },
+    "usage": "gx_run(method='post_filter', inputs=[{'role':'table','ref':table_ref}], params={'metric':'ddg','threshold':-1.0,'direction':'le'})",
+}
+
+
+def _with_gx_out_dir(argv: Sequence[str]) -> tuple[str, ...]:
+    """Ensure every script sees GX_OUT_DIR={out.dir} in its environment without touching Stage 0 compute.py."""
+    toks = [str(x) for x in argv]
+    if not toks:
+        raise SchemaInvalid("script argv_template cannot be empty")
+    if len(toks) >= 2 and toks[0] == "/usr/bin/env" and toks[1].startswith("GX_OUT_DIR="):
+        toks[1] = "GX_OUT_DIR={out.dir}"
+        return tuple(toks)
+    return ("/usr/bin/env", "GX_OUT_DIR={out.dir}", *toks)
 
 
 def harness_root() -> Path:
@@ -360,13 +401,18 @@ class MethodSpec:
     package_id: str | None = None
     package_version: str | None = None
     package_sha: str | None = None
+    limitations: str = ""
+    method_card: Mapping[str, Any] = field(default_factory=dict)
+    input_slots: Mapping[str, Any] = field(default_factory=dict)
+    env_id: str | None = None
+    reusable: bool = False
 
     def to_summary(self) -> dict[str, Any]:
         req_params = sorted({
             pm for tok in self.argv_template for pm in _PARAM_PH_RE.findall(tok)
             if pm not in self.parameter_defaults
         })
-        return {
+        out: dict[str, Any] = {
             "id": self.method_id,
             "capability_version": self.capability_version,
             "description": self.description,
@@ -380,6 +426,24 @@ class MethodSpec:
             "parameter_defaults": dict(self.parameter_defaults),
             "gpu_required": self.resources.get("gpu") is not None,
             "has_verifier": self.verifier is not None,
+        }
+        if self.limitations:
+            out["limitations_hint"] = (self.limitations[:87] + "...") if len(self.limitations) > 90 else self.limitations
+        return out
+
+    def to_detail(self) -> dict[str, Any]:
+        """Full on-demand Method Card returned by gx_find(ref=<method_id>)."""
+        return {
+            **self.to_summary(),
+            "limitations": self.limitations,
+            "method_card": dict(self.method_card),
+            "input_slots": dict(self.input_slots),
+            "output_types": dict(self.output_types),
+            "resources": dict(self.resources),
+            "env_id": self.env_id,
+            "env_python": self.env_python,
+            "verifier": dict(self.verifier) if self.verifier else None,
+            "argv_template": list(self.argv_template),
         }
 
     def to_bound_call(
@@ -412,7 +476,18 @@ class MethodSpec:
             if src_ref is None and art.origin_ref:
                 if store.conn.execute("SELECT 1 FROM jobs WHERE job_id=? AND run_id=?", (art.origin_ref, run_id)).fetchone():
                     src_ref = art.origin_ref
-            # If caller named an upstream output on a producer job, verify ref matches that exact output (Bug #5!)
+            # If caller named an upstream output on a producer job (or reused artifact), verify ref matches that exact output (Bug #5!)
+            if out_name and not src_ref and art.origin_ref and art.origin_ref.startswith("reused:"):
+                rev_row = store.conn.execute(
+                    "SELECT payload_json FROM events WHERE run_id=? AND kind='job.reused' AND subject_id=? LIMIT 1",
+                    (run_id, art.ref),
+                ).fetchone()
+                if rev_row is not None:
+                    rpay = strict_json_loads(rev_row["payload_json"], require_object=True)
+                    if rpay.get("output_name") and str(rpay["output_name"]) != str(out_name):
+                        raise SchemaInvalid(
+                            f"input role {role!r} bound ref {art.ref} does not match reused output {out_name!r} (actual {rpay['output_name']!r})"
+                        )
             if src_ref and out_name:
                 jrow = store.conn.execute("SELECT completion_ref FROM jobs WHERE job_id=? AND run_id=?", (src_ref, run_id)).fetchone()
                 if jrow and jrow["completion_ref"]:
@@ -426,7 +501,16 @@ class MethodSpec:
                             )
             # Infer staged filename extension when caller passed bare ref without `output` (prevents Gemmi/BioPython `.bin` crashes!)
             if not out_name:
-                if src_ref:
+                if art.origin_ref and art.origin_ref.startswith("reused:"):
+                    rev_row = store.conn.execute(
+                        "SELECT payload_json FROM events WHERE run_id=? AND kind='job.reused' AND subject_id=? LIMIT 1",
+                        (run_id, art.ref),
+                    ).fetchone()
+                    if rev_row is not None:
+                        rpay = strict_json_loads(rev_row["payload_json"], require_object=True)
+                        if rpay.get("output_name"):
+                            out_name = str(rpay["output_name"])
+                if not out_name and src_ref:
                     jrow = store.conn.execute("SELECT completion_ref FROM jobs WHERE job_id=? AND run_id=?", (src_ref, run_id)).fetchone()
                     if jrow and jrow["completion_ref"]:
                         comp = artifacts.read_json(str(jrow["completion_ref"]), run_id=run_id)
@@ -558,6 +642,15 @@ class MethodSpec:
             ph = self.placeholder_values
             eff_argv = [_BRACED_RE.sub(lambda m: ph.get(m.group(1), m.group(0)), t) for t in eff_argv]
 
+        # Validate that an executable command actually remains after `/usr/bin/env KEY=VAL` prefix!
+        cmd_idx = 0
+        if eff_argv and eff_argv[0] == "/usr/bin/env":
+            cmd_idx = 1
+            while cmd_idx < len(eff_argv) and "=" in eff_argv[cmd_idx] and not eff_argv[cmd_idx].startswith("-"):
+                cmd_idx += 1
+        if cmd_idx >= len(eff_argv):
+            raise SchemaInvalid(f"{self.capability_version}: empty command remaining in argv_template after expansion")
+
         # 4. Snapshot script bytes into immutable ArtifactStore blob for brain-authored scripts so runs stay reproducible
         eff_entry: str | None = str(self.entry_script) if self.entry_script is not None else None
         if self.source_mode == "script" and self.entry_script is not None and self.entry_script.is_file():
@@ -628,6 +721,11 @@ def load_python_script_spec(
                 if isinstance(val, Mapping):
                     spec_doc = dict(val)
                 break
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "GX_METHOD_SPEC" and node.value is not None:
+                val = ast.literal_eval(node.value)
+                if isinstance(val, Mapping):
+                    spec_doc = dict(val)
+                break
     except (SyntaxError, ValueError, UnicodeDecodeError):
         spec_doc = None
 
@@ -669,13 +767,16 @@ def load_python_script_spec(
                 a.extend([f"--{pn.replace('_', '-')}", f"{{param.{pn}}}"])
             a.extend(["--out", "{out.dir}"])
             argv = tuple(a)
-        res = {**_DEFAULT_RESOURCES, **(spec_doc.get("resources") if isinstance(spec_doc.get("resources"), Mapping) else {})}
+        res = {**_DEFAULT_SCRIPT_RESOURCES, **(spec_doc.get("resources") if isinstance(spec_doc.get("resources"), Mapping) else {})}
+        py_paths = [str(p.parent), *bio_library_paths()]
+        decl_env = {"PYTHONPATH": os.pathsep.join(py_paths), "GX_WORK_DIR": str(p.parent)}
         return MethodSpec(
             method_id=cap_ref,
             capability_version=cap_ref,
             description=str(spec_doc.get("description") or f"Single-file script {p.name}"),
-            argv_template=argv,
+            argv_template=_with_gx_out_dir(argv),
             entry_script=p,
+            launch_env=decl_env,
             input_roles=tuple(roles),
             optional_roles=frozenset(opt_roles),
             expected_outputs=tuple(outs),
@@ -715,12 +816,13 @@ def load_python_script_spec(
         method_id=p.name,
         capability_version=f"{stem}@local",
         description=f"Local Python script {p.name}",
-        argv_template=tuple(a),
+        argv_template=_with_gx_out_dir(a),
         entry_script=p,
         launch_env=script_env,
         input_roles=tuple(roles),
         optional_roles=frozenset(roles),
         expected_outputs=(),
+        resources=dict(_DEFAULT_SCRIPT_RESOURCES),
         code_closure=canonical_sha256({"schema": "gx.v3.script/1", "sha256": sha}),
         source_mode="script",
         package_id=stem,
@@ -771,6 +873,8 @@ def load_installed_method_spec(catalog: Catalog, key: Key, capability_version: s
     }
     env_py, ph_vals = resolve_manifest_placeholders(man)
     mcard = man.get("method_card") if isinstance(man.get("method_card"), Mapping) else {}
+    fam = str(mcard.get("family") or "").strip().lower()
+    is_reusable = (not bool(mc.get("disable_cross_node_reuse"))) and (fam not in _NON_REUSABLE_FAMILIES)
     return MethodSpec(
         method_id=capability_version,
         capability_version=capability_version,
@@ -794,6 +898,11 @@ def load_installed_method_spec(catalog: Catalog, key: Key, capability_version: s
         package_id=pm.package.pin.id,
         package_version=pm.package.pin.version,
         package_sha=pm.package.pin.digest,
+        limitations=str(man.get("limitations") or "").strip(),
+        method_card=dict(mcard),
+        input_slots=dict(in_slots) if isinstance(in_slots, Mapping) else {},
+        env_id=str(man.get("env_id") or "") or None,
+        reusable=is_reusable,
     )
 
 
@@ -891,9 +1000,27 @@ class UnifiedCatalog:
             return matches[-1]
         return None
 
+    def describe_method(self, name: str, *, work_dir: Path | None = None) -> dict[str, Any] | None:
+        if name in ("post_filter", "post_filter@builtin"):
+            return dict(_BUILTIN_POST_FILTER_CARD)
+        if name in self._callables:
+            return dict(self._callables[name][1])
+        spec = self.resolve_method(name, work_dir=work_dir)
+        if spec is not None:
+            return spec.to_detail()
+        return None
+
     def search(self, *, query: str | None = None, kind: str | None = None, limit: int = 30) -> list[dict[str, Any]]:
         self._ensure_installed()
         items: list[dict[str, Any]] = []
+        if kind in (None, "method", "tool", "filter"):
+            items.append({
+                "id": _BUILTIN_POST_FILTER_CARD["id"],
+                "kind": _BUILTIN_POST_FILTER_CARD["kind"],
+                "source_mode": "builtin",
+                "description": _BUILTIN_POST_FILTER_CARD["description"],
+                "inputs": list(_BUILTIN_POST_FILTER_CARD["inputs"]),
+            })
         if kind in (None, "tool", "mcp", "method"):
             for name, (_fn, meta) in sorted(self._callables.items()):
                 items.append(dict(meta))

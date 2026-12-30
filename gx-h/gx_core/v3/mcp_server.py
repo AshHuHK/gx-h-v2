@@ -10,7 +10,7 @@ import subprocess
 import sys
 from typing import Any, Mapping
 
-from .evidence import scan_all_events
+from ..v2.store import open_store
 from .session import CLASH_HTTP_PROXY, CLASH_SOCKS_PROXY, ResearchSession
 
 
@@ -93,7 +93,33 @@ def make_codex_child_runner(
             "-C", str(cwd),
             "-",
         ]
-        proc = subprocess.run(cmd, input=prompt, capture_output=True, text=True, env=env, timeout=1800)
+        if info.get("background"):
+            # Launch detached reaper subprocess so child survives parent MCP server disconnect/restart!
+            sub_dir = (workspace.resolve() / "jobs" / "_subagents")
+            sub_dir.mkdir(parents=True, exist_ok=True)
+            spec_path = sub_dir / f"{child_seat_id}.json"
+            spec_doc = {
+                "db_path": str((workspace.resolve() / "project.db")),
+                "run_id": run_id,
+                "seat_id": child_seat_id,
+                "parent": str(info.get("parent") or "lead"),
+                "issue": str(info.get("issue") or "default"),
+                "blind": blind,
+                "cmd": cmd,
+                "prompt": prompt,
+                "codex_home": str(codex_home) if codex_home else None,
+                "cleanup_seat_dir": info["sandbox"]["seat_dir"] if (blind and isinstance(info.get("sandbox"), Mapping)) else None,
+            }
+            spec_path.write_text(json.dumps(spec_doc, ensure_ascii=False), encoding="utf-8")
+            reaper_env = {**env, "PYTHONPATH": py_path}
+            p_bg = subprocess.Popen(
+                [py_exe, "-B", "-m", "gx_core.v3.mcp_server", "--run-child-detached", str(spec_path)],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                cwd=str(cwd), env=reaper_env, start_new_session=True,
+            )
+            return {"seat_id": child_seat_id, "blind": blind, "detached": True, "pid": p_bg.pid}
+
+        proc = subprocess.run(cmd, input=prompt, capture_output=True, text=True, env=env, timeout=None)
         return {
             "seat_id": child_seat_id,
             "blind": blind,
@@ -102,7 +128,53 @@ def make_codex_child_runner(
             "stderr_tail": (proc.stderr or "")[-1000:] if proc.returncode != 0 else "",
         }
 
+    _run_child._supports_detached_bg = True  # type: ignore[attr-defined]
     return _run_child
+
+
+def _run_detached_child_spec(spec_path: Path) -> int:
+    """Detached child reaper: runs Codex child and durably writes subagent.completed + outbox even after MCP disconnect."""
+    spec = json.loads(spec_path.read_text(encoding="utf-8"))
+    env = {
+        **os.environ,
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "HTTP_PROXY": os.environ.get("HTTP_PROXY") or CLASH_HTTP_PROXY,
+        "HTTPS_PROXY": os.environ.get("HTTPS_PROXY") or CLASH_HTTP_PROXY,
+        "ALL_PROXY": os.environ.get("ALL_PROXY") or CLASH_SOCKS_PROXY,
+        "NO_PROXY": "localhost,127.0.0.1,::1",
+    }
+    if spec.get("codex_home"):
+        env["CODEX_HOME"] = str(spec["codex_home"])
+    rc: int | None = None
+    out_tail = ""
+    err_tail = ""
+    err_msg: str | None = None
+    try:
+        proc = subprocess.run(list(spec["cmd"]), input=str(spec["prompt"]), capture_output=True, text=True, env=env, timeout=None)
+        rc = int(proc.returncode)
+        out_tail = (proc.stdout or "")[-2000:]
+        err_tail = (proc.stderr or "")[-1000:] if rc != 0 else ""
+    except Exception as exc:
+        err_msg = f"{type(exc).__name__}: {exc}"
+    ok = (err_msg is None) and (rc == 0)
+    payload_c = {
+        "issue": str(spec.get("issue") or "default"),
+        "seat_id": str(spec["seat_id"]),
+        "parent": str(spec.get("parent") or "lead"),
+        "blind": bool(spec.get("blind", False)),
+        "status": "OK" if ok else "FAILED",
+        "returncode": rc,
+        "output_tail": out_tail,
+        "stderr_tail": err_tail,
+        "error": err_msg,
+    }
+    with open_store(Path(spec["db_path"])) as bg_store:
+        with bg_store.tx():
+            ceid = bg_store.append(str(spec["run_id"]), "subagent.completed", str(spec["seat_id"]), payload_c, subject_id=str(spec["seat_id"]))
+            bg_store.enqueue_outbox(f"subagent.completed:{spec['run_id']}:{spec['seat_id']}:{ceid}", ceid)
+    if spec.get("cleanup_seat_dir"):
+        shutil.rmtree(str(spec["cleanup_seat_dir"]), ignore_errors=True)
+    return 0
 
 
 class GXv3MCPServer:
@@ -113,8 +185,9 @@ class GXv3MCPServer:
         self.seat_id = seat_id
         self.issue = issue
         self._delivered_eids: set[int] = set()
+        self._pending_ack_keys: list[str] = []
 
-    def _drain_notifications(self) -> list[str]:
+    def _collect_notifications(self) -> tuple[list[str], list[str], list[int]]:
         seat = self.session._seat(self.seat_id)
         blind = bool(seat["blind"])
         if not blind:
@@ -123,27 +196,39 @@ class GXv3MCPServer:
             except Exception:
                 pass
         notes: list[str] = []
-        new_eids: list[int] = []
-        for ev in scan_all_events(self.session.store, self.session.run_id):
-            eid = int(ev["event_id"])
+        ack_keys: list[str] = []
+        eids: list[int] = []
+        # Read durable unacknowledged outbox rows so MCP server restarts NEVER redeliver acknowledged notifications!
+        for ob in self.session.store.pending_outbox(self.session.run_id):
+            eid = int(ob["event_id"])
             if eid in self._delivered_eids:
                 continue
-            k, p = ev["kind"], ev["payload"]
+            k, p, okey = ob["kind"], ob["payload"], str(ob["idempotency_key"])
             if k == "message.sent" and p.get("to") in (self.seat_id, "all") and p.get("from") != self.seat_id:
                 notes.append(f"[Inbox from {p.get('from')}]: {p.get('text')} (refs={p.get('refs') or []})")
-                new_eids.append(eid)
+                eids.append(eid)
+                if p.get("to") == self.seat_id or (p.get("to") == "all" and self.seat_id == "lead"):
+                    ack_keys.append(okey)
             elif not blind and k == "job.terminal" and self.seat_id == "lead":
                 notes.append(f"[Job finished]: job_id={p.get('job_id')} status={p.get('status')} verdict={p.get('scientific_verdict')}")
-                new_eids.append(eid)
-        self._delivered_eids.update(new_eids)
-        if new_eids:
-            new_set = set(new_eids)
-            for ob in self.session.store.pending_outbox(self.session.run_id):
-                if int(ob["event_id"]) in new_set:
-                    self.session.store.ack(str(ob["idempotency_key"]))
-        return notes
+                eids.append(eid)
+                ack_keys.append(okey)
+            elif k == "subagent.completed" and p.get("parent") == self.seat_id:
+                raw_tail = str(p.get("output_tail") or p.get("error") or p.get("stderr_tail") or "")
+                tail = raw_tail[-500:]
+                notes.append(f"[Subagent finished]: seat_id={p.get('seat_id')} status={p.get('status')} rc={p.get('returncode')} tail={tail}")
+                eids.append(eid)
+                ack_keys.append(okey)
+        return notes, ack_keys, eids
 
-    def handle_request(self, msg: Mapping[str, Any]) -> dict[str, Any] | None:
+    def _commit_acks(self, ack_keys: list[str], eids: list[int]) -> None:
+        self._delivered_eids.update(eids)
+        for okey in ack_keys:
+            self.session.store.ack(okey)
+
+    def handle_request(self, msg: Mapping[str, Any], *, auto_ack: bool = True) -> dict[str, Any] | None:
+        self._pending_ack_keys = []
+        self._pending_ack_eids: list[int] = []
         method = str(msg.get("method") or "")
         req_id = msg.get("id")
         params = msg.get("params") if isinstance(msg.get("params"), Mapping) else {}
@@ -173,13 +258,22 @@ class GXv3MCPServer:
             targs = params.get("arguments") if isinstance(params.get("arguments"), Mapping) else {}
             try:
                 res = self.session.dispatch(tname, targs, seat_id=self.seat_id, issue=self.issue)
-                notes = self._drain_notifications()
+                notes, ack_keys, eids = self._collect_notifications()
                 if notes:
                     res = {**res, "_gx_notifications": notes}
+                if auto_ack:
+                    self._commit_acks(ack_keys, eids)
+                else:
+                    self._pending_ack_keys = ack_keys
+                    self._pending_ack_eids = eids
+                mcp_img = res.pop("_mcp_image", None) if isinstance(res, dict) else None
+                content: list[dict[str, Any]] = [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}]
+                if isinstance(mcp_img, Mapping) and mcp_img.get("data") and mcp_img.get("mimeType"):
+                    content.append({"type": "image", "data": str(mcp_img["data"]), "mimeType": str(mcp_img["mimeType"])})
                 return {
                     "jsonrpc": "2.0", "id": req_id,
                     "result": {
-                        "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}],
+                        "content": content,
                         "isError": False,
                     },
                 }
@@ -219,7 +313,7 @@ class GXv3MCPServer:
                 req = json.loads(raw.decode("utf-8"))
             except Exception:
                 continue
-            resp = self.handle_request(req)
+            resp = self.handle_request(req, auto_ack=False)
             if resp is None:
                 continue
             body = json.dumps(resp, ensure_ascii=False).encode("utf-8")
@@ -228,20 +322,31 @@ class GXv3MCPServer:
             else:
                 out.write(body + b"\n")
             out.flush()
+            # Commit outbox acknowledgments ONLY AFTER stdout write + flush succeeded (prevents BrokenPipe loss!)
+            if self._pending_ack_keys or self._pending_ack_eids:
+                self._commit_acks(self._pending_ack_keys, self._pending_ack_eids)
+                self._pending_ack_keys = []
+                self._pending_ack_eids = []
 
 
 def main(argv: list[str] | None = None) -> int:
     from .cli import open_v3_workspace
 
     ap = argparse.ArgumentParser(prog="gx-v3-mcp", description="GX v3 7-tool MCP stdio server")
-    ap.add_argument("--workspace", required=True)
+    ap.add_argument("--workspace")
     ap.add_argument("--run-id")
     ap.add_argument("--seat-id", default="lead")
     ap.add_argument("--issue", default="default")
     ap.add_argument("--model", default="gpt-6.3-astra")
     ap.add_argument("--effort", default="max")
     ap.add_argument("--codex-home")
+    ap.add_argument("--run-child-detached", help="Internal detached background subagent reaper spec JSON")
     args = ap.parse_args(argv)
+
+    if args.run_child_detached:
+        return _run_detached_child_spec(Path(args.run_child_detached))
+    if not args.workspace:
+        ap.error("--workspace is required")
 
     sess, rid = open_v3_workspace(Path(args.workspace), run_id=args.run_id)
     try:

@@ -78,7 +78,25 @@
     "蛋白设计": "protein_design mpnn",
     "预测": "predict",
     "thermostability": "stability tm ddg thermompnn",
-    "docking": "dock ligand"
+    "docking": "dock ligand",
+    "ppi": "interface binding complex epistasis ddg",
+    "affinity": "binding affinity ddg fold",
+    "msa": "msa alignment evolution conservation",
+    "rosetta": "pyrosetta interface ddg physics",
+    "boltz": "boltz2 fold affinity",
+    "esm": "esm2 variant epistasis"
+  },
+  "uri_shorthands": {
+    "pdb": {
+      "default": "https://files.rcsb.org/download/{id_upper}.cif",
+      "with_ext": "https://files.rcsb.org/download/{stem_upper}.{ext_lower}"
+    },
+    "uniprot": {
+      "default": "https://rest.uniprot.org/uniprotkb/{id}.fasta"
+    },
+    "pmid": {
+      "default": "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pubmed&id={id_quoted}&retmode=xml"
+    }
   },
   "schema_compatibility": {
     "aliases": [
@@ -86,9 +104,15 @@
       ["gx.enzyme_assay/2", "gx.glycosidase_activity_assay/1", "bio.enzyme_assay/1"],
       ["gx.enzyme_substrate/1", "bio.enzyme_substrate/1"],
       ["bio.structure/1", "pdb", "mmcif", "cif"],
-      ["bio.sequence_fasta/1", "fasta"]
+      ["bio.sequence_fasta/1", "fasta"],
+      ["bio.msa_a3m/1", "a3m", "msa"]
     ],
     "method_slots": {
+      "bio-fold": ["bio.structure/1", "bio.sequence_fasta/1", "bio.msa_a3m/1", "ligand"],
+      "bio-msa": ["bio.structure/1", "bio.sequence_fasta/1"],
+      "bio-score-variants": ["bio.structure/1", "bio.sequence_fasta/1", "table"],
+      "bio-physics-energy": ["bio.structure/1", "table", "ligand"],
+      "bio-design": ["bio.structure/1"],
       "enzyme-panel-build": ["bio.structure/1", "bio.sequence_fasta/1", "gx.enzyme_assay/2"],
       "enzyme-catpred": ["gx.enzyme_variant_panel/2", "gx.enzyme_substrate/1", "gx.enzyme_assay/2"],
       "enzyme-thermompnn": ["gx.enzyme_variant_panel/2", "bio.structure/1"],

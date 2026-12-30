@@ -82,21 +82,57 @@ def harness_root() -> Path:
 
 def _load_direct_library_manifest(hroot: Path | None = None) -> dict[str, Any]:
     root = (hroot or harness_root()).resolve()
-    p = root / "gx_libs" / "direct_bio_libraries.json"
-    if not p.is_file():
-        return {"paths": [], "libraries": [], "search_aliases": {}, "schema_compatibility": {}}
-    try:
-        doc = strict_json_loads(p.read_bytes(), require_object=True)
-        aliases = {str(k).lower(): str(v).lower() for k, v in (doc.get("search_aliases") or {}).items() if isinstance(v, str)}
+    paths: list[str] = []
+    libraries: list[dict[str, Any]] = []
+    aliases: dict[str, str] = {}
+    sc_aliases: list[list[str]] = []
+    sc_slots: dict[str, list[str]] = {}
+    fmt_map: dict[str, list[str]] = {}
+    uri_shorthands: dict[str, dict[str, str]] = {}
+    manifest_files: list[Path] = []
+    main_p = root / "gx_libs" / "direct_bio_libraries.json"
+    if main_p.is_file():
+        manifest_files.append(main_p)
+    ddir = root / "gx_libs" / "domains"
+    if ddir.is_dir():
+        manifest_files.extend(sorted(ddir.glob("*.json")))
+    for p in manifest_files:
+        try:
+            doc = strict_json_loads(p.read_bytes(), require_object=True)
+        except Exception:
+            continue
+        paths.extend(str(x) for x in (doc.get("paths") or ()) if str(x) not in paths)
+        libraries.extend(dict(x) for x in (doc.get("libraries") or ()) if isinstance(x, Mapping))
+        for k, v in (doc.get("search_aliases") or {}).items():
+            if isinstance(v, str):
+                aliases[str(k).lower()] = v.lower()
         sc = doc.get("schema_compatibility")
-        return {
-            "paths": list(doc.get("paths") or ()),
-            "libraries": [dict(x) for x in (doc.get("libraries") or ()) if isinstance(x, Mapping)],
-            "search_aliases": aliases,
-            "schema_compatibility": dict(sc) if isinstance(sc, Mapping) else {},
-        }
-    except Exception:
-        return {"paths": [], "libraries": [], "search_aliases": {}, "schema_compatibility": {}}
+        if isinstance(sc, Mapping):
+            for grp in sc.get("aliases") or ():
+                if isinstance(grp, Sequence) and not isinstance(grp, (str, bytes)):
+                    sc_aliases.append([str(x) for x in grp])
+            for mb, tps in (sc.get("method_slots") or {}).items():
+                if isinstance(tps, Sequence) and not isinstance(tps, (str, bytes)):
+                    sc_slots.setdefault(str(mb).lower(), []).extend(str(t) for t in tps)
+        for ext, toks in (doc.get("format_map") or {}).items():
+            if isinstance(toks, Sequence) and not isinstance(toks, (str, bytes)):
+                fmt_map.setdefault(str(ext).lower().lstrip("."), []).extend(str(t).lower() for t in toks)
+        for prefix, cfg in (doc.get("uri_shorthands") or {}).items():
+            if isinstance(cfg, Mapping) and isinstance(cfg.get("default"), str):
+                uri_shorthands[str(prefix).lower().rstrip(":")] = {str(k): str(v) for k, v in cfg.items() if isinstance(v, str)}
+    return {
+        "paths": paths,
+        "libraries": libraries,
+        "search_aliases": aliases,
+        "schema_compatibility": {"aliases": sc_aliases, "method_slots": sc_slots},
+        "format_map": fmt_map,
+        "uri_shorthands": uri_shorthands,
+    }
+
+
+def domain_uri_shorthands(hroot: Path | None = None) -> dict[str, dict[str, str]]:
+    """Domain-agnostic URI shorthand templates loaded from gx_libs manifests (zero domain hardcoding in core)."""
+    return _load_direct_library_manifest(hroot)["uri_shorthands"]
 
 
 def _search_aliases(hroot: Path | None = None) -> dict[str, str]:
@@ -505,6 +541,7 @@ class MethodSpec:
     input_slots: Mapping[str, Any] = field(default_factory=dict)
     env_id: str | None = None
     reusable: bool = False
+    tier: str = ""
 
     def to_summary(self) -> dict[str, Any]:
         req_params = sorted({
@@ -526,6 +563,7 @@ class MethodSpec:
             "gpu_required": self.resources.get("gpu") is not None,
             "gpu_optional": bool(self.gpu_resources),
             "has_verifier": self.verifier is not None,
+            **({"tier": self.tier} if self.tier else {}),
         }
         if self.limitations:
             out["limitations_hint"] = (self.limitations[:87] + "...") if len(self.limitations) > 90 else self.limitations
@@ -723,7 +761,37 @@ class MethodSpec:
         eff_base_resources = dict(self.resources)
         if self.gpu_resources and str(eff_params.get("device") or "").strip().lower() in ("cuda", "gpu"):
             eff_base_resources.update(self.gpu_resources)
-        ops_cfg = {"schema": "gx.ops/1", "job": [{"match": {"capabilities": [self.capability_version]}, "set": dict(ops)}]} if ops else None
+        eff_ops = dict(ops) if ops else {}
+        eff_env_py = self.env_python
+        if "env_id" in eff_ops:
+            req_eid = str(eff_ops.pop("env_id") or "").strip()
+            if req_eid:
+                s_envs = load_site_environments()
+                if req_eid not in s_envs:
+                    raise SchemaInvalid(f"unknown ops.env_id: {req_eid!r}")
+                eff_env_py = str(s_envs[req_eid].get("python") or "") or eff_env_py
+        # Opt-in GPU for ANY brain-authored script via ops={'gpu_mib': 16384} (forward-compatible with gpu_count)
+        req_gpu_mib = eff_ops.pop("gpu_mib", None)
+        req_gpu_count = eff_ops.pop("gpu_count", None)
+        req_gpu_scope = eff_ops.pop("gpu_scope", None)
+        if req_gpu_mib is not None:
+            if isinstance(req_gpu_mib, bool) or not isinstance(req_gpu_mib, int) or req_gpu_mib <= 0:
+                raise SchemaInvalid(f"ops.gpu_mib must be a positive integer, got {req_gpu_mib!r}")
+            eff_base_resources["gpu"] = {
+                "memory_mib": int(req_gpu_mib),
+                "scope": str(req_gpu_scope or "script_gpu"),
+                **({"count": int(req_gpu_count)} if req_gpu_count is not None else {}),
+            }
+        # Forward-compatible multi-GPU schema check (keeps STAGE0_DIFF=0 today; ready for multi-GPU Stage 0 upgrade!)
+        if isinstance(eff_base_resources.get("gpu"), Mapping):
+            g_spec = dict(eff_base_resources["gpu"])
+            g_cnt = int(g_spec.pop("count", 1))
+            if g_cnt < 1:
+                raise SchemaInvalid(f"gpu.count must be >= 1, got {g_cnt}")
+            if g_cnt > 1:
+                raise SchemaInvalid(f"single-job multi-GPU (count={g_cnt}) requires Stage 0 multi-slot upgrade; launch {g_cnt} concurrent 1-GPU jobs with wait=False instead")
+            eff_base_resources["gpu"] = g_spec
+        ops_cfg = {"schema": "gx.ops/1", "job": [{"match": {"capabilities": [self.capability_version]}, "set": eff_ops}]} if eff_ops else None
         resolved = resolve_policy(
             self.capability_version,
             base_resources=eff_base_resources,
@@ -762,7 +830,7 @@ class MethodSpec:
             launch_env=dict(self.launch_env),
             verifier=eff_verifier,
             effective_seeds=list(effective_seeds) if effective_seeds is not None else None,
-            env_python=self.env_python,
+            env_python=eff_env_py,
         )
 
 
@@ -868,6 +936,7 @@ def load_python_script_spec(
             input_slots=dict(spec_doc.get("input_slots") or {}) if isinstance(spec_doc.get("input_slots"), Mapping) else {},
             env_id=env_id,
             reusable=bool(spec_doc.get("reusable", False)),
+            tier=str(spec_doc.get("tier") or "").strip().lower(),
         )
 
     # Plain Python script (no GX_METHOD_SPEC needed — Codex-native freedom!)
@@ -1027,10 +1096,12 @@ class UnifiedCatalog:
                         self._methods[cap_ver] = load_installed_method_spec(cat, key, cap_ver)
                     except Exception:
                         continue
-        # Also discover optional zero-ceremony library methods in gx_libs/methods/ (STAGE0_DIFF=0!)
+        # Also discover optional zero-ceremony library methods in gx_libs/methods/ (including domain subdirs like bio/, chem/, omics/)
         mdir = harness_root() / "gx_libs" / "methods"
         if mdir.is_dir():
-            for pyf in sorted(mdir.glob("*.py")):
+            for pyf in sorted(mdir.rglob("*.py")):
+                if any(part.startswith("_") for part in pyf.relative_to(mdir).parts):
+                    continue
                 try:
                     sp = load_python_script_spec(pyf)
                     if sp.method_id not in self._methods:
@@ -1128,6 +1199,8 @@ class UnifiedCatalog:
         mt = (media_type or "").strip().lower()
         ext = Path(filename).suffix.lower().lstrip(".") if filename else ""
         fmt_map = {"cif": {"mmcif", "cif", "bio.structure/1"}, "mmcif": {"mmcif", "cif", "bio.structure/1"}, "pdb": {"pdb", "bio.structure/1"}, "fa": {"fasta", "bio.sequence_fasta/1"}, "fasta": {"fasta", "bio.sequence_fasta/1"}, "faa": {"fasta", "bio.sequence_fasta/1"}, "sdf": {"sdf", "ligand"}, "mol2": {"mol2", "ligand"}, "smi": {"smi", "ligand"}, "csv": {"csv", "table"}, "tsv": {"tsv", "table"}, "xlsx": {"xlsx", "table"}, "a3m": {"a3m", "msa"}}
+        for dext, dtoks in (_load_direct_library_manifest().get("format_map") or {}).items():
+            fmt_map.setdefault(dext, set()).update(dtoks)
         toks = set(fmt_map.get(ext, ()))
         if "mmcif" in mt:
             toks |= {"mmcif", "cif", "bio.structure/1"}
@@ -1154,13 +1227,41 @@ class UnifiedCatalog:
                 30 if t in expanded_stypes else (10 if len(t) >= 3 and t in ad_blob else 0) for t in toks
             )
             if sc > 0:
+                if spec.tier == "general":
+                    sc += 25
                 scored.append((-sc, spec.method_id, {"id": spec.method_id, "family": (spec.method_card or {}).get("family"), "inputs": list(spec.input_roles), "description": spec.description[:120]}))
         if toks & {"table", "csv"}:
             scored.append((-40, "post_filter", {"id": "post_filter", "family": "filter", "inputs": ["table"], "description": _BUILTIN_POST_FILTER_CARD["description"][:120]}))
         scored.sort(key=lambda x: (x[0], x[1]))
         return [x[2] for x in scored[:max(1, min(30, int(limit)))]]
 
-    def search(self, *, query: str | None = None, kind: str | None = None, limit: int = 30) -> list[dict[str, Any]]:
+    def _discover_workspace_scripts(self, extra_work_dirs: Sequence[Path] = ()) -> list[dict[str, Any]]:
+        """Discover executable/scientific scripts across work/, work/out/, and ancestor runs (e.g. .py, .cpp, .sh, .R)."""
+        exts = {".py", ".cpp", ".cc", ".c", ".sh", ".r", ".jl"}
+        out: list[dict[str, Any]] = []
+        seen_paths: set[str] = set()
+        dirs: list[tuple[Path, str]] = []
+        if self._work_dir and self._work_dir.is_dir():
+            dirs.append((self._work_dir, ""))
+        for idx, ad in enumerate(extra_work_dirs, start=1):
+            p_ad = Path(ad)
+            if p_ad.is_dir() and (not self._work_dir or p_ad.resolve() != self._work_dir.resolve()):
+                dirs.append((p_ad, f"prev{idx}:"))
+        for base, prefix in dirs:
+            scan_roots = [base] + ([base / "out"] if (base / "out").is_dir() else [])
+            for sr in scan_roots:
+                for f in sorted(sr.iterdir()):
+                    if not f.is_file() or f.name.startswith(".") or f.suffix.lower() not in exts:
+                        continue
+                    rstr = str(f.resolve())
+                    if rstr in seen_paths:
+                        continue
+                    seen_paths.add(rstr)
+                    rel = f.relative_to(base).as_posix()
+                    out.append({"id": f"{prefix}{rel}", "kind": "script", "path": rstr, "description": f"Workspace script {prefix}{rel}"})
+        return out
+
+    def search(self, *, query: str | None = None, kind: str | None = None, limit: int = 30, extra_work_dirs: Sequence[Path] = ()) -> list[dict[str, Any]]:
         self._ensure_installed()
         kn = {"skills": "skill", "methods": "method", "scripts": "script", "tools": "tool", "libraries": "library"}.get((kind or "").strip().lower(), (kind or "").strip().lower() or None)
         q = (query or "").strip().lower()
@@ -1171,13 +1272,15 @@ class UnifiedCatalog:
             front_items.extend(dict(meta) for _, (_, meta) in sorted(self._callables.items()))
         if kn in (None, "library", "object", "bridge"):
             front_items.extend(dict(lib) for lib in _direct_bio_libraries() if kn in (None, "library", lib["kind"]))
-        script_items = [{"id": p.name, "kind": "script", "path": str(p), "description": f"Local script {p.name}"} for p in sorted(self._work_dir.glob("*.py"))] if (kn in (None, "method", "script") and self._work_dir and self._work_dir.is_dir()) else []
+        script_items = self._discover_workspace_scripts(extra_work_dirs) if kn in (None, "method", "script") else []
         method_items: list[dict[str, Any]] = []
         if kn in (None, "method"):
             if "@" in q:
                 method_items = [{"kind": "method", **self._methods[m].to_summary(), "_meta": self._methods[m]} for m in sorted(self._methods)]
             else:
-                method_items = [{"kind": "method", **sp.to_summary(), **({"versions": vs} if len(vs) > 1 else {}), "_meta": sp} for sp, vs in self._dedup_methods()]
+                deduped = self._dedup_methods()
+                deduped.sort(key=lambda pair: (0 if pair[0].tier == "general" else 1, pair[0].method_id))
+                method_items = [{"kind": "method", **sp.to_summary(), **({"versions": vs} if len(vs) > 1 else {}), "_meta": sp} for sp, vs in deduped]
         skill_items = discover_optional_skills(include_keywords=bool(q)) if (kn == "skill" or (kn is None and q)) else []
         clean = lambda it: {k: v for k, v in it.items() if not k.startswith("_")}
 
@@ -1208,6 +1311,8 @@ class UnifiedCatalog:
                 for cs in tok_groups:
                     sc += 15 if any(c in iid for c in cs) else (6 if any(c in blob for c in cs) else 0)
                 if sc > 0:
+                    if isinstance(sp, MethodSpec) and sp.tier == "general":
+                        sc += 20
                     scored.append((-sc, iid, clean(it)))
             scored.sort(key=lambda x: (x[0], x[1]))
             return [x[2] for x in scored][:limit]

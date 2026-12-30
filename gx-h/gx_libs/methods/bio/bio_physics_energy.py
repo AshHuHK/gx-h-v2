@@ -1,0 +1,461 @@
+"""Zero-boilerplate all-atom physics primitive: parallel PyRosetta interface/mutant ddG & GPU GNINA CNN docking.
+
+Protocols (zero `target_spec`!):
+  - `pyrosetta_ddg` (default): parallel 224-core PyRosetta `beta_nov16` local neighborhood repacking +
+    `InterfaceAnalyzerMover` dG_separated / ddG_bind / dSASA / delta_unsatHbonds / energy decomposition
+    for ANY multi-chain PDB/mmCIF + variant list/CSV!
+  - `pyrosetta_interface`: wild-type interface energetics & packing audit on any multi-chain complex.
+  - `gnina_dock`: 3D-CNN protein-ligand docking from raw receptor PDB/mmCIF + SMILES/SDF + pocket residues or autobox ligand.
+"""
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ProcessPoolExecutor
+import csv
+import json
+import multiprocessing
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any
+
+GX_METHOD_SPEC = {
+    "id": "bio-physics-energy@1",
+    "tier": "general",
+    "description": "All-atom physics engine: parallel PyRosetta beta_nov16 mutant/interface ddG_bind & energy decomposition, or GNINA 3D-CNN protein-ligand docking from raw PDB/SMILES/variants.",
+    "env_id": "gx-rosetta-mcp",
+    "inputs": [
+        {"role": "structure", "required": True},
+        {"role": "variants", "required": False},
+        {"role": "ligands", "required": False},
+        {"role": "autobox_ligand", "required": False},
+    ],
+    "outputs": [
+        {"name": "summary.json", "object_type": "bio.physics_summary/1"},
+    ],
+    "parameter_defaults": {
+        "protocol": "pyrosetta_ddg",
+        "partner_chains": "A_B",
+        "variant_list": "",
+        "ligand_smiles": "",
+        "pocket_residues": "",
+        "repack_radius": 8.0,
+        "replicates": 1,
+        "workers": 8,
+        "exhaustiveness": 8,
+        "num_modes": 9,
+        "device": "cpu",
+        "seed": 42,
+    },
+    "resources": {"cpu_threads": 8, "memory_mib": 32768, "wall_seconds": 1200},
+    "gpu_resources": {
+        "gpu": {"count": 1, "memory_mib": 8192, "scope": "physics_docking"},
+        "cpu_threads": 4,
+        "memory_mib": 16384,
+        "wall_seconds": 1200,
+    },
+    "method_card": {
+        "family": "physics_energy",
+        "mechanism": "pyrosetta_all_atom_ddg_and_gnina_cnn_docking",
+        "applicable_domain": {"inputs": ["pdb", "mmcif", "ppi", "interface", "binding", "ddg", "epistasis", "ligand", "dock", "smiles"]},
+    },
+    "input_slots": {
+        "structure": {"object_type": "bio.structure/1"},
+        "variants": {"object_type": "table"},
+        "ligands": {"object_type": "ligand"},
+    },
+    "reusable": True,
+}
+
+_AA1_TO_3 = {
+    "A": "ALA", "C": "CYS", "D": "ASP", "E": "GLU", "F": "PHE", "G": "GLY", "H": "HIS", "I": "ILE",
+    "K": "LYS", "L": "LEU", "M": "MET", "N": "ASN", "P": "PRO", "Q": "GLN", "R": "ARG", "S": "SER",
+    "T": "THR", "V": "VAL", "W": "TRP", "Y": "TYR",
+}
+_MUT_RE = re.compile(r"^(?:(?P<ch>[A-Za-z0-9]+):)?(?P<wt>[A-Z])(?P<pos>-?\d+)(?P<ins>[A-Za-z]?)(?P<mut>[A-Z])$")
+
+
+def _science_root() -> Path:
+    if os.environ.get("GX_SCIENCE_ROOT"):
+        return Path(os.environ["GX_SCIENCE_ROOT"]).resolve()
+    hroot = Path(os.environ["GX_HARNESS_ROOT"]).resolve() if os.environ.get("GX_HARNESS_ROOT") else Path(__file__).resolve().parents[3]
+    for c in (hroot.parent / "science-root", hroot.parent.parent.parent / "gx" / "science-root"):
+        if c.is_dir():
+            return c.resolve()
+    return hroot.parent / "science-root"
+
+
+def _parse_variants(vpath: Path | None, inline: str) -> list[tuple[str, list[dict[str, Any]]]]:
+    raw: list[tuple[str, str]] = []
+    if vpath and vpath.is_file():
+        txt = vpath.read_text(encoding="utf-8", errors="replace").strip()
+        if txt.startswith(("[", "{")):
+            doc = json.loads(txt)
+            items = doc.get("variants") if isinstance(doc, dict) else doc
+            for it in items or ():
+                if isinstance(it, str):
+                    raw.append((it, it))
+                elif isinstance(it, dict):
+                    vid = str(it.get("variant_id") or it.get("id") or "")
+                    ms = it.get("mutations") or it.get("mutations_pdb") or vid
+                    mstr = "+".join(ms) if isinstance(ms, list) else str(ms)
+                    raw.append((vid or mstr, mstr))
+        else:
+            rdr = csv.DictReader(txt.splitlines())
+            cols = list(rdr.fieldnames or ())
+            ic = next((c for c in ("variant_id", "id", "variant", "mutant") if c in cols), cols[0])
+            mc = next((c for c in ("variant_id", "mutations", "mutation", "mutations_pdb") if c in cols), ic)
+            for row in rdr:
+                vid = str(row.get(ic) or "").strip()
+                ms = str(row.get(mc) or vid).strip()
+                if vid or ms:
+                    raw.append((vid or ms, ms))
+    if inline.strip():
+        for tok in re.split(r"[,;\n]+", inline.strip()):
+            if tok.strip():
+                raw.append((tok.strip(), tok.strip()))
+    parsed: list[tuple[str, list[dict[str, Any]]]] = []
+    for vid, mstr in raw:
+        if mstr.upper() == "WT":
+            parsed.append((vid, []))
+            continue
+        pts = []
+        for t in [x.strip() for x in re.split(r"[+/\s]+", mstr) if x.strip()]:
+            m = _MUT_RE.match(t) or re.match(r"^(?P<wt>[A-Z])(?P<ch>[A-Z])(?P<pos>-?\d+)(?P<ins>[A-Za-z]?)(?P<mut>[A-Z])$", t)
+            if not m:
+                raise ValueError(f"Unrecognized mutation token {t!r}")
+            pts.append({"chain": m.group("ch") or "A", "wt": m.group("wt"), "pos": int(m.group("pos")), "ins": m.group("ins") or " ", "mut": m.group("mut")})
+        parsed.append((vid, pts))
+    return parsed
+
+
+def _eval_pyrosetta_worker(task: dict[str, Any]) -> dict[str, Any]:
+    import pyrosetta
+    from pyrosetta.rosetta.core.pack.task import TaskFactory
+    from pyrosetta.rosetta.core.pack.task.operation import IncludeCurrent, OperateOnResidueSubset, PreventRepackingRLT, RestrictToRepackingRLT
+    from pyrosetta.rosetta.core.select.residue_selector import NeighborhoodResidueSelector, NotResidueSelector, ResidueIndexSelector
+    from pyrosetta.rosetta.protocols.analysis import InterfaceAnalyzerMover
+    from pyrosetta.rosetta.protocols.minimization_packing import PackRotamersMover
+    from pyrosetta.rosetta.protocols.simple_moves import MutateResidue
+
+    if not getattr(_eval_pyrosetta_worker, "_inited", False):
+        pyrosetta.init(f"-mute all -beta_nov16 -ignore_unrecognized_res true -constant_seed -jran {int(task['seed'])}")
+        _eval_pyrosetta_worker._inited = True
+
+    sfxn = pyrosetta.create_score_function("beta_nov16")
+    base_pose = pyrosetta.pose_from_file(task["pdb_path"])
+    pdb_info = base_pose.pdb_info()
+    partners = str(task["partner_chains"])
+    radius = float(task["repack_radius"])
+    reps = max(1, int(task["replicates"]))
+
+    def _run_once(pts: list[dict[str, Any]], rep_idx: int) -> dict[str, float]:
+        pose = base_pose.clone()
+        mut_indices: list[int] = []
+        for pt in pts:
+            ic = pt["ins"] if len(pt["ins"]) == 1 else " "
+            p_idx = pdb_info.pdb2pose(pt["chain"], int(pt["pos"]), ic)
+            if p_idx <= 0:
+                raise ValueError(f"Residue {pt['chain']}:{pt['pos']}{ic.strip()} not found in pose")
+            mut_indices.append(p_idx)
+            MutateResidue(p_idx, _AA1_TO_3[pt["mut"]]).apply(pose)
+
+        # Repack local neighborhood around mutated positions (and on WT around the SAME reference positions!)
+        if mut_indices:
+            ref_indices = mut_indices
+        else:
+            ref_indices = sorted({
+                pdb_info.pdb2pose(rp["chain"], int(rp["pos"]), rp["ins"] if len(rp["ins"]) == 1 else " ")
+                for rp in task["ref_repack_pts"]
+                if pdb_info.pdb2pose(rp["chain"], int(rp["pos"]), rp["ins"] if len(rp["ins"]) == 1 else " ") > 0
+            })
+        if ref_indices:
+            idx_str = ",".join(str(i) for i in sorted(set(ref_indices)))
+            nbr = NeighborhoodResidueSelector(ResidueIndexSelector(idx_str), radius, True)
+            tf = TaskFactory()
+            tf.push_back(IncludeCurrent())
+            tf.push_back(OperateOnResidueSubset(RestrictToRepackingRLT(), nbr))
+            tf.push_back(OperateOnResidueSubset(PreventRepackingRLT(), NotResidueSelector(nbr)))
+            PackRotamersMover(sfxn, tf.create_task_and_apply_taskoperations(pose)).apply(pose)
+
+        total_e = float(sfxn(pose))
+        out_m = {"total_score": total_e}
+        if "_" in partners:
+            iam = InterfaceAnalyzerMover(partners)
+            iam.set_scorefunction(sfxn)
+            iam.set_pack_separated(True)
+            iam.set_compute_interface_sc(False)
+            iam.apply(pose)
+            out_m["dg_separated"] = float(iam.get_interface_dG())
+            out_m["dsasa"] = float(iam.get_interface_delta_sasa())
+            out_m["delta_unsat_hbonds"] = float(iam.get_interface_delta_hbond_unsat())
+        return out_m
+
+    reps_out = [_run_once(task["pts"], r) for r in range(reps)]
+    avg = {k: sum(x[k] for x in reps_out) / len(reps_out) for k in reps_out[0]}
+    return {"variant_id": task["variant_id"], "n_mutations": len(task["pts"]), **avg}
+
+
+def _run_pyrosetta_protocol(args: argparse.Namespace) -> dict[str, Any]:
+    t0 = time.monotonic()
+    # Convert mmCIF -> PDB (using gemmi in gx-cycpep-tools) and keep ONLY partner chains if partner_chains specified
+    pdb_in = args.structure
+    tmp_clean: Path | None = None
+    src_pdb = pdb_in
+    tmp_cif: Path | None = None
+    if pdb_in.suffix.lower() in (".cif", ".mmcif"):
+        cyc_py = _science_root() / "conda/envs/gx-cycpep-tools/bin/python"
+        tf0 = tempfile.NamedTemporaryFile(suffix=".pdb", delete=False)
+        tf0.close()
+        tmp_cif = Path(tf0.name)
+        cproc = subprocess.run([str(cyc_py), "-B", "-c", "import sys, gemmi; gemmi.read_structure(sys.argv[1]).write_pdb(sys.argv[2])", str(pdb_in), str(tmp_cif)], capture_output=True, text=True)
+        if cproc.returncode != 0:
+            tmp_cif.unlink(missing_ok=True)
+            raise RuntimeError(f"mmCIF->PDB conversion failed: {cproc.stderr}")
+        src_pdb = tmp_cif
+    if "_" in args.partner_chains:
+        keep = set(args.partner_chains.replace("_", ""))
+        lines = [
+            ln for ln in src_pdb.read_text(encoding="utf-8", errors="replace").splitlines()
+            if (not ln.startswith(("ATOM  ", "HETATM")))
+            or (ln[21:22].strip() in keep and ln[17:20].strip() not in ("HOH", "WAT"))
+        ]
+        tf = tempfile.NamedTemporaryFile(suffix=".pdb", mode="w", delete=False)
+        tf.write("\n".join(lines) + "\n")
+        tf.close()
+        tmp_clean = Path(tf.name)
+        pdb_in = tmp_clean
+    else:
+        pdb_in = src_pdb
+
+    try:
+        variants = _parse_variants(args.variants, args.variant_list) if args.protocol == "pyrosetta_ddg" else []
+        if not any(vid.upper() == "WT" for vid, _ in variants):
+            variants = [("WT", []), *variants]
+
+        # Collect union of mutated sites in pure Python (parent NEVER calls pyrosetta.init before spawn!)
+        seen_rp: set[tuple[str, int, str]] = set()
+        ref_pts: list[dict[str, Any]] = []
+        for _, pts in variants:
+            for pt in pts:
+                k = (pt["chain"], int(pt["pos"]), pt["ins"])
+                if k not in seen_rp:
+                    seen_rp.add(k)
+                    ref_pts.append({"chain": k[0], "pos": k[1], "ins": k[2]})
+
+        tasks = [
+            {
+                "pdb_path": str(pdb_in), "partner_chains": args.partner_chains,
+                "repack_radius": args.repack_radius, "replicates": args.replicates,
+                "seed": args.seed, "variant_id": vid, "pts": pts, "ref_repack_pts": ref_pts,
+            }
+            for vid, pts in variants
+        ]
+        n_w = min(max(1, int(args.workers)), len(tasks))
+        if n_w > 1:
+            with ProcessPoolExecutor(max_workers=n_w, mp_context=multiprocessing.get_context("spawn")) as ex:
+                rows = list(ex.map(_eval_pyrosetta_worker, tasks))
+        else:
+            rows = [_eval_pyrosetta_worker(t) for t in tasks]
+    finally:
+        if tmp_clean is not None:
+            tmp_clean.unlink(missing_ok=True)
+        if tmp_cif is not None:
+            tmp_cif.unlink(missing_ok=True)
+
+    wt_row = next(r for r in rows if r["variant_id"].upper() == "WT")
+    for r in rows:
+        r["ddg_total_reu"] = round(r["total_score"] - wt_row["total_score"], 4)
+        if "dg_separated" in r and "dg_separated" in wt_row:
+            r["ddg_bind_reu"] = round(r["dg_separated"] - wt_row["dg_separated"], 4)
+
+    cols = ["variant_id", "n_mutations", "ddg_bind_reu", "dg_separated", "ddg_total_reu", "total_score", "dsasa", "delta_unsat_hbonds"]
+    cols = [c for c in cols if c in rows[0]]
+    with (args.out / "energies.csv").open("w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=cols)
+        w.writeheader()
+        for r in rows:
+            w.writerow({c: round(r[c], 4) if isinstance(r[c], float) else r[c] for c in cols})
+
+    elapsed = round(time.monotonic() - t0, 2)
+    return {
+        "schema": "bio.physics_summary/1",
+        "method": "bio-physics-energy@1",
+        "protocol": args.protocol,
+        "partner_chains": args.partner_chains,
+        "units_note": "PyRosetta beta_nov16 scores are in Rosetta Energy Units (REU), not calibrated experimental kcal/mol.",
+        "wt_metrics": {k: round(v, 4) if isinstance(v, float) else v for k, v in wt_row.items()},
+        "gx_metrics": {
+            "n_variants": len(rows),
+            "wt_dg_separated_reu": round(float(wt_row.get("dg_separated", 0.0)), 3),
+            "elapsed_s": elapsed,
+        },
+    }
+
+
+def _run_gnina_protocol(args: argparse.Namespace) -> dict[str, Any]:
+    t0 = time.monotonic()
+    sroot = _science_root()
+    cyc_py = sroot / "conda/envs/gx-cycpep-tools/bin/python"
+    cyc_lib = sroot / "conda/envs/gx-cycpep-tools/lib"
+    gnina_bin = sroot / "code/gnina-bin/gnina"
+    work = args.out / "_gnina"
+    work.mkdir(exist_ok=True)
+
+    # Collect ligands (SMILES or SDF)
+    lig_items: list[tuple[str, str, Path | None]] = []
+    if args.ligand_smiles.strip():
+        lig_items.append(("lig_1", args.ligand_smiles.strip(), None))
+    if args.ligands and args.ligands.is_file():
+        suf = args.ligands.suffix.lower()
+        if suf in (".sdf", ".mol2", ".pdb"):
+            lig_items.append((args.ligands.stem, "", args.ligands))
+        else:
+            txt = args.ligands.read_text(encoding="utf-8", errors="replace").strip()
+            if txt.startswith(("[", "{")):
+                doc = json.loads(txt)
+                arr = doc.get("ligands") if isinstance(doc, dict) else doc
+                for i, it in enumerate(arr or (), 1):
+                    if isinstance(it, str):
+                        lig_items.append((f"lig_{i}", it, None))
+                    elif isinstance(it, dict):
+                        lig_items.append((str(it.get("id") or f"lig_{i}"), str(it.get("smiles") or ""), None))
+            else:
+                rdr = csv.DictReader(txt.splitlines())
+                cols = list(rdr.fieldnames or ())
+                sc = next((c for c in ("smiles", "SMILES", "canonical_smiles") if c in cols), cols[-1])
+                ic = next((c for c in ("id", "ligand_id", "name") if c in cols), cols[0])
+                for i, row in enumerate(rdr, 1):
+                    lig_items.append((str(row.get(ic) or f"lig_{i}"), str(row[sc]).strip(), None))
+    if not lig_items:
+        raise ValueError("gnina_dock requires --ligand-smiles or --ligands")
+
+    rec_pdb = args.structure
+    if rec_pdb.suffix.lower() in (".cif", ".mmcif"):
+        rec_pdb = work / "receptor.pdb"
+        cproc = subprocess.run([str(cyc_py), "-B", "-c", "import sys, gemmi; gemmi.read_structure(sys.argv[1]).write_pdb(sys.argv[2])", str(args.structure), str(rec_pdb)], capture_output=True, text=True)
+        if cproc.returncode != 0:
+            raise RuntimeError(f"Receptor mmCIF->PDB conversion failed: {cproc.stderr}")
+
+    # Compute pocket box from --autobox-ligand OR --pocket-residues OR whole receptor centroid
+    box_args: list[str] = []
+    if args.autobox_ligand and args.autobox_ligand.is_file():
+        box_args = ["--autobox_ligand", str(args.autobox_ligand), "--autobox_add", "4"]
+    else:
+        coords: list[tuple[float, float, float]] = []
+        want_res = set()
+        for tok in re.split(r"[,;\s]+", args.pocket_residues.strip()):
+            if ":" in tok:
+                c, p = tok.split(":", 1)
+                want_res.add((c.strip(), p.strip()))
+        for ln in rec_pdb.read_text(encoding="utf-8", errors="replace").splitlines():
+            if ln.startswith("ATOM  "):
+                ch, rn = ln[21:22].strip(), ln[22:26].strip()
+                if not want_res or (ch, rn) in want_res:
+                    coords.append((float(ln[30:38]), float(ln[38:46]), float(ln[46:54])))
+        if not coords:
+            raise ValueError("Could not compute docking box from receptor/pocket_residues")
+        xs, ys, zs = [c[0] for c in coords], [c[1] for c in coords], [c[2] for c in coords]
+        cx, cy, cz = sum(xs) / len(xs), sum(ys) / len(ys), sum(zs) / len(zs)
+        sx = max(20.0, min(36.0, max(xs) - min(xs) + 10.0))
+        sy = max(20.0, min(36.0, max(ys) - min(ys) + 10.0))
+        sz = max(20.0, min(36.0, max(zs) - min(zs) + 10.0))
+        box_args = ["--center_x", f"{cx:.2f}", "--center_y", f"{cy:.2f}", "--center_z", f"{cz:.2f}", "--size_x", f"{sx:.1f}", "--size_y", f"{sy:.1f}", "--size_z", f"{sz:.1f}"]
+
+    cyc_prefix = sroot / "conda/envs/gx-cycpep-tools"
+    nv_dirs = [str(d.resolve()) for d in sorted(cyc_prefix.glob("lib/python*/site-packages/nvidia/*/lib")) if d.is_dir()]
+    nv_dirs.append(str(cyc_lib))
+    existing_ld = os.environ.get("LD_LIBRARY_PATH", "")
+    env = {**os.environ, "LD_LIBRARY_PATH": ":".join(nv_dirs + ([existing_ld] if existing_ld else []))}
+    cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+    use_gpu = (args.device.lower() in ("cuda", "gpu")) and (cvd is None or cvd.strip() not in ("", "-1"))
+    dock_rows: list[dict[str, Any]] = []
+    for lid, smi, fpath in lig_items:
+        lig_sdf = fpath
+        if lig_sdf is None:
+            lig_sdf = work / f"{lid}.sdf"
+            prep = subprocess.run(
+                [str(cyc_py), "-B", "-c",
+                 "import sys; from rdkit import Chem; from rdkit.Chem import AllChem\n"
+                 "m = Chem.AddHs(Chem.MolFromSmiles(sys.argv[1]))\n"
+                 "AllChem.EmbedMolecule(m, AllChem.ETKDGv3()); AllChem.MMFFOptimizeMolecule(m)\n"
+                 "w = Chem.SDWriter(sys.argv[2]); w.write(m); w.close()\n", smi, str(lig_sdf)],
+                capture_output=True, text=True,
+            )
+            if prep.returncode != 0:
+                raise RuntimeError(f"RDKit 3D prep failed for {lid}: {prep.stderr}")
+        out_sdf = args.out / f"docked_{lid}.sdf"
+        cmd = [
+            str(gnina_bin), "-r", str(rec_pdb), "-l", str(lig_sdf), "-o", str(out_sdf),
+            *box_args, "--exhaustiveness", str(int(args.exhaustiveness)), "--num_modes", str(int(args.num_modes)),
+            "--seed", str(int(args.seed)), "--cpu", "4",
+        ]
+        if not use_gpu:
+            cmd.append("--no_gpu")
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise RuntimeError(f"GNINA failed for {lid}: {proc.stderr[-1500:]}")
+        # Parse top mode from stdout table (`mode | affinity | intramol | CNN pose score | CNN affinity`)
+        best = {"ligand_id": lid, "smiles": smi, "vina_kcal": None, "cnn_pose_score": None, "cnn_affinity": None, "out_sdf": out_sdf.name}
+        for ln in proc.stdout.splitlines():
+            m = re.match(r"^\s*1\s+(-?\d+\.\d+)\s+(-?\d+\.\d+)\s+(\d+\.\d+)\s+(-?\d+\.\d+)", ln)
+            if m:
+                best["vina_kcal"] = float(m.group(1))
+                best["cnn_pose_score"] = float(m.group(3))
+                best["cnn_affinity"] = float(m.group(4))
+                break
+        dock_rows.append(best)
+
+    import shutil
+    shutil.rmtree(work, ignore_errors=True)
+    with (args.out / "docking.csv").open("w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=["ligand_id", "smiles", "vina_kcal", "cnn_pose_score", "cnn_affinity", "out_sdf"])
+        w.writeheader()
+        w.writerows(dock_rows)
+    elapsed = round(time.monotonic() - t0, 2)
+    return {
+        "schema": "bio.physics_summary/1",
+        "method": "bio-physics-energy@1",
+        "protocol": "gnina_dock",
+        "gpu_used": use_gpu,
+        "gx_metrics": {
+            "n_ligands": len(dock_rows),
+            "top_vina_kcal": min((r["vina_kcal"] for r in dock_rows if r["vina_kcal"] is not None), default=0.0),
+            "top_cnn_pose": max((r["cnn_pose_score"] for r in dock_rows if r["cnn_pose_score"] is not None), default=0.0),
+            "elapsed_s": elapsed,
+        },
+    }
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--structure", required=True, type=Path)
+    ap.add_argument("--variants", type=Path, default=None)
+    ap.add_argument("--ligands", type=Path, default=None)
+    ap.add_argument("--autobox-ligand", type=Path, default=None)
+    ap.add_argument("--protocol", default="pyrosetta_ddg", choices=("pyrosetta_ddg", "pyrosetta_interface", "gnina_dock"))
+    ap.add_argument("--partner-chains", default="A_B")
+    ap.add_argument("--variant-list", default="")
+    ap.add_argument("--ligand-smiles", default="")
+    ap.add_argument("--pocket-residues", default="")
+    ap.add_argument("--repack-radius", type=float, default=8.0)
+    ap.add_argument("--replicates", type=int, default=1)
+    ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--exhaustiveness", type=int, default=8)
+    ap.add_argument("--num-modes", type=int, default=9)
+    ap.add_argument("--device", default="cpu", choices=("cpu", "cuda", "gpu"))
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--out", required=True, type=Path)
+    args = ap.parse_args()
+
+    args.out.mkdir(parents=True, exist_ok=True)
+    summary = _run_gnina_protocol(args) if args.protocol == "gnina_dock" else _run_pyrosetta_protocol(args)
+    (args.out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()

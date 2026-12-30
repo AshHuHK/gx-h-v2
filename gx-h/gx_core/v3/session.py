@@ -33,7 +33,7 @@ from ..v2.budgets import BudgetLedger
 from ..v2.compute import ComputeEngine
 from ..v2.store import Store, canonical_sha256, open_store, strict_json_dumps, strict_json_loads
 from .blind import BlindSandbox
-from .catalog import MethodSpec, UnifiedCatalog, bio_library_paths, discover_optional_skills, parse_seeds, read_optional_skill, validate_or_infer_upstream_output_name
+from .catalog import MethodSpec, UnifiedCatalog, bio_library_paths, discover_optional_skills, domain_uri_shorthands, parse_seeds, read_optional_skill, validate_or_infer_upstream_output_name
 from .evidence import (
     build_run_provenance,
     collect_provenance_graph,
@@ -96,7 +96,7 @@ RESIDENT_TOOLS: tuple[dict[str, Any], ...] = (
     },
     {
         "type": "function", "name": "gx_find",
-        "description": "检索工具/方法/技能(skill)/runs、预览产物、查作业或看板",
+        "description": "检索方法/脚本/历史；直接看本地图/PDF页(render=page:N)/表/看板",
         "inputSchema": _obj({"query": {"type": "string"}, "kind": {"type": "string"}, "ref": {"type": "string"}}),
     },
     {
@@ -913,6 +913,13 @@ class ResearchSession:
                     rc = -9
 
                 if not timed_out:
+                    # Index existing sealed out/ files in this run by (rel_path, sha256) so mtime-only rewrites keep their original lineage!
+                    prior_out_refs: dict[tuple[str, str], dict[str, Any]] = {}
+                    for prev_ev in scan_all_events(self.store, self.run_id):
+                        if prev_ev["kind"] == "exec.completed":
+                            for so in (prev_ev["payload"].get("sealed_outputs") or ()):
+                                if isinstance(so, Mapping) and so.get("path") and so.get("sha256") and so.get("ref"):
+                                    prior_out_refs[(str(so["path"]), str(so["sha256"]))] = dict(so)
                     for p in sorted(out_dir.rglob("*")):
                         if not p.is_file() or p.is_symlink():
                             continue
@@ -924,8 +931,6 @@ class ResearchSession:
                         dsha = hashlib.sha256(data).hexdigest()
                         sig = (st.st_mtime_ns, st.st_size, dsha if st.st_size <= 8 * 1024 * 1024 else f"sz:{st.st_size}")
                         if before.get(rel) != sig:
-                            art = self.artifacts.seal(self.run_id, data, media_type=_guess_media_type(p), object_type="gx.work_output/1", origin_ref=f"exec:{seat_id}")
-                            entry: dict[str, Any] = {"path": f"out/{rel}", "ref": art.ref, "sha256": art.sha256, "bytes": art.bytes}
                             matched_edges: list[dict[str, Any]] = []
                             for pat, edges, unresolved_items in input_rules:
                                 if fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(p.name, pat) or fnmatch.fnmatch(f"out/{rel}", pat):
@@ -937,6 +942,14 @@ class ResearchSession:
                                         ued = {"corrupt": True, "ref": f"unresolved:{uitem}"}
                                         if ued not in matched_edges:
                                             matched_edges.append(ued)
+                            # If identical bytes were already sealed at this exact out/ path and no new lineage was attached,
+                            # reuse the existing sealed ref instead of creating an orphan zero-parent copy!
+                            prev_same = prior_out_refs.get((f"out/{rel}", dsha))
+                            if prev_same is not None and not matched_edges:
+                                sealed.append({"path": f"out/{rel}", "ref": str(prev_same["ref"]), "sha256": dsha, "bytes": st.st_size, "reused_existing": True})
+                                continue
+                            art = self.artifacts.seal(self.run_id, data, media_type=_guess_media_type(p), object_type="gx.work_output/1", origin_ref=f"exec:{seat_id}")
+                            entry: dict[str, Any] = {"path": f"out/{rel}", "ref": art.ref, "sha256": art.sha256, "bytes": art.bytes}
                             if matched_edges:
                                 entry["parent_edges"] = matched_edges
                                 derived_to_log.append((art.ref, matched_edges))
@@ -1001,6 +1014,18 @@ class ResearchSession:
                 except Exception:
                     pass
             return f"https://doi.org/{doi}"
+        if ":" in s and not low.startswith(("http://", "https://")):
+            pref, rest = s.split(":", 1)
+            cfg = domain_uri_shorthands().get(pref.strip().lower())
+            if cfg:
+                rid = rest.strip()
+                has_ext = "." in rid and not rid.startswith(".") and not rid.endswith(".")
+                stem, ext = rid.rsplit(".", 1) if has_ext else (rid, "")
+                tmpl = cfg["with_ext"] if (has_ext and "with_ext" in cfg) else cfg["default"]
+                return tmpl.format(
+                    id=rid, id_upper=rid.upper(), id_lower=rid.lower(), id_quoted=urllib.parse.quote(rid),
+                    stem=stem, stem_upper=stem.upper(), ext=ext, ext_lower=ext.lower(),
+                )
         return s
 
     def gx_fetch(self, url: str, *, output: str | None = None, seat_id: str = "lead") -> dict[str, Any]:
@@ -1163,7 +1188,8 @@ class ResearchSession:
             # Fall through to standard artifact-not-found error
             self.artifacts.describe(ref, run_id=self.run_id)
 
-        cat_res: dict[str, Any] = {"kind": "catalog", "items": self.catalog.search(query=query, kind=kind_norm)}
+        anc_dirs = [self._run_work_dir(ar) for ar in self._ancestor_run_ids()]
+        cat_res: dict[str, Any] = {"kind": "catalog", "items": self.catalog.search(query=query, kind=kind_norm, extra_work_dirs=anc_dirs)}
         if not query and not kind_norm:
             skills_avail = [s["id"] for s in discover_optional_skills()]
             if skills_avail:
@@ -1381,6 +1407,18 @@ class ResearchSession:
             finally:
                 os.sched_setaffinity(0, orig_aff)
 
+    def _reuse_request_sha(self, call: Any, in_list: Sequence[Mapping[str, Any]]) -> str:
+        input_sig = [
+            {"role": e.get("role"), "output": e.get("output"), "sha256": self.artifacts.describe(str(e["ref"]), run_id=self.run_id).sha256}
+            for e in in_list
+        ]
+        return canonical_sha256({
+            "reuse": True, "capability_version": call.capability_version, "science_key": call.science_key,
+            "argv_template": list(call.argv_template), "env_python": call.env_python,
+            "launch_env": dict(call.launch_env or {}), "effective_seeds": call.effective_seeds,
+            "verifier": call.verifier, "inputs": input_sig,
+        })
+
     def _try_cross_run_reuse(
         self,
         *,
@@ -1389,21 +1427,12 @@ class ResearchSession:
         in_list: Sequence[Mapping[str, Any]],
         call_op: str,
     ) -> dict[str, Any] | None:
-        """Opt-in safe cross-run reuse for deterministic installed methods (unified provenance, atomic idempotency & eligibility)."""
+        """Opt-in safe cross-run reuse for deterministic reusable methods (unified provenance, atomic idempotency & eligibility)."""
         # If this op_id already ran as a real job (e.g. retry after a cache miss), let engine.submit() handle idempotency!
         if self.store.conn.execute("SELECT 1 FROM jobs WHERE run_id=? AND op_id=? LIMIT 1", (self.run_id, call_op)).fetchone() is not None:
             return None
         # Bind request hash by content sha256 (not ephemeral local-input ref) so unchanged local retries stay idempotent!
-        input_sig = []
-        for e in in_list:
-            art_i = self.artifacts.describe(str(e["ref"]), run_id=self.run_id)
-            input_sig.append({"role": e.get("role"), "output": e.get("output"), "sha256": art_i.sha256})
-        req_sha = canonical_sha256({
-            "reuse": True, "capability_version": call.capability_version, "science_key": call.science_key,
-            "argv_template": list(call.argv_template), "env_python": call.env_python,
-            "launch_env": dict(call.launch_env or {}), "effective_seeds": call.effective_seeds,
-            "verifier": call.verifier, "inputs": input_sig,
-        })
+        req_sha = self._reuse_request_sha(call, in_list)
         row_id = self.store.conn.execute(
             "SELECT request_sha, response_json FROM idempotency WHERE run_id=? AND op_id=?",
             (self.run_id, call_op),
@@ -1563,6 +1592,156 @@ class ResearchSession:
             if retracted_concurrently:
                 continue
         return None
+
+    def _global_cache_dir(self) -> Path | None:
+        raw = os.environ.get("GX_GLOBAL_CACHE")
+        if raw:
+            return Path(raw).expanduser().resolve()
+        return None
+
+    def _publish_to_global_cache(self, *, call: Any, job_id: str, outputs_map: Mapping[str, Any]) -> None:
+        """Write-through verified outputs of a deterministic reusable job to opt-in station-wide GX_GLOBAL_CACHE."""
+        cdir = self._global_cache_dir()
+        if cdir is None or not outputs_map:
+            return
+        try:
+            blobs_d = cdir / "blobs"
+            idx_d = cdir / "index"
+            blobs_d.mkdir(parents=True, exist_ok=True)
+            idx_d.mkdir(parents=True, exist_ok=True)
+            entries: dict[str, dict[str, Any]] = {}
+            for oname, ent in sorted(outputs_map.items()):
+                oref = ent.get("artifact_ref") if isinstance(ent, Mapping) else None
+                if not oref:
+                    return
+                art = self.artifacts.verify(str(oref), run_id=self.run_id)
+                src_p = self.artifacts.blob_path(art.ref, run_id=self.run_id)
+                dst_p = blobs_d / art.sha256[:2] / art.sha256
+                dst_p.parent.mkdir(parents=True, exist_ok=True)
+                if not dst_p.is_file():
+                    tmp_p = dst_p.with_suffix(f".tmp.{os.getpid()}")
+                    shutil.copy2(src_p, tmp_p)
+                    os.replace(tmp_p, dst_p)
+                entries[str(oname)] = {"sha256": art.sha256, "bytes": art.bytes, "media_type": art.media_type, "object_type": art.object_type}
+            meta = {
+                "schema": "gx.global_cache_entry/1",
+                "science_key": call.science_key,
+                "capability_version": call.capability_version,
+                "package_sha": call.resolved.package_sha,
+                "env_python": call.env_python,
+                "argv_template": list(call.argv_template),
+                "effective_seeds": call.effective_seeds,
+                "source_run": self.run_id,
+                "source_job": job_id,
+                "outputs": entries,
+            }
+            idx_p = idx_d / f"{call.science_key}.json"
+            tmp_i = idx_p.with_suffix(f".tmp.{os.getpid()}")
+            tmp_i.write_text(strict_json_dumps(meta), encoding="utf-8")
+            os.replace(tmp_i, idx_p)
+        except Exception:
+            pass
+
+    def _try_global_cache_reuse(
+        self,
+        *,
+        spec: MethodSpec,
+        call: Any,
+        in_list: Sequence[Mapping[str, Any]],
+        call_op: str,
+    ) -> dict[str, Any] | None:
+        """Read-through station-wide cross-project cache reuse (opt-in via GX_GLOBAL_CACHE + ops.reuse=True)."""
+        cdir = self._global_cache_dir()
+        if cdir is None or call.verifier:
+            return None
+        idx_p = cdir / "index" / f"{call.science_key}.json"
+        if not idx_p.is_file():
+            return None
+        try:
+            meta = strict_json_loads(idx_p.read_bytes(), require_object=True)
+        except Exception:
+            return None
+        if (
+            meta.get("capability_version") != call.capability_version
+            or meta.get("package_sha") != call.resolved.package_sha
+            or meta.get("env_python") != call.env_python
+            or list(meta.get("argv_template") or ()) != list(call.argv_template)
+            or meta.get("effective_seeds") != call.effective_seeds
+        ):
+            return None
+        # Never bypass local retraction/eligibility by falling back to global cache for a job already in this workspace DB!
+        src_run = meta.get("source_run")
+        src_job = meta.get("source_job")
+        if src_run and src_job and self.store.conn.execute(
+            "SELECT 1 FROM jobs WHERE run_id=? AND job_id=? LIMIT 1", (str(src_run), str(src_job))
+        ).fetchone() is not None:
+            return None
+        outs_meta = meta.get("outputs")
+        if not isinstance(outs_meta, Mapping) or not outs_meta:
+            return None
+        prepared: list[tuple[str, dict[str, Any], Any]] = []
+        for oname, om in sorted(outs_meta.items()):
+            if not isinstance(om, Mapping) or not om.get("sha256"):
+                return None
+            bp = cdir / "blobs" / str(om["sha256"])[:2] / str(om["sha256"])
+            if not bp.is_file():
+                return None
+            raw = bp.read_bytes()
+            if hashlib.sha256(raw).hexdigest() != str(om["sha256"]):
+                return None
+            prepared.append((str(oname), dict(om), self.artifacts.prepare_bytes(raw)))
+        cur_parents = [{"origin_run": self.run_id, "role": e.get("role"), "ref": str(e["ref"])} for e in in_list if e.get("ref")]
+        if cur_parents:
+            graph = collect_provenance_graph(self.store, self.artifacts, [self.run_id])
+            brd = fold(graph["all_evs"], primary_run_id=self.run_id)
+            r_src, r_ref, d_par, d_row = decode_retraction_graph(brd)
+            rstat, _ = resolve_retraction(cur_parents, r_src, r_ref, d_par, derived_row_parents=d_row)
+            if rstat != "VALID":
+                return None
+        req_sha = self._reuse_request_sha(call, in_list)
+        new_outputs: dict[str, str] = {}
+        with self.store.tx():
+            if self.store.conn.execute("SELECT 1 FROM jobs WHERE run_id=? AND op_id=? LIMIT 1", (self.run_id, call_op)).fetchone() is not None:
+                return None
+            is_new, existing_res = self.store.begin_idempotent(self.run_id, call_op, req_sha)
+            if not is_new and existing_res is not None:
+                return existing_res
+            for oname, om, prep in prepared:
+                new_art = self.artifacts.register_prepared(
+                    self.run_id, prep, media_type=str(om.get("media_type") or "application/octet-stream"),
+                    object_type=str(om.get("object_type") or "gx.cached_output/1"),
+                    origin_ref=f"reused:global_cache:{call.science_key[:16]}:{oname}",
+                )
+                new_outputs[oname] = new_art.ref
+                if cur_parents:
+                    self.store.append(
+                        self.run_id, "source.derived", "engine",
+                        {"origin_run": self.run_id, "ref": new_art.ref, "parent_edges": cur_parents},
+                        subject_id=new_art.ref,
+                    )
+                self.store.append(
+                    self.run_id, "job.reused", "engine",
+                    {
+                        "capability_version": call.capability_version, "science_key": call.science_key,
+                        "reused_from_global_cache": True, "source_run": meta.get("source_run"),
+                        "output_name": oname, "ref": new_art.ref,
+                    },
+                    subject_id=new_art.ref,
+                )
+            out_res = {
+                "kind": "job",
+                "method": spec.method_id,
+                "job_id": None,
+                "op_id": call_op,
+                "status": "SUCCEEDED",
+                "reused": True,
+                "reused_from_global_cache": True,
+                "science_key": call.science_key,
+                "env_python": call.env_python,
+                "outputs": new_outputs,
+            }
+            self.store.complete_idempotent(self.run_id, call_op, out_res)
+        return out_res
 
     # ------------------------------------------------------------ 4. gx_run
     def gx_run(
@@ -1780,9 +1959,11 @@ class ResearchSession:
             effective_seeds=effective_seeds,
         )
 
-        # Opt-in cross-run compute reuse for deterministic reusable installed methods (never for live search, heldout_seeds, or free scripts!)
-        if want_reuse and spec.source_mode == "installed" and spec.reusable and "heldout_seeds" not in p_dict:
+        # Opt-in cross-run & cross-project compute reuse for deterministic reusable methods (both installed & gx_libs/methods single-file primitives!)
+        if want_reuse and spec.reusable and "heldout_seeds" not in p_dict:
             reused_res = self._try_cross_run_reuse(spec=spec, call=call, in_list=in_list, call_op=call_op)
+            if reused_res is None:
+                reused_res = self._try_global_cache_reuse(spec=spec, call=call, in_list=in_list, call_op=call_op)
             if reused_res is not None:
                 return reused_res
 
@@ -1846,6 +2027,8 @@ class ResearchSession:
                         m_prev = self._extract_job_metrics_preview(omap_done, run_id=self.run_id)
                         if m_prev:
                             out["metrics_preview"] = m_prev
+                        if spec.reusable and "heldout_seeds" not in p_dict:
+                            self._publish_to_global_cache(call=call, job_id=job["job_id"], outputs_map=omap_done)
                 if spec.source_mode == "script" and out["status"] == "SUCCEEDED" and not out.get("outputs"):
                     out["hint"] = "Script produced 0 sealed outputs; write files into $GX_OUT_DIR (or --out) to seal and pass them downstream."
         return out

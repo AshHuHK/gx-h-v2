@@ -363,6 +363,7 @@ def fold(
     in_flight_jobs: dict[str, dict[str, Any]] = {}
     terminal_jobs: dict[str, dict[str, Any]] = {}
     sealed_milestones: list[dict[str, Any]] = []
+    board_notes: list[dict[str, Any]] = []
     last_msg_by_ctx: dict[tuple[str, str, str], dict[str, Any]] = {}
     last_hyp_by_ctx: dict[tuple[str, str, str], dict[str, Any]] = {}
 
@@ -418,6 +419,14 @@ def fold(
         elif kind == "message.sent":
             ctx = (rid, str(ev.get("actor") or ""), str(p.get("issue") or "default"))
             last_msg_by_ctx[ctx] = {"event_id": eid, "text": str(p.get("text") or ""), "refs": list(p.get("refs") or ())}
+            if str(p.get("to") or "").lower() == "board":
+                board_notes.append({
+                    "event_id": eid,
+                    "from": str(p.get("from") or ev.get("actor") or ""),
+                    "issue": str(p.get("issue") or "default"),
+                    "text": str(p.get("text") or "")[:400],
+                    "refs": list(p.get("refs") or ()),
+                })
         elif kind == "hypothesis.noted":
             iss = _iss(str(p.get("issue") or "default"))
             hid = str(p.get("id") or f"hyp:{eid}")
@@ -654,10 +663,36 @@ def fold(
                 else:
                     iss["hypotheses"][hid]["status"] = v
 
+    # Compute lightweight cross-hypothesis prediction divergence where >=2 hypotheses share (metric, scope)
+    hyp_divergences: list[dict[str, Any]] = []
+    for iss in issues.values():
+        by_ms: dict[tuple[str, str], list[tuple[str, float, str]]] = {}
+        for hid, h in iss["hypotheses"].items():
+            for pr in h["predictions"]:
+                if pr.get("metric") and isinstance(pr.get("threshold"), (int, float)) and not isinstance(pr.get("threshold"), bool):
+                    by_ms.setdefault((str(pr["metric"]), str(pr.get("scope") or "")), []).append(
+                        (hid, float(pr["threshold"]), str(pr.get("direction") or ""))
+                    )
+        for (m, sc), items in sorted(by_ms.items()):
+            distinct_h = {hid: (v, d) for hid, v, d in items}
+            if len(distinct_h) >= 2:
+                vals = [v for v, _ in distinct_h.values()]
+                spread = max(vals) - min(vals)
+                dirs = {d for _, d in distinct_h.values() if d}
+                if spread > 0 or len(dirs) > 1:
+                    hyp_divergences.append({
+                        "issue": iss["issue"], "metric": m, "scope": sc or None,
+                        "spread": round(spread, 4),
+                        "branches": {k: {"value": v, "direction": d} for k, (v, d) in sorted(distinct_h.items())},
+                    })
+    hyp_divergences.sort(key=lambda x: -float(x["spread"]))
+
     body = {
         "schema": "gx.v3.board/1",
         "watermark_event_id": watermark_event_id,
         "issues": issues,
+        "board_notes": board_notes[-30:],
+        "prediction_divergences": hyp_divergences[:12],
         "sources": sources,
         "in_flight_jobs": in_flight_jobs,
         "terminal_jobs": terminal_jobs,
@@ -668,6 +703,114 @@ def fold(
         "derived_row_parents": {f"{r}::{x}::{row}": v for (r, x, row), v in sorted(derived_row_parents.items())},
     }
     return {**body, "board_sha256": canonical_sha256(body)}
+
+
+def compare_prediction_tables(
+    tables: Mapping[str, Sequence[Mapping[str, Any]]],
+    *,
+    id_field: str | None = None,
+    value_field: str | None = None,
+    top_k: int = 10,
+) -> dict[str, Any]:
+    """Compare 2+ prediction tables on aligned sample IDs and return top-K highest-divergence discriminating samples."""
+    from .catalog import domain_compare_columns
+
+    labels = sorted(tables.keys())
+    if len(labels) < 2:
+        raise SchemaInvalid("compare requires at least 2 prediction tables")
+    sample_rows = next((list(v) for v in tables.values() if v), [])
+    if not sample_rows:
+        return {"labels": labels, "n_shared": 0, "top_divergent": []}
+    cols = list(sample_rows[0].keys())
+    idf = id_field or next((c for c in ("id", "sample_id", "target_id", "variant_id", "name") if c in cols), cols[0])
+    dom_units = domain_compare_columns()
+    pref_order = list(dom_units.keys()) + ["pred", "prediction", "y_pred", "value", "score"]
+
+    def _resolve_col(rows: Sequence[Mapping[str, Any]]) -> tuple[str | None, str | None]:
+        if not rows:
+            return None, None
+        tcols = list(rows[0].keys())
+        if value_field:
+            return (value_field if value_field in tcols else None), dom_units.get(value_field)
+        for c in pref_order:
+            if c in tcols:
+                return c, dom_units.get(c)
+        for c in tcols:
+            if c == idf:
+                continue
+            for r in rows:
+                raw_v = r.get(c)
+                if raw_v in (None, ""):
+                    continue
+                try:
+                    if math.isfinite(float(raw_v)):
+                        return c, dom_units.get(c)
+                except Exception:
+                    break
+        return None, None
+
+    by_lbl: dict[str, dict[str, float]] = {}
+    chosen_cols: dict[str, str | None] = {}
+    chosen_units: dict[str, str | None] = {}
+    for lbl in labels:
+        rows = tables[lbl]
+        vcol, unit = _resolve_col(rows)
+        chosen_cols[lbl] = vcol
+        chosen_units[lbl] = unit
+        m: dict[str, float] = {}
+        if vcol is not None:
+            for r in rows:
+                sid = str(r.get(idf) or "").strip()
+                raw_v = r.get(vcol)
+                if not sid or raw_v in (None, ""):
+                    continue
+                try:
+                    v = float(raw_v)
+                except Exception:
+                    continue
+                if math.isfinite(v):
+                    m[sid] = v
+        by_lbl[lbl] = m
+
+    shared = sorted(set.intersection(*(set(m.keys()) for m in by_lbl.values())))
+    known_units = {u for u in chosen_units.values() if u}
+    if not value_field and len(known_units) > 1:
+        return {
+            "labels": labels, "id_field": idf, "columns": chosen_cols, "units": chosen_units,
+            "n_shared": len(shared), "unit_mismatch": True,
+            "note": "Tables use incompatible units; compare same-unit models or pass an explicit normalized value_field.",
+            "n_sign_flips": 0, "mean_spread": 0.0, "top_divergent": [],
+        }
+
+    divs: list[dict[str, Any]] = []
+    raw_spreads: list[float] = []
+    sign_flips = 0
+    for sid in shared:
+        raw_vals = {lbl: by_lbl[lbl][sid] for lbl in labels}
+        vs = list(raw_vals.values())
+        sp = max(vs) - min(vs)
+        flip = (min(vs) < 0.0 < max(vs))
+        if flip:
+            sign_flips += 1
+        raw_spreads.append(sp)
+        disp_vals = {lbl: (round(v, 4) if (v == 0.0 or abs(v) >= 1e-4) else v) for lbl, v in raw_vals.items()}
+        divs.append({
+            "id": sid,
+            "spread": round(sp, 4) if (sp == 0.0 or sp >= 1e-4) else sp,
+            "_raw_spread": sp,
+            "sign_flip": flip,
+            "values": disp_vals,
+        })
+    divs.sort(key=lambda x: (-float(x["_raw_spread"]), x["id"]))
+    for d in divs:
+        d.pop("_raw_spread", None)
+    mean_sp = (sum(raw_spreads) / len(raw_spreads)) if raw_spreads else 0.0
+    return {
+        "labels": labels, "id_field": idf, "columns": chosen_cols, "units": chosen_units,
+        "n_shared": len(shared), "n_sign_flips": sign_flips,
+        "mean_spread": round(mean_sp, 4) if (mean_sp == 0.0 or mean_sp >= 1e-4) else mean_sp,
+        "top_divergent": divs[:max(1, min(50, int(top_k)))],
+    }
 
 
 def _read_json_cached(

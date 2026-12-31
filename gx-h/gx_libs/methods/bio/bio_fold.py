@@ -203,13 +203,21 @@ def _run_boltz2(
     cache_dir = hroot / "var/science-data/boltz-cache"
     if not (cache_dir / "boltz2_conf.ckpt").is_file():
         cache_dir = sroot / "data/boltz-cache"
+    msa_map: dict[str, Path] = {}
+    if msa_path:
+        if msa_path.is_dir():
+            for mf in sorted(msa_path.glob("*.a3m")):
+                msa_map[mf.stem] = mf.resolve()
+        elif msa_path.is_file():
+            msa_map[chains[0]["id"]] = msa_path.resolve()
     lines = ["version: 1", "sequences:"]
     for c_idx, ch in enumerate(chains):
         lines.append("  - protein:")
         lines.append(f"      id: {ch['id']}")
         lines.append(f"      sequence: {ch['seq']}")
-        if msa_path and msa_path.is_file() and (len(chains) == 1 or c_idx == 0):
-            lines.append(f"      msa: {msa_path.resolve()}")
+        m_hit = msa_map.get(ch["id"]) or (msa_path.resolve() if (msa_path and msa_path.is_file() and c_idx == 0) else None)
+        if m_hit:
+            lines.append(f"      msa: {m_hit}")
         else:
             lines.append("      msa: empty")
     aff_binder = None

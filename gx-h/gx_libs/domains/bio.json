@@ -1,0 +1,53 @@
+{
+  "domain": "bio",
+  "media_types": {
+    ".cif": "chemical/x-mmcif",
+    ".mmcif": "chemical/x-mmcif",
+    ".pdb": "chemical/x-pdb",
+    ".fasta": "text/plain",
+    ".fa": "text/plain",
+    ".faa": "text/plain",
+    ".a3m": "text/plain"
+  },
+  "media_tokens": {
+    "mmcif": ["mmcif", "cif", "bio.structure/1"],
+    "cif": ["mmcif", "cif", "bio.structure/1"],
+    "pdb": ["pdb", "bio.structure/1"]
+  },
+  "sniff_rules": [
+    {"prefixes": ["data_"], "ext": "cif", "media_type": "chemical/x-mmcif", "verifier_rel_path": "structure.cif"},
+    {"prefixes": ["ATOM  ", "HEADER", "MODEL ", "REMARK"], "ext": "pdb", "media_type": "chemical/x-pdb"},
+    {"prefixes": [">"], "ext": "fasta", "media_type": "text/plain"}
+  ],
+  "format_map": {
+    "cif": ["mmcif", "cif", "bio.structure/1"],
+    "mmcif": ["mmcif", "cif", "bio.structure/1"],
+    "pdb": ["pdb", "bio.structure/1"],
+    "fa": ["fasta", "bio.sequence_fasta/1"],
+    "fasta": ["fasta", "bio.sequence_fasta/1"],
+    "faa": ["fasta", "bio.sequence_fasta/1"],
+    "sdf": ["sdf", "ligand"],
+    "mol2": ["mol2", "ligand"],
+    "smi": ["smi", "ligand"],
+    "a3m": ["a3m", "msa"]
+  },
+  "suffix_aliases": {
+    "ase": "enzyme"
+  },
+  "compare_columns": {
+    "pred_ddg_kcal": "ddg:kcal/mol",
+    "ddg_kcal": "ddg:kcal/mol",
+    "ddg": "ddg:kcal/mol",
+    "ddg_bind_reu": "ddg_bind:reu",
+    "ddg_total_reu": "ddg_total:reu",
+    "dg_separated": "dg_separated:reu"
+  },
+  "request_seed_patches": [
+    {
+      "role": "request",
+      "field": "modelSeeds",
+      "capability_prefix": "af3-fold@",
+      "object_type": "gx.af3_request/1"
+    }
+  ]
+}

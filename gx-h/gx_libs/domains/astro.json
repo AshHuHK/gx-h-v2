@@ -1,0 +1,31 @@
+{
+  "domain": "astro",
+  "media_types": {
+    ".lc": "text/plain",
+    ".fits": "application/fits"
+  },
+  "format_map": {
+    "lc": ["lightcurve", "astro.lightcurve/1", "table"],
+    "fits": ["fits", "astro.fits/1"]
+  },
+  "search_aliases": {
+    "光变": "lightcurve periodogram astro frequency alias",
+    "周期": "period periodogram lomb scargle astro",
+    "天文": "astro lightcurve periodogram",
+    "lightcurve": "astro periodogram lomb scargle alias",
+    "periodogram": "astro lomb scargle frequency alias"
+  },
+  "uri_shorthands": {
+    "simbad": {
+      "default": "https://simbad.cds.unistra.fr/simbad/sim-id?output.format=ASCII&Ident={id_quoted}"
+    }
+  },
+  "schema_compatibility": {
+    "aliases": [
+      ["astro.lightcurve/1", "lightcurve", "table", "csv"]
+    ],
+    "method_slots": {
+      "astro-periodogram": ["astro.lightcurve/1", "table", "csv"]
+    }
+  }
+}

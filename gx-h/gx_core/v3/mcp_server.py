@@ -223,7 +223,7 @@ class GXv3MCPServer:
         blind = bool(seat["blind"])
         if not blind:
             try:
-                self.session.engine.reconcile(run_id=self.session.run_id)
+                self.session._reconcile_and_pump()
             except Exception:
                 pass
         notes: list[str] = []

@@ -80,7 +80,8 @@ def harness_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
-def _load_direct_library_manifest(hroot: Path | None = None) -> dict[str, Any]:
+def _load_domain_manifests(hroot: Path | None = None) -> dict[str, Any]:
+    """Load declarative domain manifests from gx_libs/domains/*.json and gx_libs/direct_*_libraries.json (0 domain bias in core)."""
     root = (hroot or harness_root()).resolve()
     paths: list[str] = []
     libraries: list[dict[str, Any]] = []
@@ -88,14 +89,20 @@ def _load_direct_library_manifest(hroot: Path | None = None) -> dict[str, Any]:
     sc_aliases: list[list[str]] = []
     sc_slots: dict[str, list[str]] = {}
     fmt_map: dict[str, list[str]] = {}
+    media_types: dict[str, str] = {}
+    media_tokens: dict[str, list[str]] = {}
+    sniff_rules: list[dict[str, Any]] = []
+    suffix_aliases: dict[str, str] = {}
+    seed_patches: list[dict[str, str]] = []
+    compare_columns: dict[str, str] = {}
     uri_shorthands: dict[str, dict[str, str]] = {}
     manifest_files: list[Path] = []
-    main_p = root / "gx_libs" / "direct_bio_libraries.json"
-    if main_p.is_file():
-        manifest_files.append(main_p)
-    ddir = root / "gx_libs" / "domains"
-    if ddir.is_dir():
-        manifest_files.extend(sorted(ddir.glob("*.json")))
+    libs_dir = root / "gx_libs"
+    if libs_dir.is_dir():
+        manifest_files.extend(sorted(libs_dir.glob("direct_*_libraries.json")))
+        ddir = libs_dir / "domains"
+        if ddir.is_dir():
+            manifest_files.extend(sorted(ddir.glob("*.json")))
     for p in manifest_files:
         try:
             doc = strict_json_loads(p.read_bytes(), require_object=True)
@@ -106,6 +113,24 @@ def _load_direct_library_manifest(hroot: Path | None = None) -> dict[str, Any]:
         for k, v in (doc.get("search_aliases") or {}).items():
             if isinstance(v, str):
                 aliases[str(k).lower()] = v.lower()
+        for k, v in (doc.get("suffix_aliases") or {}).items():
+            if isinstance(v, str):
+                suffix_aliases[str(k).lower()] = v.lower()
+        for ext, mt in (doc.get("media_types") or {}).items():
+            if isinstance(mt, str):
+                media_types[str(ext).lower()] = mt
+        for mtok, toks in (doc.get("media_tokens") or {}).items():
+            if isinstance(toks, Sequence) and not isinstance(toks, (str, bytes)):
+                media_tokens.setdefault(str(mtok).lower(), []).extend(str(t).lower() for t in toks)
+        for sr in doc.get("sniff_rules") or ():
+            if isinstance(sr, Mapping) and sr.get("prefixes") and sr.get("ext"):
+                sniff_rules.append(dict(sr))
+        for sp in doc.get("request_seed_patches") or ():
+            if isinstance(sp, Mapping) and sp.get("role") and sp.get("field"):
+                seed_patches.append({str(k): str(v) for k, v in sp.items() if isinstance(v, str)})
+        for col, unit in (doc.get("compare_columns") or {}).items():
+            if isinstance(unit, str):
+                compare_columns[str(col)] = unit
         sc = doc.get("schema_compatibility")
         if isinstance(sc, Mapping):
             for grp in sc.get("aliases") or ():
@@ -121,27 +146,37 @@ def _load_direct_library_manifest(hroot: Path | None = None) -> dict[str, Any]:
             if isinstance(cfg, Mapping) and isinstance(cfg.get("default"), str):
                 uri_shorthands[str(prefix).lower().rstrip(":")] = {str(k): str(v) for k, v in cfg.items() if isinstance(v, str)}
     return {
-        "paths": paths,
-        "libraries": libraries,
-        "search_aliases": aliases,
+        "paths": paths, "libraries": libraries, "search_aliases": aliases,
         "schema_compatibility": {"aliases": sc_aliases, "method_slots": sc_slots},
-        "format_map": fmt_map,
+        "format_map": fmt_map, "media_types": media_types, "media_tokens": media_tokens,
+        "sniff_rules": sniff_rules, "suffix_aliases": suffix_aliases,
+        "request_seed_patches": seed_patches, "compare_columns": compare_columns,
         "uri_shorthands": uri_shorthands,
     }
 
 
+def domain_compare_columns(hroot: Path | None = None) -> dict[str, str]:
+    """Declarative domain prediction column -> unit mappings from gx_libs/domains/*.json."""
+    return _load_domain_manifests(hroot)["compare_columns"]
+
+
 def domain_uri_shorthands(hroot: Path | None = None) -> dict[str, dict[str, str]]:
-    """Domain-agnostic URI shorthand templates loaded from gx_libs manifests (zero domain hardcoding in core)."""
-    return _load_direct_library_manifest(hroot)["uri_shorthands"]
+    """Domain-agnostic URI shorthand templates loaded from gx_libs manifests."""
+    return _load_domain_manifests(hroot)["uri_shorthands"]
+
+
+def domain_media_types(hroot: Path | None = None) -> dict[str, str]:
+    """Domain extension -> media_type mappings loaded from gx_libs/domains/*.json."""
+    return _load_domain_manifests(hroot)["media_types"]
 
 
 def _search_aliases(hroot: Path | None = None) -> dict[str, str]:
-    return _load_direct_library_manifest(hroot)["search_aliases"]
+    return _load_domain_manifests(hroot)["search_aliases"]
 
 
 def _schema_compatibility(hroot: Path | None = None) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
-    """Load declarative schema aliases and legacy method input-slot overlays from direct_bio_libraries.json."""
-    raw = _load_direct_library_manifest(hroot).get("schema_compatibility")
+    """Load declarative schema aliases and method input-slot overlays from domain manifests."""
+    raw = _load_domain_manifests(hroot).get("schema_compatibility")
     aliases: dict[str, set[str]] = {}
     method_slots: dict[str, set[str]] = {}
     if isinstance(raw, Mapping):
@@ -172,10 +207,13 @@ def v3_limits_provider() -> dict[str, Any]:
     return base
 
 
-def bio_library_paths(hroot: Path | None = None) -> list[str]:
-    """Return importable direct-Python library directories from external manifest (host stays 0 bio imports)."""
+def domain_library_paths(hroot: Path | None = None) -> list[str]:
+    """Return importable direct-Python library directories from external domain manifests."""
     root = (hroot or harness_root()).resolve()
-    return [str((root / rel).resolve()) for rel in _load_direct_library_manifest(root)["paths"] if (root / rel).is_dir()]
+    return [str((root / rel).resolve()) for rel in _load_domain_manifests(root)["paths"] if (root / rel).is_dir()]
+
+
+bio_library_paths = domain_library_paths
 
 
 def discover_optional_skills(hroot: Path | None = None, *, include_keywords: bool = False) -> list[dict[str, Any]]:
@@ -235,12 +273,12 @@ def _version_sort_key(cap_ver: str) -> tuple[Any, ...]:
     return tuple((1, int(p)) if p.isdigit() else (0, p) for p in parts if p)
 
 
-def _direct_bio_libraries(hroot: Path | None = None) -> list[dict[str, Any]]:
-    return _load_direct_library_manifest(hroot)["libraries"]
+def _direct_libraries(hroot: Path | None = None) -> list[dict[str, Any]]:
+    return _load_domain_manifests(hroot)["libraries"]
 
 
 class _CompatVerifierContext:
-    """Read-only adapter bridging Stage 0 ReadOnlyVerifierContext to bio-verifier v2/v3/v4 plugin contracts (STAGE0_DIFF=0)."""
+    """Read-only adapter bridging Stage 0 ReadOnlyVerifierContext to plugin verifier contracts (STAGE0_DIFF=0)."""
 
     __slots__ = ("_inner", "_hroot")
 
@@ -250,13 +288,14 @@ class _CompatVerifierContext:
 
     def describe(self, ref: str) -> dict[str, Any]:
         info = dict(self._inner.describe(ref))
-        # Help bio-verifier infer .cif vs .pdb when caller sealed structure with generic media_type
         if str(info.get("media_type") or "") == "application/octet-stream" and not info.get("rel_path"):
             try:
                 head = self._inner.read_bytes(ref)[:64].lstrip()
-                if head.startswith(b"data_"):
-                    info["media_type"] = "chemical/x-mmcif"
-                    info["rel_path"] = "structure.cif"
+                for rule in _load_domain_manifests(self._hroot)["sniff_rules"]:
+                    if rule.get("verifier_rel_path") and any(head.startswith(str(p).encode("utf-8")) for p in rule["prefixes"]):
+                        info["media_type"] = str(rule.get("media_type") or info["media_type"])
+                        info["rel_path"] = str(rule["verifier_rel_path"])
+                        break
             except Exception:
                 pass
         return info
@@ -542,6 +581,9 @@ class MethodSpec:
     env_id: str | None = None
     reusable: bool = False
     tier: str = ""
+    local_deps: Mapping[str, str] = field(default_factory=dict)
+    local_dep_bytes: Mapping[str, bytes] = field(default_factory=dict, repr=False)
+    entry_bytes: bytes | None = field(default=None, repr=False)
 
     def to_summary(self) -> dict[str, Any]:
         req_params = sorted({
@@ -621,24 +663,28 @@ class MethodSpec:
             )
             if not out_name:
                 mt = (art.media_type or "").lower()
-                out_name = (
-                    f"{role}.cif" if ("mmcif" in mt or "cif" in mt)
-                    else f"{role}.pdb" if "pdb" in mt
-                    else f"{role}.csv" if "csv" in mt
-                    else f"{role}.tsv" if ("tab-separated" in mt or "tsv" in mt)
-                    else f"{role}.json" if "json" in mt
-                    else None
-                )
+                dman = _load_domain_manifests()
+                if mt not in ("", "text/plain", "application/octet-stream"):
+                    for ext_d, mt_d in dman["media_types"].items():
+                        if mt_d and mt_d.lower() == mt:
+                            out_name = f"{role}{ext_d}"
+                            break
+                if not out_name:
+                    out_name = (
+                        f"{role}.csv" if "csv" in mt
+                        else f"{role}.tsv" if ("tab-separated" in mt or "tsv" in mt)
+                        else f"{role}.json" if "json" in mt
+                        else None
+                    )
                 if not out_name:
                     try:
                         head = artifacts.blob_path(art.ref, run_id=run_id).read_bytes()[:64].lstrip()
-                        out_name = (
-                            f"{role}.cif" if head.startswith(b"data_")
-                            else f"{role}.pdb" if head.startswith((b"ATOM  ", b"HEADER", b"MODEL ", b"REMARK"))
-                            else f"{role}.fasta" if head.startswith(b">")
-                            else f"{role}.json" if head.startswith((b"{", b"["))
-                            else None
-                        )
+                        for rule in dman["sniff_rules"]:
+                            if any(head.startswith(str(pr).encode("utf-8")) for pr in rule["prefixes"]):
+                                out_name = f"{role}.{rule['ext']}"
+                                break
+                        if not out_name and head.startswith((b"{", b"[")):
+                            out_name = f"{role}.json"
                     except Exception:
                         pass
             seq = role_counts.get(role, 0)
@@ -646,7 +692,7 @@ class MethodSpec:
             bound_edges.append(NamedInputEdge(role=role, ref=art.ref, output=out_name, seq=seq, origin="explicit", source_ref=src_ref))
             skey_inputs.append({"role": role, "seq": seq, "output": out_name, "sha256": art.sha256})
 
-        # 1b. Apply manifest `default_from` input inheritance (e.g. ColabFold `msa_a3m` <- `input`)
+        # 1b. Apply manifest `default_from` input inheritance
         if self.input_defaults:
             edges_by_role: dict[str, list[tuple[NamedInputEdge, dict[str, Any]]]] = {}
             for be, si in zip(bound_edges, skey_inputs):
@@ -679,24 +725,28 @@ class MethodSpec:
                 eff_params["num_seeds"] = len(seed_list)
             if "model_seeds" in known_params:
                 eff_params["model_seeds"] = ",".join(str(s) for s in seed_list) if isinstance(self.parameter_defaults.get("model_seeds"), str) else list(seed_list)
-            # AF3 reads modelSeeds exclusively from `--json_path={in.request}` (frozen af3_fold.py does not pass --seed
-            # to run_alphafold.py): derive a sealed request artifact with updated `modelSeeds` so heldout_seeds REALLY run!
+            # Apply declarative domain request-JSON seed patches (e.g. JSON-embedded seed arrays in frozen plugins)
+            seed_patches = _load_domain_manifests()["request_seed_patches"]
             for idx_e, be in enumerate(list(bound_edges)):
-                if be.role == "request":
+                for sp in seed_patches:
+                    if be.role != sp["role"]:
+                        continue
                     try:
                         req_doc = artifacts.read_json(be.ref, run_id=run_id)
                     except Exception:
                         req_doc = None
-                    if isinstance(req_doc, dict) and ("modelSeeds" in req_doc or self.capability_version.startswith("af3-fold@")):
-                        if req_doc.get("modelSeeds") != seed_list:
+                    fld = sp["field"]
+                    cpref = sp.get("capability_prefix", "")
+                    if isinstance(req_doc, dict) and (fld in req_doc or (cpref and self.capability_version.startswith(cpref))):
+                        if req_doc.get(fld) != seed_list:
                             patched = dict(req_doc)
-                            patched["modelSeeds"] = list(seed_list)
+                            patched[fld] = list(seed_list)
                             patched_bytes = json.dumps(patched, sort_keys=True, ensure_ascii=False, indent=2).encode("utf-8")
-                            p_art = artifacts.seal(run_id, patched_bytes, media_type="application/json", object_type="gx.af3_request/1", origin_ref=f"seed_patch:{be.ref}")
+                            p_art = artifacts.seal(run_id, patched_bytes, media_type="application/json", object_type=sp.get("object_type", "gx.request/1"), origin_ref=f"seed_patch:{be.ref}")
                             with store.tx():
-                                store.append(run_id, "source.derived", "engine", {"origin_run": run_id, "ref": p_art.ref, "parent_edges": [{"origin_run": run_id, "role": "request", "ref": be.ref}]}, subject_id=p_art.ref)
-                            bound_edges[idx_e] = NamedInputEdge(role=be.role, ref=p_art.ref, output=be.output or "request.json", seq=be.seq, origin=be.origin, source_ref=be.source_ref)
-                            skey_inputs[idx_e] = {"role": be.role, "seq": be.seq, "output": be.output or "request.json", "sha256": p_art.sha256}
+                                store.append(run_id, "source.derived", "engine", {"origin_run": run_id, "ref": p_art.ref, "parent_edges": [{"origin_run": run_id, "role": be.role, "ref": be.ref}]}, subject_id=p_art.ref)
+                            bound_edges[idx_e] = NamedInputEdge(role=be.role, ref=p_art.ref, output=be.output or f"{be.role}.json", seq=be.seq, origin=be.origin, source_ref=be.source_ref)
+                            skey_inputs[idx_e] = {"role": be.role, "seq": be.seq, "output": be.output or f"{be.role}.json", "sha256": p_art.sha256}
 
         # 3. Strip omitted optional `{in.ROLE?}` flags, normalize bound `{in.ROLE?}` -> `{in.ROLE}`,
         #    and expand site placeholders (`{data.N}`, `{weights.N}`, `{harness}`, `{env.prefix}`, `{env.bin.*}`).
@@ -751,12 +801,39 @@ class MethodSpec:
         if cmd_idx >= len(eff_argv):
             raise SchemaInvalid(f"{self.capability_version}: empty command remaining in argv_template after expansion")
 
-        # 4. Snapshot script bytes into immutable ArtifactStore blob for brain-authored scripts so runs stay reproducible
+        # 4. Snapshot exact hashed script & local package/helper bytes into immutable ArtifactStore storage (zero TOCTOU drift!)
         eff_entry: str | None = str(self.entry_script) if self.entry_script is not None else None
-        if self.source_mode == "script" and self.entry_script is not None and self.entry_script.is_file():
-            sbytes = self.entry_script.read_bytes()
+        eff_launch_env = dict(self.launch_env)
+        if self.source_mode == "script" and self.entry_script is not None and (self.entry_bytes is not None or self.entry_script.is_file()):
+            sbytes = self.entry_bytes if self.entry_bytes is not None else self.entry_script.read_bytes()
             sart = artifacts.seal(run_id, sbytes, media_type="text/x-python", object_type="gx.script/1", origin_ref=f"script:{self.method_id}")
-            eff_entry = str(artifacts.blob_path(sart.ref, run_id=run_id))
+            if self.local_deps:
+                bdir = artifacts.root / "script_bundles" / (self.package_sha or self.code_closure)
+                bdir.mkdir(parents=True, exist_ok=True)
+                def _write_snap(dst: Path, data: bytes) -> None:
+                    want_sha = hashlib.sha256(data).hexdigest()
+                    if not dst.is_file() or hashlib.sha256(dst.read_bytes()).hexdigest() != want_sha:
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        tmp = dst.with_suffix(dst.suffix + f".tmp.{os.getpid()}")
+                        tmp.write_bytes(data)
+                        os.replace(tmp, dst)
+                _write_snap(bdir / self.entry_script.name, sbytes)
+                for rel_p, exp_sha in sorted(self.local_deps.items()):
+                    if rel_p in self.local_dep_bytes:
+                        d_raw = self.local_dep_bytes[rel_p]
+                    else:
+                        src_d = (self.entry_script.parent / rel_p).resolve()
+                        if not src_d.is_file():
+                            raise SchemaInvalid(f"local script dependency {rel_p!r} disappeared before snapshot")
+                        d_raw = src_d.read_bytes()
+                    if hashlib.sha256(d_raw).hexdigest() != exp_sha:
+                        raise SchemaInvalid(f"local script dependency {rel_p!r} changed after hash calculation; re-submit")
+                    _write_snap(bdir / rel_p, d_raw)
+                eff_entry = str(bdir / self.entry_script.name)
+                cur_pp = [x for x in eff_launch_env.get("PYTHONPATH", "").split(os.pathsep) if x and x != str(self.entry_script.parent)]
+                eff_launch_env["PYTHONPATH"] = os.pathsep.join([str(bdir), *cur_pp])
+            else:
+                eff_entry = str(artifacts.blob_path(sart.ref, run_id=run_id))
 
         eff_base_resources = dict(self.resources)
         if self.gpu_resources and str(eff_params.get("device") or "").strip().lower() in ("cuda", "gpu"):
@@ -827,11 +904,68 @@ class MethodSpec:
             entry_script=eff_entry,
             expected_outputs=list(self.expected_outputs),
             output_types=dict(self.output_types),
-            launch_env=dict(self.launch_env),
+            launch_env=eff_launch_env,
             verifier=eff_verifier,
             effective_seeds=list(effective_seeds) if effective_seeds is not None else None,
             env_python=eff_env_py,
         )
+
+
+def _local_script_dep_hashes(script_path: Path, tree: ast.AST | None) -> tuple[dict[str, str], dict[str, bytes]]:
+    """Hash & capture local sibling/package `.py` modules imported by a script (up to depth 3) for atomic snapshot & cache identity."""
+    if tree is None:
+        return {}, {}
+    base = script_path.parent.resolve()
+    deps: dict[str, str] = {}
+    dep_bytes: dict[str, bytes] = {}
+    queue: list[tuple[ast.AST, Path, int]] = [(tree, base, 0)]
+
+    def _add_candidate(cand: Path, depth: int) -> None:
+        try:
+            rc = cand.resolve()
+            rel = rc.relative_to(base).as_posix()
+        except ValueError:
+            return
+        if rc == script_path or not rc.is_file() or rel in deps:
+            return
+        raw_d = rc.read_bytes()
+        deps[rel] = hashlib.sha256(raw_d).hexdigest()
+        dep_bytes[rel] = raw_d
+        try:
+            queue.append((ast.parse(raw_d.decode("utf-8"), filename=str(rc)), rc.parent, depth + 1))
+        except Exception:
+            pass
+
+    def _resolve_dotted(root_dir: Path, dotted: str, extra_names: Sequence[str], depth: int) -> None:
+        parts = [p for p in dotted.split(".") if p]
+        for i in range(1, len(parts) + 1):
+            sub = root_dir.joinpath(*parts[:i])
+            _add_candidate(sub.with_suffix(".py"), depth)
+            _add_candidate(sub / "__init__.py", depth)
+        pkg_dir = root_dir.joinpath(*parts) if parts else root_dir
+        for nm in extra_names:
+            if nm and nm != "*":
+                _add_candidate(pkg_dir / f"{nm}.py", depth)
+                _add_candidate(pkg_dir / nm / "__init__.py", depth)
+
+    while queue:
+        cur_tree, cur_dir, depth = queue.pop(0)
+        if depth >= 3:
+            continue
+        for node in ast.walk(cur_tree):
+            if isinstance(node, ast.Import):
+                for al in node.names:
+                    _resolve_dotted(base, al.name, (), depth)
+            elif isinstance(node, ast.ImportFrom):
+                lvl = int(node.level or 0)
+                if lvl > 0:
+                    anc = cur_dir
+                    for _ in range(lvl - 1):
+                        anc = anc.parent
+                    _resolve_dotted(anc, node.module or "", [al.name for al in node.names], depth)
+                elif node.module:
+                    _resolve_dotted(base, node.module, [al.name for al in node.names], depth)
+    return deps, dep_bytes
 
 
 def load_python_script_spec(
@@ -847,6 +981,7 @@ def load_python_script_spec(
     raw = p.read_bytes()
     sha = hashlib.sha256(raw).hexdigest()
     spec_doc: dict[str, Any] | None = None
+    tree: ast.AST | None = None
     try:
         tree = ast.parse(raw.decode("utf-8"), filename=str(p))
         for node in tree.body:
@@ -862,6 +997,10 @@ def load_python_script_spec(
                 break
     except (SyntaxError, ValueError, UnicodeDecodeError):
         spec_doc = None
+    dep_hashes, dep_bytes = _local_script_dep_hashes(p, tree)
+    closure_payload: dict[str, Any] = {"schema": "gx.v3.script/1", "sha256": sha, **({"deps": dep_hashes} if dep_hashes else {})}
+    eff_closure = canonical_sha256(closure_payload)
+    eff_pkg_sha = canonical_sha256({"sha256": sha, "deps": dep_hashes}) if dep_hashes else sha
 
     if spec_doc is not None:
         raw_id = str(spec_doc.get("id") or spec_doc.get("capability_id") or p.stem).strip()
@@ -927,16 +1066,19 @@ def load_python_script_spec(
             parameter_defaults=pdefaults,
             resources=res,
             gpu_resources=gpu_res,
-            code_closure=canonical_sha256({"schema": "gx.v3.script/1", "sha256": sha}),
+            code_closure=eff_closure,
             source_mode="script",
             package_id=cap_id,
             package_version=cap_ver,
-            package_sha=sha,
+            package_sha=eff_pkg_sha,
             method_card=dict(spec_doc.get("method_card") or {}) if isinstance(spec_doc.get("method_card"), Mapping) else {},
             input_slots=dict(spec_doc.get("input_slots") or {}) if isinstance(spec_doc.get("input_slots"), Mapping) else {},
             env_id=env_id,
             reusable=bool(spec_doc.get("reusable", False)),
             tier=str(spec_doc.get("tier") or "").strip().lower(),
+            local_deps=dep_hashes,
+            local_dep_bytes=dep_bytes,
+            entry_bytes=raw,
         )
 
     # Plain Python script (no GX_METHOD_SPEC needed — Codex-native freedom!)
@@ -972,11 +1114,14 @@ def load_python_script_spec(
         optional_roles=frozenset(roles),
         expected_outputs=(),
         resources=dict(_DEFAULT_SCRIPT_RESOURCES),
-        code_closure=canonical_sha256({"schema": "gx.v3.script/1", "sha256": sha}),
+        code_closure=eff_closure,
         source_mode="script",
         package_id=stem,
         package_version="local",
-        package_sha=sha,
+        package_sha=eff_pkg_sha,
+        local_deps=dep_hashes,
+        local_dep_bytes=dep_bytes,
+        entry_bytes=raw,
     )
 
 
@@ -1198,14 +1343,14 @@ class UnifiedCatalog:
         js = (json_schema or "").strip().lower()
         mt = (media_type or "").strip().lower()
         ext = Path(filename).suffix.lower().lstrip(".") if filename else ""
-        fmt_map = {"cif": {"mmcif", "cif", "bio.structure/1"}, "mmcif": {"mmcif", "cif", "bio.structure/1"}, "pdb": {"pdb", "bio.structure/1"}, "fa": {"fasta", "bio.sequence_fasta/1"}, "fasta": {"fasta", "bio.sequence_fasta/1"}, "faa": {"fasta", "bio.sequence_fasta/1"}, "sdf": {"sdf", "ligand"}, "mol2": {"mol2", "ligand"}, "smi": {"smi", "ligand"}, "csv": {"csv", "table"}, "tsv": {"tsv", "table"}, "xlsx": {"xlsx", "table"}, "a3m": {"a3m", "msa"}}
-        for dext, dtoks in (_load_direct_library_manifest().get("format_map") or {}).items():
+        dman = _load_domain_manifests()
+        fmt_map: dict[str, set[str]] = {"csv": {"csv", "table"}, "tsv": {"tsv", "table"}, "xlsx": {"xlsx", "table"}}
+        for dext, dtoks in (dman["format_map"] or {}).items():
             fmt_map.setdefault(dext, set()).update(dtoks)
         toks = set(fmt_map.get(ext, ()))
-        if "mmcif" in mt:
-            toks |= {"mmcif", "cif", "bio.structure/1"}
-        elif "pdb" in mt:
-            toks |= {"pdb", "bio.structure/1"}
+        for mtok, mvals in (dman["media_tokens"] or {}).items():
+            if mtok in mt:
+                toks.update(mvals)
         primary_types: set[str] = set()
         for t in (ot, js):
             if t and t not in ("gx.fetched/1", "gx.work_output/1", "gx.local_input/1", "gx.continuation_data/1"):
@@ -1271,7 +1416,7 @@ class UnifiedCatalog:
         if kn in (None, "tool", "mcp", "method"):
             front_items.extend(dict(meta) for _, (_, meta) in sorted(self._callables.items()))
         if kn in (None, "library", "object", "bridge"):
-            front_items.extend(dict(lib) for lib in _direct_bio_libraries() if kn in (None, "library", lib["kind"]))
+            front_items.extend(dict(lib) for lib in _direct_libraries() if kn in (None, "library", lib["kind"]))
         script_items = self._discover_workspace_scripts(extra_work_dirs) if kn in (None, "method", "script") else []
         method_items: list[dict[str, Any]] = []
         if kn in (None, "method"):
@@ -1290,11 +1435,12 @@ class UnifiedCatalog:
                 exact = [clean(it) for it in all_items if str(it.get("id") or "").lower() == q]
                 if exact:
                     return exact[:limit]
+            dman = _load_domain_manifests()
             raw_toks = [t for t in re.split(r"[\s/_.,;:+()-]+", q) if t]
             exp_toks = [
                 *raw_toks,
-                *("enzyme" for t in raw_toks if len(t) > 4 and t.endswith("ase")),
-                *(t for ak, av in _search_aliases().items() if ak in q for t in av.split() if t),
+                *(val for t in raw_toks for suf, val in dman["suffix_aliases"].items() if len(t) > len(suf) + 1 and t.endswith(suf)),
+                *(t for ak, av in dman["search_aliases"].items() if ak in q for t in av.split() if t),
             ]
             tok_groups = [[tok, *((tok[:-5],) if len(tok) > 7 and tok.endswith("ation") else (tok[:-3],) if len(tok) > 5 and tok.endswith("ing") else (tok[:-3] + "y",) if len(tok) > 5 and tok.endswith("ies") else (tok[:-2],) if len(tok) > 4 and tok.endswith(("ed", "es")) else (tok[:-1],) if len(tok) > 3 and tok.endswith("s") else ())] for tok in dict.fromkeys(exp_toks)]
             want_skill = q in ("skill", "skills") or bool({"skill", "skills"} & set(raw_toks))

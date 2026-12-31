@@ -27,16 +27,17 @@ import urllib.parse
 import urllib.request
 import uuid
 
-from ..errors import IdempotencyConflict, SchemaInvalid, ScopeDenied
+from ..errors import IdempotencyConflict, ResourceDenied, SchemaInvalid, ScopeDenied
 from ..v2.artifacts import ArtifactStore
 from ..v2.budgets import BudgetLedger
 from ..v2.compute import ComputeEngine
 from ..v2.store import Store, canonical_sha256, open_store, strict_json_dumps, strict_json_loads
 from .blind import BlindSandbox
-from .catalog import MethodSpec, UnifiedCatalog, bio_library_paths, discover_optional_skills, domain_uri_shorthands, parse_seeds, read_optional_skill, validate_or_infer_upstream_output_name
+from .catalog import MethodSpec, UnifiedCatalog, bio_library_paths, discover_optional_skills, domain_media_types, domain_uri_shorthands, parse_seeds, read_optional_skill, validate_or_infer_upstream_output_name
 from .evidence import (
     build_run_provenance,
     collect_provenance_graph,
+    compare_prediction_tables,
     decode_retraction_graph,
     fold,
     fold_board_delta,
@@ -65,15 +66,18 @@ _EDGE_SCHEMA: dict[str, Any] = {
 
 
 _MEDIA_BY_EXT: dict[str, str] = {
-    ".json": "application/json", ".cif": "chemical/x-mmcif", ".mmcif": "chemical/x-mmcif",
-    ".pdb": "chemical/x-pdb", ".csv": "text/csv", ".tsv": "text/plain", ".txt": "text/plain",
-    ".md": "text/plain", ".py": "text/plain", ".fasta": "text/plain", ".fa": "text/plain",
-    ".a3m": "text/plain", ".yaml": "text/plain", ".yml": "text/plain",
+    ".json": "application/json", ".csv": "text/csv", ".tsv": "text/plain",
+    ".txt": "text/plain", ".md": "text/plain", ".py": "text/plain",
+    ".yaml": "text/plain", ".yml": "text/plain",
 }
+_TRANSIENT_QUEUE_RULES: frozenset[str] = frozenset({
+    "gpu_slots_full", "gpu_declared_vram_exceeded", "gpu_free_vram_insufficient", "gpu_exclusive_conflict",
+})
 
 
 def _guess_media_type(path: Path) -> str:
-    return _MEDIA_BY_EXT.get(path.suffix.lower(), "application/octet-stream")
+    ext = path.suffix.lower()
+    return _MEDIA_BY_EXT.get(ext) or domain_media_types().get(ext) or "application/octet-stream"
 
 
 def _obj(props: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
@@ -91,7 +95,7 @@ RESIDENT_TOOLS: tuple[dict[str, Any], ...] = (
     },
     {
         "type": "function", "name": "gx_fetch",
-        "description": "经 Clash 代理抓取网络/文献/PDB 原件并封存返回 ref",
+        "description": "经 Clash 代理抓取网络/文献/数据原件并封存返回 ref",
         "inputSchema": _obj({"url": {"type": "string"}, "output": {"type": "string"}}, ["url"]),
     },
     {
@@ -101,7 +105,7 @@ RESIDENT_TOOLS: tuple[dict[str, Any], ...] = (
     },
     {
         "type": "function", "name": "gx_run",
-        "description": "统一运行脚本/工具/科学方法（method=\"cancel\" 可取消在途作业）",
+        "description": "统一运行脚本/工具/科学方法（wait/cancel 等待或取消）",
         "inputSchema": _obj({
             "method": {"type": "string"},
             "inputs": {"type": "array", "items": _EDGE_SCHEMA},
@@ -277,6 +281,8 @@ class ResearchSession:
             "lead": {"seat_id": "lead", "kind": "root", "module_id": None, "blind": False, "parent": None}
         }
         self._modules: dict[str, dict[str, Any]] = {}
+        self._published_cache_jobs: set[str] = set()
+        self._reusable_job_ids: set[str] = set()
         self._hydrated_event_id = 0
         self._sync_seats()
 
@@ -295,7 +301,7 @@ class ResearchSession:
             if eid > self._hydrated_event_id:
                 self._hydrated_event_id = eid
             k, p = ev["kind"], ev["payload"]
-            if k in ("module.opened", "module.recycled"):
+            if k == "module.opened":
                 mid = str(p.get("module_id") or "")
                 if mid:
                     eff_blind = bool(self._modules.get(mid, {}).get("blind") or p.get("blind"))
@@ -571,7 +577,7 @@ class ResearchSession:
                 out["scientific_verdict"] = comp.get("scientific_verdict")
                 if "exit_code" in comp:
                     out["exit_code"] = comp.get("exit_code")
-                for dk in ("timed_out", "cancelled", "guard_abort", "integrity_error", "reason"):
+                for dk in ("timed_out", "cancelled", "guard_abort", "integrity_error", "reason", "cleanup_failed_at_exit", "had_rogue_descendants"):
                     if comp.get(dk):
                         out[dk] = comp.get(dk)
                 if comp.get("actual_usage") is not None:
@@ -1075,11 +1081,8 @@ class ResearchSession:
                 return {"blind": True, "seat_id": seat_id, "kind": "bundle_file", "name": cand.name, "bytes": cand.stat().st_size, **pm}
             return {"blind": True, "seat_id": seat_id, "bundle_dir": info.get("bundle_dir"), "bundle_files": info.get("bundle_files", [])}
 
-        # Auto-reconcile any finished ComputeEngine jobs so status is ALWAYS fresh!
-        try:
-            self.engine.reconcile(run_id=self.run_id)
-        except Exception:
-            pass
+        # Auto-reconcile finished jobs, write-through global cache, and launch any queued jobs!
+        self._reconcile_and_pump()
 
         allowed_runs = {self.run_id, *self._ancestor_run_ids()}
         if ref and kind in ("hypothesis", "board", "jobs", "provenance", "events") and ref not in allowed_runs:
@@ -1089,6 +1092,22 @@ class ResearchSession:
         kind_norm = "skill" if (kind or "").strip().lower() == "skills" else kind
         if kind_norm in ("hypothesis", "board"):
             q_str = (query or "").strip()
+            if q_str.lower().startswith("compare="):
+                raw_refs = [x.strip() for x in q_str.split("=", 1)[1].split(",") if x.strip()]
+                tables: dict[str, list[dict[str, Any]]] = {}
+                for r_tok in raw_refs:
+                    lbl, r_item = (r_tok.split(":", 1) if (":" in r_tok and not Path(r_tok).is_file()) else (r_tok, r_tok))
+                    ar = self._find_artifact_run(r_item)
+                    if ar is not None:
+                        art_c = self.artifacts.describe(r_item, run_id=ar)
+                        rows_c = load_rows_from_material(self.artifacts.blob_path(r_item, run_id=ar), media_type=art_c.media_type)
+                    else:
+                        p_c = Path(r_item) if Path(r_item).is_absolute() else (self.work_dir / r_item)
+                        if not p_c.is_file():
+                            raise SchemaInvalid(f"compare target not found: {r_item!r}")
+                        rows_c = load_rows_from_material(p_c)
+                    tables[lbl] = rows_c
+                return {"kind": "comparison", "run_id": target_run, "comparison": compare_prediction_tables(tables)}
             if q_str.lower().startswith("since="):
                 since_eid = int(q_str.split("=", 1)[1].strip())
                 return {"kind": "board_delta", "run_id": target_run, "delta": fold_board_delta(self.store, self.artifacts, target_run, since_event_id=since_eid)}
@@ -1599,48 +1618,213 @@ class ResearchSession:
             return Path(raw).expanduser().resolve()
         return None
 
-    def _publish_to_global_cache(self, *, call: Any, job_id: str, outputs_map: Mapping[str, Any]) -> None:
-        """Write-through verified outputs of a deterministic reusable job to opt-in station-wide GX_GLOBAL_CACHE."""
-        cdir = self._global_cache_dir()
-        if cdir is None or not outputs_map:
+    def _requeue_if_unlaunched(self, job_id: str) -> None:
+        """Restore retryable CREATED state when Stage 0 moved CREATED->SUBMITTING before transient GPU denial (no PID spawned)."""
+        with self.store.tx():
+            row = self.store.conn.execute(
+                "SELECT status, exec_json FROM jobs WHERE job_id=? AND run_id=?",
+                (job_id, self.run_id),
+            ).fetchone()
+            if not row or str(row["status"]) != "SUBMITTING":
+                return
+            ex = strict_json_loads(row["exec_json"], require_object=True) if row["exec_json"] else {}
+            if not ex.get("pid") and not ex.get("cancel_requested"):
+                self.store.conn.execute(
+                    "UPDATE jobs SET status='CREATED' WHERE job_id=? AND run_id=? AND status='SUBMITTING'",
+                    (job_id, self.run_id),
+                )
+
+    def _publish_job_cache_from_db(self, job_id: str) -> None:
+        """Unified sync+async write-through to GX_GLOBAL_CACHE for any newly SUCCEEDED deterministic reusable job."""
+        if job_id in self._published_cache_jobs or self._global_cache_dir() is None:
+            return
+        row = self.store.conn.execute(
+            "SELECT status, science_key, admission_ref, completion_ref, exec_json FROM jobs WHERE job_id=? AND run_id=?",
+            (job_id, self.run_id),
+        ).fetchone()
+        if not row or row["status"] != "SUCCEEDED" or not row["completion_ref"] or not row["admission_ref"]:
             return
         try:
-            blobs_d = cdir / "blobs"
-            idx_d = cdir / "index"
+            adm = self.artifacts.read_json(str(row["admission_ref"]), run_id=self.run_id)
+            comp = self.artifacts.read_json(str(row["completion_ref"]), run_id=self.run_id)
+            exec_doc = strict_json_loads(row["exec_json"], require_object=True) if row["exec_json"] else {}
+        except Exception:
+            return
+        if not isinstance(adm, Mapping) or not isinstance(comp, Mapping):
+            return
+        cap = str(adm.get("capability_version") or "")
+        params = adm.get("params") if isinstance(adm.get("params"), Mapping) else {}
+        if "heldout_seeds" in params or adm.get("verifier"):
+            self._published_cache_jobs.add(job_id)
+            return
+        if job_id not in self._reusable_job_ids and exec_doc.get("reusable") is not True:
+            spec = self.catalog.resolve_method(cap, work_dir=self.work_dir)
+            if spec is None or not spec.reusable:
+                self._published_cache_jobs.add(job_id)
+                return
+        omap = comp.get("outputs") if isinstance(comp.get("outputs"), Mapping) else {}
+        if not omap:
+            self._published_cache_jobs.add(job_id)
+            return
+        cdir = self._global_cache_dir()
+        if cdir is None:
+            return
+        try:
+            blobs_d, idx_d = cdir / "blobs", cdir / "index"
             blobs_d.mkdir(parents=True, exist_ok=True)
             idx_d.mkdir(parents=True, exist_ok=True)
             entries: dict[str, dict[str, Any]] = {}
-            for oname, ent in sorted(outputs_map.items()):
+            for oname, ent in sorted(omap.items()):
                 oref = ent.get("artifact_ref") if isinstance(ent, Mapping) else None
                 if not oref:
                     return
                 art = self.artifacts.verify(str(oref), run_id=self.run_id)
-                src_p = self.artifacts.blob_path(art.ref, run_id=self.run_id)
                 dst_p = blobs_d / art.sha256[:2] / art.sha256
                 dst_p.parent.mkdir(parents=True, exist_ok=True)
                 if not dst_p.is_file():
                     tmp_p = dst_p.with_suffix(f".tmp.{os.getpid()}")
-                    shutil.copy2(src_p, tmp_p)
+                    shutil.copy2(self.artifacts.blob_path(art.ref, run_id=self.run_id), tmp_p)
                     os.replace(tmp_p, dst_p)
                 entries[str(oname)] = {"sha256": art.sha256, "bytes": art.bytes, "media_type": art.media_type, "object_type": art.object_type}
             meta = {
                 "schema": "gx.global_cache_entry/1",
-                "science_key": call.science_key,
-                "capability_version": call.capability_version,
-                "package_sha": call.resolved.package_sha,
-                "env_python": call.env_python,
-                "argv_template": list(call.argv_template),
-                "effective_seeds": call.effective_seeds,
+                "science_key": str(row["science_key"]),
+                "capability_version": cap,
+                "package_sha": adm.get("package_sha"),
+                "env_python": adm.get("env_python"),
+                "argv_template": list(adm.get("argv_template") or ()),
+                "effective_seeds": adm.get("effective_seeds"),
                 "source_run": self.run_id,
                 "source_job": job_id,
                 "outputs": entries,
             }
-            idx_p = idx_d / f"{call.science_key}.json"
+            idx_p = idx_d / f"{row['science_key']}.json"
             tmp_i = idx_p.with_suffix(f".tmp.{os.getpid()}")
             tmp_i.write_text(strict_json_dumps(meta), encoding="utf-8")
             os.replace(tmp_i, idx_p)
+            self._published_cache_jobs.add(job_id)
         except Exception:
             pass
+
+    def _is_transient_gpu_denial(self, rule: str) -> bool:
+        if rule not in _TRANSIENT_QUEUE_RULES:
+            return False
+        if rule != "gpu_declared_vram_exceeded":
+            return True
+        # Only queue declared-VRAM denials when active GPU holders exist; permanently oversized jobs fail fast!
+        alloc = getattr(self.engine, "gpu_allocator", None)
+        if alloc is None or not hasattr(alloc, "list_slots"):
+            return True
+        try:
+            return bool(alloc.list_slots())
+        except Exception:
+            return True
+
+    def _reconcile_and_pump(self) -> list[str]:
+        """Reconcile finished jobs, write-through global cache for async+sync jobs, and launch queued CREATED jobs."""
+        try:
+            self.engine.reconcile(run_id=self.run_id)
+        except Exception:
+            pass
+        if self._global_cache_dir() is not None:
+            for r in self.store.conn.execute(
+                "SELECT job_id FROM jobs WHERE run_id=? AND status='SUCCEEDED' AND completion_ref IS NOT NULL",
+                (self.run_id,),
+            ).fetchall():
+                self._publish_job_cache_from_db(str(r["job_id"]))
+        launched: list[str] = []
+        for r in self.store.conn.execute(
+            "SELECT job_id, resources_json FROM jobs WHERE run_id=? AND status='CREATED' ORDER BY rowid ASC",
+            (self.run_id,),
+        ).fetchall():
+            jid = str(r["job_id"])
+            try:
+                res = strict_json_loads(r["resources_json"], require_object=True) if r["resources_json"] else {}
+                c_thr = int(res.get("cpu_threads") or 1)
+                self._launch_with_cpu_spread(jid, c_thr)
+                launched.append(jid)
+            except ResourceDenied as exc:
+                rule = str((exc.details or {}).get("rule") or "")
+                if self._is_transient_gpu_denial(rule):
+                    self._requeue_if_unlaunched(jid)
+                    continue
+                self._requeue_if_unlaunched(jid)
+                try:
+                    self.engine.cancel(jid, reason=f"resource_denied:{rule or 'permanent'}")
+                except Exception:
+                    pass
+            except Exception:
+                continue
+        return launched
+
+    def _wait_for_targets(
+        self,
+        *,
+        job_ids: Sequence[str],
+        seat_ids: Sequence[str],
+        mode: str = "any",
+        timeout_seconds: float = 300.0,
+    ) -> dict[str, Any]:
+        """Zero-token-burn selective barrier waking on job completion, background subagent completion, or PI steer."""
+        deadline = time.monotonic() + max(1.0, min(1800.0, float(timeout_seconds)))
+        term_states = {"SUCCEEDED", "FAILED", "CANCELLED", "OUTCOME_UNKNOWN"}
+        start_pi_eid = int(
+            (self.store.conn.execute("SELECT COALESCE(MAX(event_id), 0) AS mx FROM events WHERE run_id=?", (self.run_id,)).fetchone() or {"mx": 0})["mx"]
+        )
+        explicit_targets = bool(job_ids or seat_ids)
+        jlist = [str(x).strip() for x in job_ids if x is not None and str(x).strip()]
+        slist = [str(x).strip() for x in seat_ids if x is not None and str(x).strip()]
+        if not explicit_targets:
+            jlist = [
+                str(r["job_id"]) for r in self.store.conn.execute(
+                    "SELECT job_id FROM jobs WHERE run_id=? AND status IN ('CREATED', 'SUBMITTING', 'RUNNING')", (self.run_id,),
+                ).fetchall()
+            ]
+        sleep_s = 0.25
+        woke = "timeout"
+        while True:
+            self._reconcile_and_pump()
+            self._sync_seats()
+            j_done = {}
+            for jid in jlist:
+                jr = self.store.conn.execute("SELECT status FROM jobs WHERE job_id=? AND run_id=?", (jid, self.run_id)).fetchone()
+                j_done[jid] = str(jr["status"]) if jr else "UNKNOWN"
+            s_done = {}
+            for sid in slist:
+                min_eid = int((self._seats.get(sid) or {}).get("opened_event_id") or 0)
+                sr = self.store.conn.execute(
+                    "SELECT payload_json FROM events WHERE run_id=? AND kind='subagent.completed' AND subject_id=? AND event_id>? ORDER BY event_id DESC LIMIT 1",
+                    (self.run_id, sid, min_eid),
+                ).fetchone()
+                s_done[sid] = strict_json_loads(sr["payload_json"], require_object=True) if sr else None
+            pi_msgs = [
+                ev["payload"] for ev in scan_all_events(self.store, self.run_id, after_event_id=start_pi_eid)
+                if ev["kind"] == "message.sent" and str(ev["payload"].get("from") or "").lower() == "pi"
+            ]
+            done_flags = [st in term_states for st in j_done.values()] + [val is not None for val in s_done.values()]
+            if pi_msgs:
+                woke = "pi_steer"
+                break
+            if not done_flags:
+                woke = "nothing_pending"
+                break
+            if (mode == "all" and all(done_flags)) or (mode != "all" and any(done_flags)):
+                woke = "completed"
+                break
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            time.sleep(min(sleep_s, rem))
+            sleep_s = min(1.5, sleep_s * 1.4)
+        jobs_out = {jid: self.format_job_summary(jid, materialize=True) for jid in jlist if self.store.conn.execute("SELECT 1 FROM jobs WHERE job_id=? AND run_id=?", (jid, self.run_id)).fetchone()}
+        seats_out: dict[str, Any] = {}
+        for sid in slist:
+            msgs = [
+                ev["payload"] for ev in scan_all_events(self.store, self.run_id)
+                if ev["kind"] == "message.sent" and str(ev["payload"].get("from") or "") == sid
+            ]
+            seats_out[sid] = {"completed": s_done.get(sid) is not None, "completion": s_done.get(sid), "messages": msgs[-5:]}
+        return {"kind": "wait", "mode": mode, "woke_reason": woke, "jobs": jobs_out, "seats": seats_out, "pi_messages": pi_msgs}
 
     def _try_global_cache_reuse(
         self,
@@ -1764,8 +1948,14 @@ class ResearchSession:
         p_dict = dict(params or {})
         ops_dict = dict(ops or {})
 
-        # 1. Built-in 0-GPU deterministic OpenDDE post_filter (accepts inline rows OR CSV/TSV/JSON/XLSX artifact ref!)
-        # 0. Built-in job cancellation via existing gx_run (zero extra tools; empowers brain-driven early stop!)
+        # 0. Built-in wait & cancel via existing gx_run (zero extra tools!)
+        if method in ("wait", "wait_jobs"):
+            return self._wait_for_targets(
+                job_ids=list(p_dict.get("job_ids") or ([p_dict["job_id"]] if p_dict.get("job_id") else ())),
+                seat_ids=list(p_dict.get("seat_ids") or ([p_dict["seat_id"]] if p_dict.get("seat_id") else ())),
+                mode=str(p_dict.get("mode") or "any").strip().lower(),
+                timeout_seconds=float(p_dict.get("timeout_seconds") or 300.0),
+            )
         if method in ("cancel", "cancel_job"):
             jid = str(p_dict.get("job_id") or ops_dict.get("job_id") or op_id or "").strip()
             if not jid:
@@ -1781,6 +1971,20 @@ class ResearchSession:
                 "kind": "cancel", "job_id": jid, "status": done["status"],
                 "completion_ref": done.get("completion_ref"), "reason": reason,
             }
+        # 0b. Optional parallel branch expansion (`ops.variants = [{label, params, ops}, ...]`)
+        if isinstance(ops_dict.get("variants"), Sequence) and not isinstance(ops_dict.get("variants"), (str, bytes)):
+            vlist = list(ops_dict.pop("variants"))
+            branches = []
+            for idx_v, vspec in enumerate(vlist):
+                if not isinstance(vspec, Mapping):
+                    raise SchemaInvalid("each ops.variants entry must be an object")
+                lbl = str(vspec.get("label") or f"v{idx_v + 1}")
+                vp = {**p_dict, **(vspec.get("params") if isinstance(vspec.get("params"), Mapping) else {})}
+                vo = {**ops_dict, **(vspec.get("ops") if isinstance(vspec.get("ops"), Mapping) else {})}
+                vop = f"{op_id}:{lbl}" if op_id else None
+                bres = self.gx_run(method, inputs=inputs, params=vp, ops=vo or None, op_id=vop, wait=False, seat_id=seat_id, issue=issue)
+                branches.append({"label": lbl, **bres})
+            return {"kind": "variants", "method": method, "branches": branches}
 
         # 1. Built-in post_filter (deterministic, auto-logged as filter.applied + post_hoc shift check)
         if method in ("post_filter", "post_filter@builtin"):
@@ -1967,21 +2171,40 @@ class ResearchSession:
             if reused_res is not None:
                 return reused_res
 
+        self._reconcile_and_pump()
         existed_before_submit = self.store.conn.execute(
             "SELECT 1 FROM jobs WHERE run_id=? AND op_id=? LIMIT 1",
             (self.run_id, call_op),
         ).fetchone() is not None
         job = self.engine.submit(call)
-        if not existed_before_submit and script_implicit_wall_fit is not None:
+        is_reusable_job = bool(spec.reusable and "heldout_seeds" not in p_dict)
+        if is_reusable_job:
+            self._reusable_job_ids.add(job["job_id"])
+        if not existed_before_submit and (script_implicit_wall_fit is not None or is_reusable_job):
             with self.store.tx():
                 jex_row = self.store.conn.execute("SELECT exec_json FROM jobs WHERE job_id=?", (job["job_id"],)).fetchone()
                 if jex_row is not None and jex_row["exec_json"]:
                     cur_ex_w = strict_json_loads(jex_row["exec_json"], require_object=True)
-                    if "implicit_wall_fit" not in cur_ex_w:
+                    changed_ex = False
+                    if script_implicit_wall_fit is not None and "implicit_wall_fit" not in cur_ex_w:
                         cur_ex_w["implicit_wall_fit"] = bool(script_implicit_wall_fit)
                         cur_ex_w["implicit_wall_fitted"] = script_fitted_wall
+                        changed_ex = True
+                    if is_reusable_job and cur_ex_w.get("reusable") is not True:
+                        cur_ex_w["reusable"] = True
+                        changed_ex = True
+                    if changed_ex:
                         self.store.conn.execute("UPDATE jobs SET exec_json=? WHERE job_id=?", (strict_json_dumps(cur_ex_w), job["job_id"]))
-        job = self._launch_with_cpu_spread(job["job_id"], int(call.resolved.cpu_threads))
+        queued_rule: str | None = None
+        try:
+            job = self._launch_with_cpu_spread(job["job_id"], int(call.resolved.cpu_threads))
+        except ResourceDenied as exc:
+            rule = str((exc.details or {}).get("rule") or "")
+            if not wait and self._is_transient_gpu_denial(rule):
+                self._requeue_if_unlaunched(job["job_id"])
+                queued_rule = rule
+            else:
+                raise
         if "heldout_seeds" in p_dict:
             with self.store.tx():
                 self.store.append(
@@ -1991,7 +2214,9 @@ class ResearchSession:
                 )
         out: dict[str, Any] = {
             "kind": "job", "method": spec.method_id, "job_id": job["job_id"], "op_id": call_op,
-            "status": job["status"], "science_key": call.science_key, "env_python": call.env_python or sys.executable,
+            "status": "QUEUED" if queued_rule else job["status"],
+            "science_key": call.science_key, "env_python": call.env_python or sys.executable,
+            **({"queued_reason": queued_rule} if queued_rule else {}),
         }
         if want_reuse:
             out["reused"] = False
@@ -1999,38 +2224,20 @@ class ResearchSession:
             out["cpu_cores"] = list(job["exec"]["cpu_cores"])
         if wait:
             done = self.engine.wait(job["job_id"], timeout_seconds=float(call.resolved.wall_seconds or 60) + 15.0)
-            out["status"] = done["status"]
+            self._publish_job_cache_from_db(job["job_id"])
+            self._reconcile_and_pump()
+            out.update(self.format_job_summary(job["job_id"], materialize=True))
+            out["method"] = spec.method_id
             jdir = Path((done.get("exec") or {}).get("job_dir") or "")
             if jdir.is_dir():
                 for lf, key in (("stdout.log", "stdout_tail"), ("stderr.log", "stderr_tail")):
                     lp = jdir / lf
-                    if lp.is_file():
+                    if lp.is_file() and key not in out:
                         txt = lp.read_text(encoding="utf-8", errors="replace")[-2000:].strip()
                         if txt:
                             out[key] = txt
-            if done.get("completion_ref"):
-                comp = self.artifacts.read_json(str(done["completion_ref"]), run_id=self.run_id)
-                out["completion_ref"] = done["completion_ref"]
-                out["scientific_verdict"] = comp.get("scientific_verdict")
-                if "exit_code" in comp:
-                    out["exit_code"] = comp.get("exit_code")
-                for diag_k in ("timed_out", "cancelled", "guard_abort", "integrity_error", "reason", "cleanup_failed_at_exit", "had_rogue_descendants"):
-                    if comp.get(diag_k):
-                        out[diag_k] = comp.get(diag_k)
-                if (done.get("exec") or {}).get("unknown_reason"):
-                    out["unknown_reason"] = done["exec"]["unknown_reason"]
-                omap_done = comp.get("outputs") if isinstance(comp.get("outputs"), Mapping) else {}
-                out["outputs"] = {k: v.get("artifact_ref") for k, v in omap_done.items() if isinstance(v, Mapping)}
-                if omap_done:
-                    out["output_paths"] = self._materialize_job_outputs(job["job_id"], omap_done, run_id=self.run_id)
-                    if out["status"] == "SUCCEEDED":
-                        m_prev = self._extract_job_metrics_preview(omap_done, run_id=self.run_id)
-                        if m_prev:
-                            out["metrics_preview"] = m_prev
-                        if spec.reusable and "heldout_seeds" not in p_dict:
-                            self._publish_to_global_cache(call=call, job_id=job["job_id"], outputs_map=omap_done)
-                if spec.source_mode == "script" and out["status"] == "SUCCEEDED" and not out.get("outputs"):
-                    out["hint"] = "Script produced 0 sealed outputs; write files into $GX_OUT_DIR (or --out) to seal and pass them downstream."
+            if spec.source_mode == "script" and out["status"] == "SUCCEEDED" and not out.get("outputs"):
+                out["hint"] = "Script produced 0 sealed outputs; write files into $GX_OUT_DIR (or --out) to seal and pass them downstream."
         return out
 
     # -------------------------------------------------------- 5. gx_delegate

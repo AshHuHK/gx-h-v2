@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ProcessPoolExecutor
 import csv
+import hashlib
 import json
 import multiprocessing
 import os
@@ -26,7 +27,7 @@ from typing import Any
 GX_METHOD_SPEC = {
     "id": "bio-physics-energy@1",
     "tier": "general",
-    "description": "All-atom physics engine: parallel PyRosetta beta_nov16 mutant/interface ddG_bind & energy decomposition, or GNINA 3D-CNN protein-ligand docking from raw PDB/SMILES/variants.",
+    "description": "All-atom physics engine: deterministic parallel PyRosetta beta_nov16 (fixed or Cartesian flexible backbone) mutant/interface ddG_bind, or GNINA 3D-CNN protein-ligand docking.",
     "env_id": "gx-rosetta-mcp",
     "inputs": [
         {"role": "structure", "required": True},
@@ -135,25 +136,44 @@ def _parse_variants(vpath: Path | None, inline: str) -> list[tuple[str, list[dic
 
 def _eval_pyrosetta_worker(task: dict[str, Any]) -> dict[str, Any]:
     import pyrosetta
+    from pyrosetta.rosetta.core.kinematics import MoveMap
     from pyrosetta.rosetta.core.pack.task import TaskFactory
     from pyrosetta.rosetta.core.pack.task.operation import IncludeCurrent, OperateOnResidueSubset, PreventRepackingRLT, RestrictToRepackingRLT
     from pyrosetta.rosetta.core.select.residue_selector import NeighborhoodResidueSelector, NotResidueSelector, ResidueIndexSelector
     from pyrosetta.rosetta.protocols.analysis import InterfaceAnalyzerMover
-    from pyrosetta.rosetta.protocols.minimization_packing import PackRotamersMover
+    from pyrosetta.rosetta.protocols.minimization_packing import MinMover, PackRotamersMover
     from pyrosetta.rosetta.protocols.simple_moves import MutateResidue
 
+    use_cart = bool(task.get("cartesian"))
+    sfxn_name = "beta_nov16_cart" if use_cart else "beta_nov16"
     if not getattr(_eval_pyrosetta_worker, "_inited", False):
-        pyrosetta.init(f"-mute all -beta_nov16 -ignore_unrecognized_res true -constant_seed -jran {int(task['seed'])}")
+        flags = "-mute all -beta_nov16 -ignore_unrecognized_res true -constant_seed -jran 42"
+        if use_cart:
+            flags += " -beta_nov16_cart"
+        pyrosetta.init(flags)
         _eval_pyrosetta_worker._inited = True
 
-    sfxn = pyrosetta.create_score_function("beta_nov16")
-    base_pose = pyrosetta.pose_from_file(task["pdb_path"])
+    cache_key = (task["pdb_path"], sfxn_name, int(task["seed"]))
+    if getattr(_eval_pyrosetta_worker, "_cache_key", None) != cache_key:
+        # Reset RNG to task seed BEFORE pose_from_file so missing-atom/H placement is bit-identical across workers!
+        pyrosetta.rosetta.basic.random.init_random_generators(int(task["seed"]) or 1, "mt19937")
+        _eval_pyrosetta_worker._sfxn = pyrosetta.create_score_function(sfxn_name)
+        _eval_pyrosetta_worker._base_pose = pyrosetta.pose_from_file(task["pdb_path"])
+        _eval_pyrosetta_worker._cache_key = cache_key
+
+    sfxn = _eval_pyrosetta_worker._sfxn
+    base_pose = _eval_pyrosetta_worker._base_pose
     pdb_info = base_pose.pdb_info()
     partners = str(task["partner_chains"])
     radius = float(task["repack_radius"])
     reps = max(1, int(task["replicates"]))
 
     def _run_once(pts: list[dict[str, Any]], rep_idx: int) -> dict[str, float]:
+        # Deterministic per-(seed, variant_id, rep) re-seeding eliminates dynamic worker-scheduling RNG drift!
+        h = hashlib.sha256(f"{task['seed']}:{task['variant_id']}:{rep_idx}".encode("utf-8")).digest()
+        vseed = 1 + (int.from_bytes(h[:4], "big") % 2_000_000_000)
+        pyrosetta.rosetta.basic.random.init_random_generators(vseed, "mt19937")
+
         pose = base_pose.clone()
         mut_indices: list[int] = []
         for pt in pts:
@@ -164,7 +184,6 @@ def _eval_pyrosetta_worker(task: dict[str, Any]) -> dict[str, Any]:
             mut_indices.append(p_idx)
             MutateResidue(p_idx, _AA1_TO_3[pt["mut"]]).apply(pose)
 
-        # Repack local neighborhood around mutated positions (and on WT around the SAME reference positions!)
         if mut_indices:
             ref_indices = mut_indices
         else:
@@ -181,6 +200,20 @@ def _eval_pyrosetta_worker(task: dict[str, Any]) -> dict[str, Any]:
             tf.push_back(OperateOnResidueSubset(RestrictToRepackingRLT(), nbr))
             tf.push_back(OperateOnResidueSubset(PreventRepackingRLT(), NotResidueSelector(nbr)))
             PackRotamersMover(sfxn, tf.create_task_and_apply_taskoperations(pose)).apply(pose)
+            if use_cart:
+                mm = MoveMap()
+                mm.set_bb(False)
+                mm.set_chi(False)
+                mm.set_jump(False)
+                nbr_vec = nbr.apply(pose)
+                for ri in range(1, pose.total_residue() + 1):
+                    if nbr_vec[ri]:
+                        mm.set_bb(ri, True)
+                        mm.set_chi(ri, True)
+                minm = MinMover(mm, sfxn, "lbfgs_armijo_nonmonotone", 0.01, True)
+                minm.cartesian(True)
+                minm.max_iter(60)
+                minm.apply(pose)
 
         total_e = float(sfxn(pose))
         out_m = {"total_score": total_e}
@@ -233,46 +266,58 @@ def _run_pyrosetta_protocol(args: argparse.Namespace) -> dict[str, Any]:
         pdb_in = src_pdb
 
     try:
-        variants = _parse_variants(args.variants, args.variant_list) if args.protocol == "pyrosetta_ddg" else []
+        variants = _parse_variants(args.variants, args.variant_list) if args.protocol in ("pyrosetta_ddg", "pyrosetta_cart") else []
         if not any(vid.upper() == "WT" for vid, _ in variants):
             variants = [("WT", []), *variants]
 
-        # Collect union of mutated sites in pure Python (parent NEVER calls pyrosetta.init before fork,
-        # and Linux fork avoids multiprocessing.resource_tracker rogue-descendant leaks at exit!)
-        seen_rp: set[tuple[str, int, str]] = set()
-        ref_pts: list[dict[str, Any]] = []
-        for _, pts in variants:
-            for pt in pts:
-                k = (pt["chain"], int(pt["pos"]), pt["ins"])
-                if k not in seen_rp:
-                    seen_rp.add(k)
-                    ref_pts.append({"chain": k[0], "pos": k[1], "ins": k[2]})
+        # Matched WT/mutant relaxation neighborhoods: each mutant is compared against a WT relaxed over the EXACT same
+        # mutated site set (reusing one WT calculation per unique site set), eliminating batch-composition confounds!
+        site_key_map: dict[str, tuple[tuple[str, int, str], ...]] = {}
+        wt_site_sets: dict[tuple[tuple[str, int, str], ...], list[dict[str, Any]]] = {}
+        for vid, pts in variants:
+            sk = tuple(sorted({(pt["chain"], int(pt["pos"]), pt["ins"]) for pt in pts}))
+            site_key_map[vid] = sk
+            if sk and sk not in wt_site_sets:
+                wt_site_sets[sk] = [{"chain": k[0], "pos": k[1], "ins": k[2]} for k in sk]
 
-        tasks = [
-            {
+        tasks: list[dict[str, Any]] = []
+        for vid, pts in variants:
+            tasks.append({
                 "pdb_path": str(pdb_in), "partner_chains": args.partner_chains,
                 "repack_radius": args.repack_radius, "replicates": args.replicates,
-                "seed": args.seed, "variant_id": vid, "pts": pts, "ref_repack_pts": ref_pts,
-            }
-            for vid, pts in variants
-        ]
+                "seed": args.seed, "variant_id": vid, "pts": pts, "ref_repack_pts": [],
+                "cartesian": args.protocol == "pyrosetta_cart", "_is_matched_wt": False,
+            })
+        for sk, rpts in sorted(wt_site_sets.items()):
+            sk_label = "__WT_MATCHED__:" + "+".join(f"{c}:{p}{i.strip()}" for c, p, i in sk)
+            tasks.append({
+                "pdb_path": str(pdb_in), "partner_chains": args.partner_chains,
+                "repack_radius": args.repack_radius, "replicates": args.replicates,
+                "seed": args.seed, "variant_id": sk_label, "pts": [], "ref_repack_pts": rpts,
+                "cartesian": args.protocol == "pyrosetta_cart", "_is_matched_wt": True,
+            })
         n_w = min(max(1, int(args.workers)), len(tasks))
         if n_w > 1:
             with ProcessPoolExecutor(max_workers=n_w, mp_context=multiprocessing.get_context("fork")) as ex:
-                rows = list(ex.map(_eval_pyrosetta_worker, tasks))
+                all_rows = list(ex.map(_eval_pyrosetta_worker, tasks))
         else:
-            rows = [_eval_pyrosetta_worker(t) for t in tasks]
+            all_rows = [_eval_pyrosetta_worker(t) for t in tasks]
     finally:
         if tmp_clean is not None:
             tmp_clean.unlink(missing_ok=True)
         if tmp_cif is not None:
             tmp_cif.unlink(missing_ok=True)
 
+    rows = [r for r in all_rows if not str(r["variant_id"]).startswith("__WT_MATCHED__:")]
+    matched_wt_by_label = {str(r["variant_id"]): r for r in all_rows if str(r["variant_id"]).startswith("__WT_MATCHED__:")}
     wt_row = next(r for r in rows if r["variant_id"].upper() == "WT")
     for r in rows:
-        r["ddg_total_reu"] = round(r["total_score"] - wt_row["total_score"], 4)
-        if "dg_separated" in r and "dg_separated" in wt_row:
-            r["ddg_bind_reu"] = round(r["dg_separated"] - wt_row["dg_separated"], 4)
+        sk = site_key_map.get(str(r["variant_id"]), ())
+        sk_label = "__WT_MATCHED__:" + "+".join(f"{c}:{p}{i.strip()}" for c, p, i in sk) if sk else ""
+        ref_w = matched_wt_by_label.get(sk_label, wt_row)
+        r["ddg_total_reu"] = round(r["total_score"] - ref_w["total_score"], 4)
+        if "dg_separated" in r and "dg_separated" in ref_w:
+            r["ddg_bind_reu"] = round(r["dg_separated"] - ref_w["dg_separated"], 4)
 
     cols = ["variant_id", "n_mutations", "ddg_bind_reu", "dg_separated", "ddg_total_reu", "total_score", "dsasa", "delta_unsat_hbonds"]
     cols = [c for c in cols if c in rows[0]]
@@ -438,7 +483,7 @@ def main() -> None:
     ap.add_argument("--variants", type=Path, default=None)
     ap.add_argument("--ligands", type=Path, default=None)
     ap.add_argument("--autobox-ligand", type=Path, default=None)
-    ap.add_argument("--protocol", default="pyrosetta_ddg", choices=("pyrosetta_ddg", "pyrosetta_interface", "gnina_dock"))
+    ap.add_argument("--protocol", default="pyrosetta_ddg", choices=("pyrosetta_ddg", "pyrosetta_cart", "pyrosetta_interface", "gnina_dock"))
     ap.add_argument("--partner-chains", default="A_B")
     ap.add_argument("--variant-list", default="")
     ap.add_argument("--ligand-smiles", default="")

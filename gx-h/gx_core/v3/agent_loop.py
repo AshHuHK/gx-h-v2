@@ -204,7 +204,7 @@ class ResearchAgentLoop:
             return
         if not blind:
             try:
-                self.session.engine.reconcile(run_id=self.session.run_id)
+                self.session._reconcile_and_pump()
             except Exception:
                 pass
         for tc in messages[asst_idx].get("tool_calls") or ():
@@ -220,32 +220,52 @@ class ResearchAgentLoop:
                 parsed_a = {}
             tc_op = str(parsed_a.get("op_id") or f"tc:{seat_id}:{tcid}")
             recovered: dict[str, Any] = {"status": "not_executed_before_interruption", "tool": tname}
-            # Match durable job/idempotency STRICTLY by exact per-tool-call op_id (never cross-attribute unrelated jobs!)
+            # Match durable job/idempotency STRICTLY by exact per-tool-call op_id (including ops.variants child op_ids!)
             if not blind and tname == "gx_run":
-                row = self.session.store.conn.execute(
-                    "SELECT job_id, status, completion_ref FROM jobs WHERE run_id=? AND op_id=? LIMIT 1",
-                    (self.session.run_id, tc_op),
-                ).fetchone()
-                if row is not None:
-                    recovered["status"] = "recovered_after_interruption"
-                    recovered["job_id"] = row["job_id"]
-                    recovered["job_status"] = row["status"]
-                    if row["completion_ref"]:
-                        comp = self.session.artifacts.read_json(str(row["completion_ref"]), run_id=self.session.run_id)
-                        recovered["completion_ref"] = row["completion_ref"]
-                        recovered["scientific_verdict"] = comp.get("scientific_verdict")
-                        recovered["outputs"] = {k: v.get("artifact_ref") for k, v in (comp.get("outputs") or {}).items() if isinstance(v, Mapping)}
-                else:
+                def _recover_one_op(op_key: str) -> dict[str, Any] | None:
+                    row = self.session.store.conn.execute(
+                        "SELECT job_id, status, completion_ref FROM jobs WHERE run_id=? AND op_id=? LIMIT 1",
+                        (self.session.run_id, op_key),
+                    ).fetchone()
+                    if row is not None:
+                        rec: dict[str, Any] = {"status": "recovered_after_interruption", "job_id": row["job_id"], "job_status": row["status"]}
+                        if row["completion_ref"]:
+                            comp = self.session.artifacts.read_json(str(row["completion_ref"]), run_id=self.session.run_id)
+                            rec["completion_ref"] = row["completion_ref"]
+                            rec["scientific_verdict"] = comp.get("scientific_verdict")
+                            rec["outputs"] = {k: v.get("artifact_ref") for k, v in (comp.get("outputs") or {}).items() if isinstance(v, Mapping)}
+                        return rec
                     idem_row = self.session.store.conn.execute(
                         "SELECT response_json FROM idempotency WHERE run_id=? AND op_id=? AND response_json IS NOT NULL LIMIT 1",
-                        (self.session.run_id, tc_op),
+                        (self.session.run_id, op_key),
                     ).fetchone()
                     if idem_row is not None:
                         try:
                             saved = strict_json_loads(idem_row["response_json"], require_object=True)
-                            recovered = {**saved, "job_status": saved.get("status"), "status": "recovered_after_interruption"}
+                            return {**saved, "job_status": saved.get("status"), "status": "recovered_after_interruption"}
                         except Exception:
-                            pass
+                            return None
+                    return None
+
+                ops_arg = parsed_a.get("ops") if isinstance(parsed_a.get("ops"), Mapping) else {}
+                vlist = ops_arg.get("variants") if isinstance(ops_arg.get("variants"), list) else None
+                if vlist:
+                    r_branches: list[dict[str, Any]] = []
+                    found_any = False
+                    for idx_v, vspec in enumerate(vlist):
+                        lbl = str(vspec.get("label") or f"v{idx_v + 1}") if isinstance(vspec, Mapping) else f"v{idx_v + 1}"
+                        hit = _recover_one_op(f"{tc_op}:{lbl}")
+                        if hit is not None:
+                            found_any = True
+                            r_branches.append({"label": lbl, **hit})
+                        else:
+                            r_branches.append({"label": lbl, "status": "not_executed_before_interruption"})
+                    if found_any:
+                        recovered = {"status": "recovered_after_interruption", "kind": "variants", "method": parsed_a.get("method"), "branches": r_branches}
+                else:
+                    hit = _recover_one_op(tc_op)
+                    if hit is not None:
+                        recovered = hit
             tmsg = {"role": "tool", "tool_call_id": tcid, "name": tname, "content": strict_json_dumps(recovered)}
             self._append_msg(seat_id, tmsg)
             messages.append(tmsg)
@@ -261,7 +281,7 @@ class ResearchAgentLoop:
         """Collect ALL undelivered PI/peer/child messages & completed jobs (NEVER skips mid-turn events!)."""
         if not blind:
             try:
-                self.session.engine.reconcile(run_id=self.session.run_id)
+                self.session._reconcile_and_pump()
             except Exception:
                 pass
         seat = self.session._seat(seat_id)

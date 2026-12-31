@@ -639,10 +639,36 @@ def _read_json_cached(
 
 
 def summarize_board(board: Mapping[str, Any]) -> dict[str, Any]:
-    """Decision-focused compact Board view for gx_find(kind='board') omitting giant derived edge maps."""
+    """Decision-focused compact Board view for gx_find(kind='board') with competing-hypothesis comparison matrix."""
     out = {k: v for k, v in board.items() if k not in ("derived_parents", "derived_row_parents", "sources")}
     out["sources_count"] = len(board.get("sources") or ())
     out["derived_edges_count"] = len(board.get("derived_parents") or ()) + len(board.get("derived_row_parents") or ())
+    comparison: list[dict[str, Any]] = []
+    for iss_id, iss in sorted((board.get("issues") or {}).items()):
+        obs_map = iss.get("observations") or {}
+        filters_n = len(iss.get("filters") or ())
+        for hid, h in sorted((iss.get("hypotheses") or {}).items()):
+            sup_ids = list(h.get("supporting_obs") or ())
+            ref_ids = list(h.get("refuting_obs") or ())
+            ret_ids = list(h.get("retracted_supporting_obs") or ())
+            metrics_seen: dict[str, list[Any]] = {}
+            for oid in dict.fromkeys([*sup_ids, *ref_ids]):
+                ob = obs_map.get(oid) or {}
+                if ob.get("metric") and ob.get("value") is not None:
+                    metrics_seen.setdefault(str(ob["metric"]), []).append(ob["value"])
+            comparison.append({
+                "issue": iss_id,
+                "hypothesis_id": hid,
+                "status": h.get("status", "OPEN"),
+                "valid_supports": len(sup_ids),
+                "valid_refutes": len(ref_ids),
+                "retracted_supports": len(ret_ids),
+                "filters_applied": filters_n,
+                "contested": bool(sup_ids and ref_ids) or h.get("status") == "CONTESTED",
+                **({"metrics": metrics_seen} if metrics_seen else {}),
+            })
+    if comparison:
+        out["comparison_matrix"] = comparison
     out["full_board_hint"] = "Pass query='full' to include full sources and derived provenance maps."
     return out
 

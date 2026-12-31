@@ -22,9 +22,9 @@ from ..v2.store import Store, canonical_sha256, open_store, strict_json_dumps, s
 from .blind import BlindSandbox, _ensure_py_shim_dir
 from .catalog import (
     MethodSpec, UnifiedCatalog, WS_MAX_ENTRIES, WS_MAX_FILE_BYTES, WS_MAX_TOTAL_BYTES,
-    bio_library_paths, build_ambient_station_snapshot, discover_optional_skills, domain_media_types,
-    domain_uri_shorthands, parse_seeds, read_optional_skill, resolve_default_science_python,
-    validate_or_infer_upstream_output_name,
+    bio_library_paths, build_ambient_station_snapshot, discover_optional_skills, discover_plain_plugins,
+    domain_media_types, domain_uri_shorthands, parse_seeds, read_optional_skill, read_plain_plugin,
+    resolve_default_science_python, validate_or_infer_upstream_output_name,
 )
 from .evidence import (
     build_run_provenance, collect_provenance_graph, decode_retraction_graph, fold, fold_board_delta,
@@ -1100,13 +1100,21 @@ class ResearchSession:
                 res_f: dict[str, Any] = {"kind": "file", "path": str(cand.resolve()), "bytes": cand.stat().st_size, **pm}
                 f_schema = pm["preview"].get("schema") if isinstance(pm.get("preview"), Mapping) and isinstance(pm["preview"].get("schema"), str) else None
                 return self._attach_compat_methods(res_f, query=query, filename=cand.name, json_schema=f_schema)
-            # 5. On-demand Method Card or Optional Skill lookup
+            # 5. On-demand explicit plugin layer, Method Card, Optional Skill, or general Plain Plugin lookup
+            if kind_norm in ("macro_module", "sub_module", "workflow", "database"):
+                pl_exact = read_plain_plugin(ref, layer=kind_norm)
+                if pl_exact is not None:
+                    return pl_exact
+                raise SchemaInvalid(f"unknown {kind_norm}: {ref!r}")
             card = self.catalog.describe_method(ref, work_dir=self.work_dir)
             if card is not None:
                 return self._enrich_method_card(card, ref)
             sk = read_optional_skill(ref)
             if sk is not None:
                 return sk
+            pl = read_plain_plugin(ref)
+            if pl is not None:
+                return pl
             # Fall through to standard artifact-not-found error
             self.artifacts.describe(ref, run_id=self.run_id)
 
@@ -1116,7 +1124,7 @@ class ResearchSession:
             items = self._attach_inline_calibrations(
                 self.catalog.search(query=None, kind=None, limit=6, extra_work_dirs=anc_dirs, compact=True, include_legacy=False)
             )
-            cat_res: dict[str, Any] = {"kind": "catalog", "items": items, "legacy_hidden": self.catalog.legacy_count(), "hint": "Use gx_find(ref=<id>) for full card, or query='legacy=true ...' for legacy plugins."}
+            cat_res: dict[str, Any] = {"kind": "catalog", "items": items, "legacy_hidden": self.catalog.legacy_count(), "hint": "Use gx_find(ref=<id>) for full card/source_path, kind='plugins' for 5 layers, or query='legacy=true ...'."}
         else:
             use_compact = bool((query or "").strip()) and (kind_norm is None)
             items = self._attach_inline_calibrations(
@@ -1127,6 +1135,12 @@ class ResearchSession:
             skills_avail = [s["id"] for s in discover_optional_skills()]
             if skills_avail:
                 cat_res["skills_available"] = skills_avail
+            layer_counts: dict[str, int] = {}
+            for pit in discover_plain_plugins():
+                lk = str(pit["layer"])
+                layer_counts[lk] = layer_counts.get(lk, 0) + 1
+            if layer_counts:
+                cat_res["plugin_layers"] = layer_counts
         return cat_res
 
     def _resolve_input_edges(self, inputs: Sequence[Mapping[str, Any]] | None, *, seat_id: str, op_id: str | None = None) -> list[dict[str, Any]]:

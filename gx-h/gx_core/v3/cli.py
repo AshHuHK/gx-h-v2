@@ -325,7 +325,7 @@ def _launch_codex_brain(
     sess.store.close()
     full_prompt = (
         f"{SYSTEM_PROMPT_LEAD}\n\n"
-        f"Workspace: {wdir}\nRun ID: {rid}\n"
+        f"Workspace: {wdir}\nRun ID: {rid} | Effort: {effort}\n"
         f"{station_snap}\n"
         f"{extra_header}"
         f"Optional `gx_v3` MCP tools (`gx_find`, `gx_run`, `gx_exec`, `gx_fetch`, `gx_delegate`, `gx_send`, `gx_publish`) "

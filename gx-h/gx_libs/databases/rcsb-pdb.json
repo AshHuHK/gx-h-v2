@@ -1,0 +1,14 @@
+{
+  "schema": "gx.database/1",
+  "id": "rcsb-pdb",
+  "title": "RCSB Protein Data Bank (PDB / mmCIF)",
+  "description": "Experimental 3D macromolecular structures via `pdb:<ID>` shorthand in gx_fetch or direct HTTPS download.",
+  "uri_shorthand": "pdb:<4-char-id>",
+  "base_url": "https://files.rcsb.org/download/{id}.cif",
+  "formats": ["mmcif", "pdb"],
+  "verification": "immutable_version",
+  "caveats": [
+    "Always verify chain IDs, auth_seq_id vs label_seq_id offsets, altlocs, missing loops, and crystallographic waters before mutation modeling.",
+    "For large multi-chain assemblies prefer mmCIF over legacy PDB column limits."
+  ]
+}

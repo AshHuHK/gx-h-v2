@@ -1,0 +1,13 @@
+{
+  "schema": "gx.database/1",
+  "id": "skempi2-ppi",
+  "title": "SKEMPI 2.0 Protein-Protein Interaction ddG Database",
+  "description": "Curated experimental binding affinity changes (ddG_bind = dG_mut - dG_wt, kcal/mol) upon single and multi-point mutations.",
+  "url": "https://life.bsc.es/pid/skempi2/database/download/skempi_v2.csv",
+  "formats": ["csv"],
+  "sign_convention": "ddG = RT * ln(Kd_mut / Kd_wt); positive ddG (> 0 kcal/mol) means weaker binding / destabilizing.",
+  "caveats": [
+    "Multiple experimental measurements per variant may exist across temperatures/methods; check exact temperature and assay type.",
+    "Do not leak benchmark held-out variants from SKEMPI2 when evaluating blind generalization."
+  ]
+}

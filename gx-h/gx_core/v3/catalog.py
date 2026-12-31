@@ -257,6 +257,90 @@ def domain_library_paths(hroot: Path | None = None) -> list[str]:
 bio_library_paths = domain_library_paths
 
 
+_PLAIN_PLUGIN_LAYERS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "macro_module": ("macro_modules", (".md", ".json")),
+    "sub_module": ("sub_modules", (".md", ".py", ".json")),
+    "workflow": ("workflows", (".md", ".json")),
+    "database": ("databases", (".json", ".md")),
+}
+
+
+def _plain_plugin_roots(hroot: Path | None = None) -> list[Path]:
+    roots = [(hroot or harness_root()).resolve() / "gx_libs"]
+    from .memory import station_memory_dir
+    mdir = station_memory_dir(None)
+    if mdir is not None and mdir.is_dir():
+        roots.append(mdir)
+    return roots
+
+
+def discover_plain_plugins(
+    layer: str | None = None, hroot: Path | None = None, *, include_keywords: bool = False,
+) -> list[dict[str, Any]]:
+    """Zero-ceremony discovery of 5-layer plain-file plugins (macro_modules, sub_modules, workflows, databases)."""
+    layers = [layer] if layer in _PLAIN_PLUGIN_LAYERS else list(_PLAIN_PLUGIN_LAYERS)
+    out: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for lname in layers:
+        dname, exts = _PLAIN_PLUGIN_LAYERS[lname]
+        for root in _plain_plugin_roots(hroot):
+            ldir = root / dname
+            if not ldir.is_dir():
+                continue
+            for p in sorted(ldir.iterdir()):
+                if not p.is_file() or p.name.startswith(".") or p.suffix.lower() not in exts:
+                    continue
+                raw = p.read_text(encoding="utf-8", errors="replace")
+                pid = p.stem
+                title = p.stem
+                desc = p.stem
+                if p.suffix.lower() == ".json":
+                    try:
+                        doc = strict_json_loads(raw, require_object=True)
+                        pid = str(doc.get("id") or p.stem)
+                        title = str(doc.get("title") or doc.get("name") or pid)
+                        desc = str(doc.get("description") or title)
+                    except Exception:
+                        pass
+                else:
+                    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+                    title = lines[0].lstrip("#").strip() if lines else p.stem
+                    desc = next((ln for ln in lines[1:] if not ln.startswith("#")), title)
+                key = (lname, pid)
+                if key in seen:
+                    continue
+                seen.add(key)
+                ent: dict[str, Any] = {
+                    "id": pid, "kind": lname, "layer": lname,
+                    "path": str(p.resolve()), "title": title[:120], "description": desc[:160],
+                }
+                if include_keywords:
+                    ent["_keywords"] = raw[:2000].lower()
+                out.append(ent)
+    return out
+
+
+def read_plain_plugin(name: str, *, layer: str | None = None, hroot: Path | None = None) -> dict[str, Any] | None:
+    target = str(name or "").strip()
+    if not target:
+        return None
+    for it in discover_plain_plugins(layer=layer, hroot=hroot, include_keywords=False):
+        p = Path(it["path"])
+        if it["id"] == target or p.stem == target or p.name == target:
+            text = p.read_text(encoding="utf-8", errors="replace")
+            res: dict[str, Any] = {
+                "id": it["id"], "kind": it["kind"], "layer": it["layer"],
+                "path": it["path"], "title": it["title"], "content": text,
+            }
+            if p.suffix.lower() == ".json":
+                try:
+                    res["data"] = strict_json_loads(text, require_object=True)
+                except Exception:
+                    pass
+            return res
+    return None
+
+
 def discover_optional_skills(hroot: Path | None = None, *, include_keywords: bool = False) -> list[dict[str, Any]]:
     """Zero-ceremony discovery of optional Markdown research skills in gx_libs/skills/ (deletable with zero error)."""
     sdir = (hroot or harness_root()).resolve() / "gx_libs" / "skills"
@@ -594,6 +678,7 @@ class MethodSpec:
             **self.to_summary(), "limitations": self.limitations, "method_card": dict(self.method_card),
             "input_slots": dict(self.input_slots), "output_types": dict(self.output_types), "resources": dict(self.resources),
             **({"gpu_resources": dict(self.gpu_resources)} if self.gpu_resources else {}),
+            **({"source_path": str(self.entry_script)} if self.entry_script is not None else {}),
             "env_id": self.env_id, "env_python": self.env_python,
             "verifier": dict(self.verifier) if self.verifier else None, "argv_template": list(self.argv_template),
         }
@@ -1404,7 +1489,11 @@ class UnifiedCatalog:
         extra_work_dirs: Sequence[Path] = (), compact: bool = False, include_legacy: bool | None = None,
     ) -> list[dict[str, Any]]:
         self._ensure_installed()
-        kn = {"skills": "skill", "methods": "method", "scripts": "script", "tools": "tool", "libraries": "library"}.get((kind or "").strip().lower(), (kind or "").strip().lower() or None)
+        kn = {
+            "skills": "skill", "methods": "method", "scripts": "script", "tools": "tool", "libraries": "library",
+            "macro_modules": "macro_module", "sub_modules": "sub_module", "workflows": "workflow", "databases": "database",
+            "plugin": "plugins",
+        }.get((kind or "").strip().lower(), (kind or "").strip().lower() or None)
         q_raw = (query or "").strip()
         q_low = q_raw.lower()
         want_legacy = (kn == "legacy") or ("legacy=true" in q_low) or (include_legacy is True)
@@ -1425,7 +1514,7 @@ class UnifiedCatalog:
         script_items = self._discover_workspace_scripts(extra_work_dirs) if kn in (None, "method", "script") else []
         method_items: list[dict[str, Any]] = []
         legacy_items: list[dict[str, Any]] = []
-        if kn in (None, "method"):
+        if kn in (None, "method", "plugins"):
             fmt = (lambda sp: sp.to_compact_summary()) if compact else (lambda sp: {"kind": "method", **sp.to_summary()})
             if "@" in q:
                 method_items = [{**fmt(self._methods[m]), "_meta": self._methods[m]} for m in sorted(self._methods)]
@@ -1435,7 +1524,7 @@ class UnifiedCatalog:
                 for sp, vs in deduped:
                     is_leg = (sp.source_mode == "installed" and sp.tier != "general")
                     item = {**fmt(sp), **({"versions": vs} if len(vs) > 1 else {}), "_meta": sp}
-                    if is_leg and quarantine_legacy:
+                    if is_leg and (quarantine_legacy or kn == "plugins"):
                         legacy_items.append(item)
                     elif is_leg and want_legacy:
                         item["legacy"] = True
@@ -1443,10 +1532,16 @@ class UnifiedCatalog:
                     elif not want_legacy or kn == "method":
                         method_items.append(item)
         skill_items = discover_optional_skills(include_keywords=bool(q)) if (kn == "skill" or (kn is None and q)) else []
+        if kn in _PLAIN_PLUGIN_LAYERS:
+            plain_items = discover_plain_plugins(layer=kn, include_keywords=bool(q))
+        elif kn == "plugins" or (kn is None and q):
+            plain_items = discover_plain_plugins(layer=None, include_keywords=bool(q))
+        else:
+            plain_items = []
         clean = lambda it: {k: v for k, v in it.items() if not k.startswith("_")}
 
         if q:
-            all_items = [*front_items, *method_items, *script_items, *skill_items]
+            all_items = [*front_items, *method_items, *script_items, *plain_items, *skill_items]
             if "@" in q:
                 exact = [clean(it) for it in [*all_items, *legacy_items] if str(it.get("id") or "").lower() == q]
                 if exact:
@@ -1494,6 +1589,10 @@ class UnifiedCatalog:
 
         if kn in ("skill", "script"):
             return [clean(x) for x in (skill_items if kn == "skill" else script_items)[:limit]]
+        if kn in _PLAIN_PLUGIN_LAYERS:
+            return [clean(x) for x in plain_items[:limit]]
+        if kn == "plugins":
+            return [clean(x) for x in [*plain_items, *method_items][:limit]]
         out = [clean(x) for x in front_items[:limit]]
         rem = max(0, limit - len(out))
         if not rem:

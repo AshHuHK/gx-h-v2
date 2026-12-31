@@ -318,7 +318,7 @@ def fold(
     def _iss(name: str) -> dict[str, Any]:
         k = name or "default"
         if k not in issues:
-            issues[k] = {"issue": k, "hypotheses": {}, "routes": {}, "observations": {}, "filters": [], "refolds": [], "adoptions": []}
+            issues[k] = {"issue": k, "hypotheses": {}, "observations": {}, "filters": [], "refolds": [], "adoptions": [], "propagated_insights": []}
         return issues[k]
 
     def _hyp(iss: dict[str, Any], hid: str, eid: int, text: str = "", parent: str | None = None) -> dict[str, Any]:
@@ -326,8 +326,12 @@ def fold(
             iss["hypotheses"][hid] = {
                 "id": hid, "parent": parent, "text": text, "predictions": [],
                 "supporting_obs": [], "refuting_obs": [], "retracted_supporting_obs": [],
-                "status": "OPEN", "reopened_by_retraction": False, "source_event": eid,
+                "status": "OPEN", "explicit_status": None, "lessons": [], "checkpoint": None,
+                "failure_kind": None, "reopened_by_retraction": False, "reopen_candidate": False,
+                "source_event": eid, "last_event": eid,
             }
+        elif parent and not iss["hypotheses"][hid].get("parent"):
+            iss["hypotheses"][hid]["parent"] = parent
         return iss["hypotheses"][hid]
 
     for ev in evs:
@@ -383,10 +387,15 @@ def fold(
         elif kind in ("subagent.spawned", "module.opened"):
             sid = str(p.get("seat_id") or p.get("module_id") or ev.get("subject_id") or "")
             if sid:
-                prev_blind = bool(subagents.get(sid, {}).get("blind"))
+                prev_s = subagents.get(sid) or {}
+                prev_all = [*list(prev_s.get("prior_replies") or ()), *list(prev_s.get("replies") or ())]
+                is_res = p.get("session_mode") == "resume"
                 subagents[sid] = {
-                    "seat_id": sid, "blind": bool(p.get("blind") or prev_blind), "status": "RUNNING",
-                    "question": str(p.get("question") or "")[:300], "opened_event_id": eid, "replies": [],
+                    "seat_id": sid, "blind": bool(p.get("blind") or prev_s.get("blind")), "status": "RUNNING",
+                    "question": str(p.get("question") or "")[:300], "opened_event_id": eid,
+                    "replies": prev_all if is_res else [],
+                    **({"prior_replies": prev_all} if (prev_all and not is_res) else {}),
+                    **({"base_checkpoint": p.get("base_checkpoint"), "work_dir": p.get("work_dir")} if p.get("base_checkpoint") or p.get("work_dir") else {}),
                 }
         elif kind == "subagent.completed":
             sid = str(p.get("seat_id") or ev.get("subject_id") or "")
@@ -401,13 +410,33 @@ def fold(
                         "status": "COMPLETED" if not p.get("error") and int(p.get("returncode") or 0) == 0 else "FAILED",
                         "completed_event_id": eid, "returncode": p.get("returncode"), "error": p.get("error"),
                         "output_tail": str(p.get("output_tail") or "")[:800],
+                        **({"exit_checkpoint": p.get("exit_checkpoint"), "changed_files": p.get("changed_files")} if p.get("exit_checkpoint") else {}),
+                        **({"codex_thread_id": p.get("codex_thread_id")} if p.get("codex_thread_id") else {}),
                     })
         elif kind == "hypothesis.noted":
             iss = _iss(str(p.get("issue") or "default"))
             hid = str(p.get("id") or f"hyp:{eid}")
-            h = _hyp(iss, hid, eid, text=str(p.get("text") or ""), parent=p.get("parent"))
+            h = _hyp(iss, hid, eid, text=str(p.get("text") or ""), parent=(str(p["parent"]) if p.get("parent") else None))
+            h["last_event"] = eid
             if p.get("text") and not h["text"]:
                 h["text"] = str(p["text"])
+            if p.get("checkpoint"):
+                h["checkpoint"] = str(p["checkpoint"])
+            if p.get("failure_kind"):
+                h["failure_kind"] = str(p["failure_kind"])
+            rel_low = str(p.get("relation") or "").strip().lower()
+            st_map = {"prune": "DEAD_END", "dead_end": "DEAD_END", "falsified": "FALSIFIED", "superseded": "SUPERSEDED", "leading": "LEADING", "parked": "PARKED"}
+            raw_st = str(p.get("status") or st_map.get(rel_low) or "").strip().upper()
+            if raw_st in ("OPEN", "LEADING", "PARKED", "DEAD_END", "FALSIFIED", "SUPERSEDED"):
+                h["explicit_status"] = raw_st
+                if raw_st in ("DEAD_END", "FALSIFIED") and not h.get("failure_kind"):
+                    h["failure_kind"] = "scientific_negative"
+            lesson_txt = str(p.get("insight") or p.get("lesson") or (p.get("text") if rel_low in ("insight", "propagate", "prune", "dead_end", "falsified") else "") or "").strip()
+            if lesson_txt:
+                l_ent = {"event_id": eid, "text": lesson_txt[:200], "refs": list(p.get("refs") or ())}
+                h["lessons"].append(l_ent)
+                if rel_low in ("insight", "propagate") or p.get("propagate_to"):
+                    iss["propagated_insights"].append({"hypothesis_id": hid, "parent": h.get("parent"), "target": str(p.get("propagate_to") or "root"), **l_ent})
             if isinstance(p.get("prediction"), Mapping):
                 h["predictions"].append({**dict(p["prediction"]), "event_id": eid})
             ctx = (rid, str(ev.get("actor") or ""), iss["issue"])
@@ -552,7 +581,10 @@ def fold(
                 earliest_flt[m] = flt
             flt["effective_post_hoc"] = eff_ph
         for h in iss["hypotheses"].values():
-            h["status"] = "CONTESTED" if h["refuting_obs"] else "OPEN"
+            exp_st = h.get("explicit_status")
+            h["status"] = exp_st if exp_st in ("DEAD_END", "FALSIFIED", "SUPERSEDED", "PARKED", "LEADING") else ("CONTESTED" if h["refuting_obs"] else "OPEN")
+            if h["retracted_supporting_obs"] and not h["supporting_obs"]:
+                h["reopened_by_retraction"] = True
         for ad in iss["adoptions"]:
             hid, v = str(ad.get("hypothesis_id") or ""), str(ad.get("verdict") or "")
             if hid in iss["hypotheses"] and v:
@@ -561,6 +593,20 @@ def fold(
                     iss["hypotheses"][hid]["reopened_by_retraction"] = True
                 else:
                     iss["hypotheses"][hid]["status"] = v
+        # R15 backtrack signal: restrict reopen_candidate to surviving siblings of an invalidated hypothesis!
+        collapsed_parents = {h.get("parent") for h in iss["hypotheses"].values() if h.get("reopened_by_retraction")}
+        if collapsed_parents:
+            for h in iss["hypotheses"].values():
+                if not h.get("reopened_by_retraction") and h.get("parent") in collapsed_parents and h["status"] in ("PARKED", "OPEN", "LEADING") and h["supporting_obs"] and not h["refuting_obs"]:
+                    h["reopen_candidate"] = True
+        # Filter BOTH hypothesis lessons and propagated insights through the exact same R15 live retraction resolver!
+        def _note_valid(entry: Mapping[str, Any]) -> bool:
+            irefs = [str(r) for r in (entry.get("refs") or ()) if str(r)]
+            return not (irefs and all(resolve_retraction([{"origin_run": primary_run_id or "", "ref": r}], retracted_sources, retracted_refs, derived_parents, derived_row_parents=derived_row_parents)[0] != "VALID" for r in irefs))
+        for h in iss["hypotheses"].values():
+            if h.get("lessons"):
+                h["lessons"] = [le for le in h["lessons"] if _note_valid(le)]
+        iss["propagated_insights"] = [ins for ins in iss["propagated_insights"] if _note_valid(ins)][-12:]
 
     # Compute unit-normalized cross-hypothesis prediction divergence where >=2 hypotheses share (metric, scope) (closes F1!)
     hyp_divergences: list[dict[str, Any]] = []
@@ -638,38 +684,76 @@ def _read_json_cached(
     return val
 
 
-def summarize_board(board: Mapping[str, Any]) -> dict[str, Any]:
-    """Decision-focused compact Board view for gx_find(kind='board') with competing-hypothesis comparison matrix."""
-    out = {k: v for k, v in board.items() if k not in ("derived_parents", "derived_row_parents", "sources")}
-    out["sources_count"] = len(board.get("sources") or ())
-    out["derived_edges_count"] = len(board.get("derived_parents") or ()) + len(board.get("derived_row_parents") or ())
+def summarize_board(board: Mapping[str, Any], *, view: str = "summary") -> dict[str, Any]:
+    """Decision-focused compact Board view (`summary` | `frontier` | `compare`) with exploration tree & split-aware comparison."""
     comparison: list[dict[str, Any]] = []
+    propagated: list[dict[str, Any]] = []
+    split_groups: dict[tuple[str, str, str, str], list[dict[str, Any]]] = {}
     for iss_id, iss in sorted((board.get("issues") or {}).items()):
         obs_map = iss.get("observations") or {}
         filters_n = len(iss.get("filters") or ())
-        for hid, h in sorted((iss.get("hypotheses") or {}).items()):
+        propagated.extend(iss.get("propagated_insights") or ())
+        for hid, h in sorted((iss.get("hypotheses") or {}).items(), key=lambda kv: (-int(kv[1].get("last_event") or 0), kv[0])):
             sup_ids = list(h.get("supporting_obs") or ())
             ref_ids = list(h.get("refuting_obs") or ())
             ret_ids = list(h.get("retracted_supporting_obs") or ())
             metrics_seen: dict[str, list[Any]] = {}
+            splits_seen: dict[str, dict[str, list[Any]]] = {}
             for oid in dict.fromkeys([*sup_ids, *ref_ids]):
                 ob = obs_map.get(oid) or {}
                 if ob.get("metric") and ob.get("value") is not None:
-                    metrics_seen.setdefault(str(ob["metric"]), []).append(ob["value"])
+                    m_k = str(ob["metric"])
+                    metrics_seen.setdefault(m_k, []).append(ob["value"])
+                    sp_k = str(ob.get("split") or "unspecified")
+                    splits_seen.setdefault(sp_k, {}).setdefault(m_k, []).append(ob["value"])
+                    split_groups.setdefault((iss_id, m_k, sp_k, str(ob.get("unit") or "")), []).append({
+                        "issue": iss_id, "hypothesis_id": hid, "observation_id": oid, "value": ob["value"],
+                        "relation": ob.get("relation"),
+                        **({"checkpoint": ob.get("checkpoint") or h.get("checkpoint")} if (ob.get("checkpoint") or h.get("checkpoint")) else {}),
+                        **({"output_ref": ob.get("output_ref")} if ob.get("output_ref") else {}),
+                    })
+            last_lesson = (h.get("lessons") or [{}])[-1].get("text") if h.get("lessons") else None
             comparison.append({
-                "issue": iss_id,
-                "hypothesis_id": hid,
-                "status": h.get("status", "OPEN"),
-                "valid_supports": len(sup_ids),
-                "valid_refutes": len(ref_ids),
-                "retracted_supports": len(ret_ids),
-                "filters_applied": filters_n,
+                "issue": iss_id, "hypothesis_id": hid, "status": h.get("status", "OPEN"),
+                "valid_supports": len(sup_ids), "valid_refutes": len(ref_ids),
+                "retracted_supports": len(ret_ids), "filters_applied": filters_n,
                 "contested": bool(sup_ids and ref_ids) or h.get("status") == "CONTESTED",
+                **({"parent": h["parent"]} if h.get("parent") else {}),
+                **({"checkpoint": h["checkpoint"]} if h.get("checkpoint") else {}),
+                **({"failure_kind": h["failure_kind"]} if h.get("failure_kind") else {}),
+                **({"lesson": last_lesson} if last_lesson else {}),
+                **({"reopen_candidate": True} if h.get("reopen_candidate") else {}),
                 **({"metrics": metrics_seen} if metrics_seen else {}),
+                **({"by_split": splits_seen} if any(k != "unspecified" for k in splits_seen) else {}),
             })
+    if view == "frontier":
+        dead_ends = [c for c in comparison if c["status"] in ("DEAD_END", "FALSIFIED", "SUPERSEDED")]
+        active = [c for c in comparison if c["status"] not in ("DEAD_END", "FALSIFIED", "SUPERSEDED")]
+        return {
+            "schema": "gx.v3.board_frontier/1", "watermark_event_id": board.get("watermark_event_id"),
+            "active_frontier": active[:10], "reopen_candidates": [c["hypothesis_id"] for c in active if c.get("reopen_candidate")],
+            "propagated_insights": propagated[-6:], "dead_ends": dead_ends[:8],
+            "prediction_divergences": list(board.get("prediction_divergences") or ())[:4],
+            "retracted_refs_count": len(board.get("retracted_refs") or ()),
+        }
+    if view == "compare":
+        groups = [
+            {"issue": iss_k, "metric": m, "split": sp, **({"unit": u} if u else {}), "entries": ents}
+            for (iss_k, m, sp, u), ents in sorted(split_groups.items())
+        ]
+        return {
+            "schema": "gx.v3.board_compare/1", "watermark_event_id": board.get("watermark_event_id"),
+            "comparison_groups": groups, "comparison_matrix": comparison,
+            "note": "Groups with different splits or units are kept separate; no cross-split ranking is fabricated.",
+        }
+    out = {k: v for k, v in board.items() if k not in ("derived_parents", "derived_row_parents", "sources")}
+    out["sources_count"] = len(board.get("sources") or ())
+    out["derived_edges_count"] = len(board.get("derived_parents") or ()) + len(board.get("derived_row_parents") or ())
     if comparison:
         out["comparison_matrix"] = comparison
-    out["full_board_hint"] = "Pass query='full' to include full sources and derived provenance maps."
+    if propagated:
+        out["propagated_insights"] = propagated[-6:]
+    out["full_board_hint"] = "Pass query='frontier', query='compare', or query='full'."
     return out
 
 

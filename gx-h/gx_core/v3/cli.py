@@ -26,6 +26,7 @@ DEFAULT_UNLIMITED_BUDGET: dict[str, int] = {
 def open_v3_workspace(
     root_dir: Path, *, run_id: str | None = None, project: str = "gx-v3-research",
     create_new_if_completed: bool = False, gpu_slots_db: Path | None = None,
+    work_dir_override: Path | None = None,
 ) -> tuple[ResearchSession, str]:
     root = Path(root_dir).resolve()
     root.mkdir(parents=True, exist_ok=True)
@@ -60,7 +61,7 @@ def open_v3_workspace(
         rid = run_id
     run_row = store.get_run(rid)
     wsub = (run_row.get("pins") or {}).get("work_subdir")
-    wdir = (root / str(wsub)).resolve() if wsub else (root / "work").resolve()
+    wdir = Path(work_dir_override).resolve() if work_dir_override is not None else ((root / str(wsub)).resolve() if wsub else (root / "work").resolve())
     sess = ResearchSession(store, arts, budgets, engine, run_id=rid, work_dir=wdir, budget_ref="default")
     return sess, rid
 
@@ -307,7 +308,7 @@ def continue_v3_run(
 
 
 def _format_continue_context(sess: ResearchSession, cinfo: Mapping[str, Any]) -> str:
-    """Inline compact sealed filename->ref map & latest parent milestone/hypotheses so continue needs 0 ref-hunting."""
+    """Single-pass compact continuation brief: sealed filename->ref map + priority-ordered <=500 B exploration summary."""
     lines: list[str] = []
     run_chain = [sess.run_id, *sess._ancestor_run_ids()]
     try:
@@ -318,62 +319,71 @@ def _format_continue_context(sess: ResearchSession, cinfo: Mapping[str, Any]) ->
     retr_scoped_sids: set[tuple[str, str]] = set()
     for rsid in board.get("retracted_sources") or ():
         s_rsid = str(rsid)
-        if "::" in s_rsid:
-            ro, rs = s_rsid.split("::", 1)
-            retr_scoped_sids.add((ro, rs))
-        else:
-            retr_scoped_sids.add(("", s_rsid))
+        retr_scoped_sids.add(tuple(s_rsid.split("::", 1)) if "::" in s_rsid else ("", s_rsid))  # type: ignore[arg-type]
+    chain_evs = [(rid, ev) for rid in reversed(run_chain) for ev in scan_all_events(sess.store, rid)]
+    hyp_order: dict[str, int] = {}
+    for seq_i, (rid, ev) in enumerate(chain_evs):
+        ek, p = ev["kind"], ev.get("payload") or {}
+        if ek == "source.retracted":
+            orun = str(p.get("origin_run") or rid)
+            if p.get("ref"):
+                retr_refs.add(str(p["ref"]))
+            if p.get("source_id"):
+                retr_scoped_sids.add((orun, str(p["source_id"])))
+        elif ek == "hypothesis.noted" and p.get("id"):
+            hyp_order[str(p["id"])] = seq_i
+        elif ek == "milestone.sealed":
+            for eh in p.get("endorsed_hypotheses") or ():
+                if str(eh).strip():
+                    hyp_order[str(eh).strip()] = seq_i
     seen_refs: set[str] = set()
     src_entries: list[str] = []
-    hyps_set: set[str] = {
-        str(hid)
-        for iss_d in (board.get("issues") or {}).values()
-        for hid in (iss_d.get("hypotheses") or {}).keys()
-    }
-    for rid in reversed(run_chain):
-        for ev in scan_all_events(sess.store, rid):
-            ek, p = ev["kind"], ev.get("payload") or {}
-            if ek == "source.retracted":
-                orun = str(p.get("origin_run") or rid)
-                if p.get("ref"):
-                    retr_refs.add(str(p["ref"]))
-                if p.get("source_id"):
-                    retr_scoped_sids.add((orun, str(p["source_id"])))
-            elif ek == "hypothesis.noted" and p.get("id"):
-                hyps_set.add(str(p["id"]))
-            elif ek == "milestone.sealed":
-                for eh in p.get("endorsed_hypotheses") or ():
-                    if str(eh).strip():
-                        hyps_set.add(str(eh).strip())
-    for rid in reversed(run_chain):
-        for ev in scan_all_events(sess.store, rid):
-            if ev["kind"] not in ("source.acquired", "source.materialized"):
-                continue
-            p = ev.get("payload") or {}
-            ref = str(p.get("ref") or "").strip()
-            if not ref or ref in seen_refs:
-                continue
-            seen_refs.add(ref)
-            label = str(p.get("rel_path") or p.get("orig_name") or (Path(str(p["path"])).name if p.get("path") else "") or p.get("source_id") or ref)
-            orun = str(p.get("origin_run") or rid)
-            sid = str(p.get("source_id") or "")
-            is_ret = (ref in retr_refs) or (bool(sid) and ((orun, sid) in retr_scoped_sids or ("", sid) in retr_scoped_sids))
-            src_entries.append(f"{label}->{ref}{'[RETRACTED]' if is_ret else ''}")
+    for rid, ev in chain_evs:
+        if ev["kind"] not in ("source.acquired", "source.materialized"):
+            continue
+        p = ev.get("payload") or {}
+        ref = str(p.get("ref") or "").strip()
+        if not ref or ref in seen_refs:
+            continue
+        seen_refs.add(ref)
+        label = str(p.get("rel_path") or p.get("orig_name") or (Path(str(p["path"])).name if p.get("path") else "") or p.get("source_id") or ref)
+        orun, sid = str(p.get("origin_run") or rid), str(p.get("source_id") or "")
+        is_ret = (ref in retr_refs) or (bool(sid) and ((orun, sid) in retr_scoped_sids or ("", sid) in retr_scoped_sids))
+        src_entries.append(f"{label}->{ref}{'[RETRACTED]' if is_ret else ''}")
     if src_entries:
-        shown = src_entries[-24:]
-        lines.append(f"Prior/Active Sealed Sources ({len(src_entries)}): " + ", ".join(shown))
+        lines.append(f"Prior/Active Sealed Sources ({len(src_entries)}): " + ", ".join(src_entries[-24:]))
     pins = dict((sess.store.get_run(sess.run_id) or {}).get("pins") or {})
-    parent_rep = pins.get("parent_report_ref")
-    if not parent_rep and board.get("sealed_milestones"):
-        parent_rep = board["sealed_milestones"][-1].get("report_ref")
-    hyps = sorted(hyps_set)[:12]
+    parent_rep = pins.get("parent_report_ref") or (board["sealed_milestones"][-1].get("report_ref") if board.get("sealed_milestones") else None)
+    recent_hyps = [h for h, _ in sorted(hyp_order.items(), key=lambda kv: (-kv[1], kv[0]))][:8]
+    reopen = [
+        hid for iss_d in (board.get("issues") or {}).values()
+        for hid, hd in (iss_d.get("hypotheses") or {}).items()
+        if hd.get("reopen_candidate")
+    ][:4]
+    # Pull lessons strictly from the R15-filtered board projection so retracted insights NEVER leak into continue!
+    lessons = [
+        f"{ins.get('hypothesis_id')}:{str(ins.get('text') or '')[:80]}"
+        for iss_d in (board.get("issues") or {}).values()
+        for ins in (iss_d.get("propagated_insights") or ())
+    ] + [
+        f"{hid}:{str((hd.get('lessons') or [{}])[-1].get('text') or '')[:80]}"
+        for iss_d in (board.get("issues") or {}).values()
+        for hid, hd in (iss_d.get("hypotheses") or {}).items()
+        if hd.get("lessons") and hd.get("status") in ("DEAD_END", "FALSIFIED")
+    ]
     meta_parts: list[str] = []
     if parent_rep:
         meta_parts.append(f"latest_report={parent_rep}")
-    if hyps:
-        meta_parts.append(f"hypotheses={','.join(hyps)}")
+    if recent_hyps:
+        meta_parts.append("hypotheses=" + ",".join(recent_hyps))
+    if reopen:
+        meta_parts.append("reopen_candidates=" + ",".join(reopen))
+    if lessons:
+        meta_parts.append("lessons=" + "; ".join(list(dict.fromkeys(lessons))[-3:]))
     if meta_parts:
-        lines.append("Prior Ledger Context: " + " | ".join(meta_parts))
+        brief = "Prior Ledger Context: " + " | ".join(meta_parts)
+        raw_b = brief.encode("utf-8")
+        lines.append(raw_b[:499].decode("utf-8", errors="ignore") if len(raw_b) > 499 else brief)
     return ("\n".join(lines) + "\n") if lines else ""
 
 

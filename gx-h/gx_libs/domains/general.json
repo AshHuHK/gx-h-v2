@@ -18,6 +18,12 @@
     },
     "pubchem": {
       "default": "https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/name/{id_quoted}/property/CanonicalSMILES,IsomericSMILES,MolecularWeight,InChIKey,IUPACName/JSON"
+    },
+    "s2": {
+      "default": "https://api.semanticscholar.org/graph/v1/paper/search?query={id_quoted}&limit=10&fields=title,year,abstract,citationCount,externalIds,openAccessPdf"
+    },
+    "arxiv-q": {
+      "default": "https://export.arxiv.org/api/query?search_query=all:{id_quoted}&start=0&max_results=10"
     }
   }
 }

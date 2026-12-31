@@ -27,6 +27,16 @@ def _parse_codex_tokens(stdout: str = "", stderr: str = "") -> int | None:
     return None
 
 
+def _parse_codex_session_id(stdout: str = "", stderr: str = "") -> str | None:
+    for txt in (stderr, stdout):
+        if not txt:
+            continue
+        m = re.search(r'(?im)^session id:\s*([0-9a-f-]{8,})\s*$', txt) or re.search(r'"thread_id"\s*:\s*"([^"]+)"', txt)
+        if m:
+            return m.group(1).strip()
+    return None
+
+
 def build_codex_env(*, codex_home: Path | str | None = None, extra: Mapping[str, str] | None = None) -> dict[str, str]:
     """Build mandatory Clash-proxied subprocess environment for Codex Lead, child seats & detached reapers."""
     env = {
@@ -44,9 +54,21 @@ def build_codex_env(*, codex_home: Path | str | None = None, extra: Mapping[str,
     return env
 
 
+def _prepare_blind_codex_home(seat_dir: Path, source_home: Path | None) -> Path:
+    """Create a session-free CODEX_HOME for blind seats containing auth only (zero saved threads/history)."""
+    src = Path(source_home).resolve() if source_home else Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex")).resolve()
+    dst = (seat_dir / ".codex_blind").resolve()
+    dst.mkdir(parents=True, exist_ok=True)
+    for fname in ("auth.json", "config.toml"):
+        if (src / fname).is_file():
+            shutil.copy2(src / fname, dst / fname)
+    return dst
+
+
 def build_codex_exec_cmd(
     *, codex_bin: str, workspace: Path, run_id: str, seat_id: str, cwd: Path, model: str, effort: str,
     codex_home: Path | None = None, blind: bool = False, out_file: Path | None = None, opened_event_id: int | None = None,
+    work_dir_override: Path | None = None, session_mode: str | None = None, target_session_id: str | None = None,
 ) -> tuple[list[str], str]:
     """Single shared Codex CLI + gx_v3 MCP server command builder used by Lead (`cli.py`) & child seats."""
     py_exe = sys.executable
@@ -55,18 +77,31 @@ def build_codex_exec_cmd(
     mcp_args = ["-B", "-m", "gx_core.v3.mcp_server", "--workspace", str(workspace.resolve()), "--run-id", run_id, "--seat-id", seat_id, "--model", model, "--effort", effort]
     if opened_event_id is not None:
         mcp_args.extend(["--opened-event-id", str(int(opened_event_id))])
+    if work_dir_override is not None and not blind:
+        mcp_args.extend(["--work-dir", str(Path(work_dir_override).resolve())])
     if codex_home:
         mcp_args.extend(["--codex-home", str(Path(codex_home).resolve())])
-    sandbox_flags = ["--sandbox", "read-only"] if blind else ["--dangerously-bypass-approvals-and-sandbox"]
-    cmd = [
-        codex_bin, "-a", "never", "exec", "--ephemeral", "--skip-git-repo-check", *sandbox_flags,
-        "-m", model, "-c", f'model_reasoning_effort="{effort}"',
+    mcp_cfg = [
         "-c", f"mcp_servers.gx_v3.command={json.dumps(py_exe)}", "-c", f"mcp_servers.gx_v3.args={json.dumps(mcp_args)}",
         "-c", f"mcp_servers.gx_v3.env.PYTHONPATH={json.dumps(py_path)}",
         "-c", 'mcp_servers.gx_v3.env.PYTHONDONTWRITEBYTECODE="1"',
         *(a for k in ("GX_STATION_HOME", "GX_GLOBAL_CACHE", "GX_AUTO_REUSE", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY") if os.environ.get(k) for a in ("-c", f"mcp_servers.gx_v3.env.{k}={json.dumps(os.environ[k])}")),
-        "-c", 'mcp_servers.gx_v3.default_tools_approval_mode="approve"', "-C", str(cwd.resolve()),
-        *(["-o", str(Path(out_file).resolve())] if out_file else []), "-",
+        "-c", 'mcp_servers.gx_v3.default_tools_approval_mode="approve"',
+    ]
+    out_flags = ["-o", str(Path(out_file).resolve())] if out_file else []
+    if not blind and session_mode in ("resume", "fork") and target_session_id:
+        cmd = [
+            codex_bin, "-a", "never", "exec", "-C", str(cwd.resolve()), session_mode, "--skip-git-repo-check",
+            "--dangerously-bypass-approvals-and-sandbox", "-m", model, "--effort", effort,
+            *mcp_cfg, *out_flags, str(target_session_id), "-",
+        ]
+        return cmd, py_path
+    sandbox_flags = ["--sandbox", "read-only"] if blind else ["--dangerously-bypass-approvals-and-sandbox"]
+    ephem_flags = ["--ephemeral"] if blind else []
+    cmd = [
+        codex_bin, "-a", "never", "exec", *ephem_flags, "--skip-git-repo-check", *sandbox_flags,
+        "-m", model, "-c", f'model_reasoning_effort="{effort}"', *mcp_cfg,
+        "-C", str(cwd.resolve()), *out_flags, "-",
     ]
     return cmd, py_path
 
@@ -103,20 +138,25 @@ def make_codex_child_runner(
                 f"Review question:\n{question}"
             )
         else:
-            cwd = (work_dir or (workspace / "work")).resolve()
+            branch_wd = Path(str(info["work_dir"])).resolve() if info.get("work_dir") else None
+            cwd = branch_wd or (work_dir or (workspace / "work")).resolve()
+            iso_note = f"Isolated branch workspace: {cwd} (base={info.get('base_checkpoint')}).\n" if branch_wd else ""
             prompt = (
-                f"You are delegated research subagent `{child_seat_id}` in GX v3. "
+                f"You are delegated research subagent `{child_seat_id}` in GX v3.\n{iso_note}"
                 f"Use native shell/editing and `gx_v3` MCP tools freely to complete the delegated scientific task, "
                 f"and report findings back to 'lead' via `gx_send(to='lead', text=..., refs=...)`.\n"
                 f"Attached refs: {refs}\n\nTask:\n{question}"
             )
 
         oeid_val = int(info["event_id"]) if info.get("event_id") is not None else None
-        env = build_codex_env(codex_home=codex_home)
+        eff_codex_home = _prepare_blind_codex_home(Path(info["sandbox"]["seat_dir"]), codex_home) if (blind and isinstance(info.get("sandbox"), Mapping) and info["sandbox"].get("seat_dir")) else codex_home
+        env = build_codex_env(codex_home=eff_codex_home)
         cmd, py_path = build_codex_exec_cmd(
             codex_bin=codex_bin, workspace=workspace, run_id=run_id, seat_id=child_seat_id,
-            cwd=cwd, model=model, effort=effort, codex_home=codex_home, blind=blind,
-            opened_event_id=oeid_val,
+            cwd=cwd, model=model, effort=effort, codex_home=eff_codex_home, blind=blind,
+            opened_event_id=oeid_val, work_dir_override=(cwd if info.get("work_dir") and not blind else None),
+            session_mode=(None if blind else info.get("session_mode")),
+            target_session_id=(None if blind else info.get("target_thread_id")),
         )
         if info.get("background"):
             # Launch detached reaper subprocess with generation-unique spec filename so overlapping modules NEVER collide!
@@ -127,8 +167,11 @@ def make_codex_child_runner(
             spec_doc = {
                 "db_path": str((workspace.resolve() / "project.db")), "run_id": run_id, "seat_id": child_seat_id,
                 "parent": str(info.get("parent") or "lead"), "issue": str(info.get("issue") or "default"),
-                "opened_event_id": oeid_val, "blind": blind, "cmd": cmd, "prompt": prompt,
-                "codex_home": str(codex_home) if codex_home else None,
+                "opened_event_id": oeid_val, "blind": blind, "cmd": cmd, "prompt": prompt, "cwd": str(cwd),
+                "codex_home": str(eff_codex_home) if eff_codex_home else None,
+                "work_dir": str(cwd) if (info.get("work_dir") and not blind) else None,
+                "base_checkpoint_path": info.get("base_checkpoint_path") if not blind else None,
+                "workspaces_root": str(workspace.resolve() / "workspaces"),
                 "cleanup_seat_dir": info["sandbox"]["seat_dir"] if (blind and isinstance(info.get("sandbox"), Mapping)) else None,
             }
             spec_path.write_text(json.dumps(spec_doc, ensure_ascii=False), encoding="utf-8")
@@ -139,12 +182,14 @@ def make_codex_child_runner(
             )
             return {"seat_id": child_seat_id, "blind": blind, "detached": True, "pid": p_bg.pid}
 
-        proc = subprocess.run(cmd, input=prompt, capture_output=True, text=True, env=env, timeout=None)
+        proc = subprocess.run(cmd, input=prompt, cwd=str(cwd), capture_output=True, text=True, env=env, timeout=None)
         toks = _parse_codex_tokens(proc.stdout or "", proc.stderr or "")
+        tid = None if blind else _parse_codex_session_id(proc.stdout or "", proc.stderr or "")
         return {
             "seat_id": child_seat_id, "blind": blind, "returncode": proc.returncode,
             "output_tail": (proc.stdout or "")[-4000:], "stderr_tail": (proc.stderr or "")[-1000:] if proc.returncode != 0 else "",
             **({"tokens_used": toks} if toks is not None else {}),
+            **({"codex_thread_id": tid} if tid else {}),
         }
 
     _run_child._supports_detached_bg = True  # type: ignore[attr-defined]
@@ -160,20 +205,36 @@ def _run_detached_child_spec(spec_path: Path) -> int:
     err_tail = ""
     err_msg: str | None = None
     toks: int | None = None
+    tid: str | None = None
+    ecp_id: str | None = None
+    ecp_path: str | None = None
+    ch_files: list[str] = []
     try:
-        proc = subprocess.run(list(spec["cmd"]), input=str(spec["prompt"]), capture_output=True, text=True, env=env, timeout=None)
+        proc = subprocess.run(list(spec["cmd"]), input=str(spec["prompt"]), cwd=spec.get("cwd") or None, capture_output=True, text=True, env=env, timeout=None)
         rc = int(proc.returncode)
         out_tail = (proc.stdout or "")[-2000:]
         err_tail = (proc.stderr or "")[-1000:] if rc != 0 else ""
         toks = _parse_codex_tokens(proc.stdout or "", proc.stderr or "")
+        if not spec.get("blind"):
+            tid = _parse_codex_session_id(proc.stdout or "", proc.stderr or "")
     except Exception as exc:
         err_msg = f"{type(exc).__name__}: {exc}"
+    if not spec.get("blind") and spec.get("work_dir") and spec.get("base_checkpoint_path") and spec.get("workspaces_root"):
+        try:
+            from .workspaces import diff_workspace_files, snapshot_workspace
+            ch_files = diff_workspace_files(Path(str(spec["base_checkpoint_path"])), Path(str(spec["work_dir"])))
+            if ch_files:
+                esnap = snapshot_workspace(Path(str(spec["work_dir"])), Path(str(spec["workspaces_root"])))
+                ecp_id, ecp_path = str(esnap["checkpoint_id"]), str(esnap["path"])
+        except Exception as exc:
+            err_tail = (err_tail + f"\ncheckpoint_error: {type(exc).__name__}: {exc}").strip()[-1000:]
     persist_subagent_completion(
         spec["db_path"], str(spec["run_id"]),
         seat_id=str(spec["seat_id"]), parent=str(spec.get("parent") or "lead"),
         issue=str(spec.get("issue") or "default"), blind=bool(spec.get("blind", False)),
         rc=rc, out_tail=out_tail, err_tail=err_tail, err_msg=err_msg,
         opened_event_id=spec.get("opened_event_id"), tokens_used=toks,
+        codex_thread_id=tid, exit_checkpoint=ecp_id, exit_checkpoint_path=ecp_path, changed_files=ch_files,
     )
     if spec.get("cleanup_seat_dir"):
         shutil.rmtree(str(spec["cleanup_seat_dir"]), ignore_errors=True)
@@ -385,6 +446,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--seat-id", default="lead")
     ap.add_argument("--issue", default="default")
     ap.add_argument("--opened-event-id", type=int, default=None)
+    ap.add_argument("--work-dir")
     ap.add_argument("--model", default="gpt-6.3-astra")
     ap.add_argument("--effort", default="max")
     ap.add_argument("--codex-home")
@@ -396,7 +458,10 @@ def main(argv: list[str] | None = None) -> int:
     if not args.workspace:
         ap.error("--workspace is required")
 
-    sess, rid = open_v3_workspace(Path(args.workspace), run_id=args.run_id)
+    sess, rid = open_v3_workspace(
+        Path(args.workspace), run_id=args.run_id,
+        work_dir_override=(Path(args.work_dir) if args.work_dir else None),
+    )
     try:
         sess.set_child_runner(
             make_codex_child_runner(

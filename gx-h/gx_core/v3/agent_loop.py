@@ -40,7 +40,8 @@ SYSTEM_PROMPT_LEAD = (
     "Treat reviewer estimates as independent hypotheses and combine quantitative predictions "
     "only when relevant validation supports the weighting. "
     "Think like a rigorous scientist: test rival hypotheses, inspect data/units/denominators directly, "
-    "preserve cross-model disagreements, and never fabricate results."
+    "preserve cross-model disagreements, and never fabricate results. "
+    "Optional gx_delegate(base='.'|'cp_...', session='resume'|'fork:<seat>') gives isolated branch workspaces, recoverable checkpoints, and warm continuation."
 )
 
 SYSTEM_PROMPT_BLIND = (
@@ -153,7 +154,7 @@ class ResearchAgentLoop:
             sys_msg = f"{sys_msg}\n\n{snap}"
         messages: list[dict[str, Any]] = [{"role": "system", "content": sys_msg}]
         seat = self.session._seat(seat_id)
-        min_eid = int(seat.get("opened_event_id") or 0) if seat_id != "lead" else 0
+        min_eid = 0 if (seat_id == "lead" or seat.get("session_mode") == "resume") else int(seat.get("opened_event_id") or 0)
         all_evs = scan_all_events(self.session.store, self.session.run_id)
         turns = [
             ev for ev in all_evs
@@ -327,16 +328,15 @@ class ResearchAgentLoop:
             prompt = f"Delegated task: {question}\nAttached artifact refs: {refs}"
         else:
             prompt = question
-        # No artificial 25-turn cap on child seats — inherit unlimited autonomy!
-        # When running on a background thread, use an independent SQLite WAL Store so parent tx_depth never collides!
-        if info.get("background") and threading.current_thread() is not threading.main_thread():
+        target_wd = Path(str(info["work_dir"])) if (not blind and info.get("work_dir")) else self.session.work_dir
+        if (info.get("background") and threading.current_thread() is not threading.main_thread()) or (target_wd != self.session.work_dir):
             bg_store = open_store(self.session.store.path)
             try:
                 bg_arts = ArtifactStore(bg_store, self.session.artifacts.root)
                 bg_bud = BudgetLedger(bg_store)
                 bg_gpu = GpuAllocator(self.session.engine.gpu_allocator.path) if self.session.engine.gpu_allocator is not None else None
                 bg_eng = ComputeEngine(bg_store, bg_arts, bg_bud, self.session.engine.jobs_root, verifier_registry=self.session.engine.verifier_registry, gpu_allocator=bg_gpu, limits_provider=v3_limits_provider)
-                bg_sess = ResearchSession(bg_store, bg_arts, bg_bud, bg_eng, run_id=self.session.run_id, work_dir=self.session.work_dir, budget_ref=self.session.budget_ref, catalog=self.session.catalog, blind_root=self.session._blind_root, fetch_transport=self.session._fetch_transport, unshare_bin=self.session._unshare_bin)
+                bg_sess = ResearchSession(bg_store, bg_arts, bg_bud, bg_eng, run_id=self.session.run_id, work_dir=target_wd, budget_ref=self.session.budget_ref, catalog=None, blind_root=self.session._blind_root, fetch_transport=self.session._fetch_transport, unshare_bin=self.session._unshare_bin)
                 try:
                     bg_loop = ResearchAgentLoop(bg_sess, self.llm, issue=self.issue, system_prompt=self.system_prompt)
                     return bg_loop.run(prompt, seat_id=child_seat_id, max_turns=None, wait_for_jobs=False)

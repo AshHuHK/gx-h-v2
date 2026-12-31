@@ -75,7 +75,7 @@ RESIDENT_TOOLS: tuple[dict[str, Any], ...] = (
     {"type": "function", "name": "gx_fetch", "description": "经 Clash 抓取文献/数据原件并封存返回 ref", "inputSchema": _obj({"url": {"type": "string"}, "output": {"type": "string"}}, ["url"])},
     {"type": "function", "name": "gx_find", "description": "检索方法/脚本/历史；看图/PDF页(render=page:N)/表/看板", "inputSchema": _obj({"query": {"type": "string"}, "kind": {"type": "string"}, "ref": {"type": "string"}})},
     {"type": "function", "name": "gx_run", "description": "运行脚本/工具/方法（wait/cancel）", "inputSchema": _obj({"method": {"type": "string"}, "inputs": {"type": "array", "items": _EDGE_SCHEMA}, "params": {"type": "object"}, "ops": {"type": "object"}, "op_id": {"type": "string"}, "wait": {"type": "boolean", "default": True}}, ["method"])},
-    {"type": "function", "name": "gx_delegate", "description": "委派子代理或盲审（blind/background）", "inputSchema": _obj({"question": {"type": "string"}, "kind": {"type": "string", "enum": ["module", "subagent"], "default": "subagent"}, "module_id": {"type": "string"}, "refs": {"type": "array", "items": {"type": "string"}}, "blind": {"type": "boolean", "default": False}, "background": {"type": "boolean", "default": False}}, ["question"])},
+    {"type": "function", "name": "gx_delegate", "description": "委派子代理或盲审（blind/background）", "inputSchema": _obj({"question": {"type": "string"}, "kind": {"type": "string", "enum": ["module", "subagent"], "default": "subagent"}, "module_id": {"type": "string"}, "refs": {"type": "array", "items": {"type": "string"}}, "blind": {"type": "boolean", "default": False}, "background": {"type": "boolean", "default": False}, "base": {"type": "string"}, "session": {"type": "string"}}, ["question"])},
     {"type": "function", "name": "gx_send", "description": "发消息/记假设/记观测/撤回信源(retract_ref)", "inputSchema": _obj({"to": {"type": "string"}, "text": {"type": "string"}, "refs": {"type": "array", "items": {"type": "string"}}, "relation": {"type": "string"}, "hypothesis_id": {"type": "string"}, "prediction": {"type": "object"}, "observation": {"type": "object"}, "retract_ref": {"type": "string"}, "retract_reason": {"type": "string"}}, ["to", "text"])},
     {"type": "function", "name": "gx_publish", "description": "发布里程碑或终稿（附证据/反证/撤回摘要）", "inputSchema": _obj({"report": {"type": "string"}, "refs": {"type": "array", "items": {"type": "string"}}, "final": {"type": "boolean", "default": False}, "verdict": {"type": "string", "enum": ["SUPPORTED", "REFUTED", "INCONCLUSIVE", "NEGATIVE", "EXPLORATORY"]}, "claims": {"type": "array"}, "retractions": {"type": "array"}, "require_verified": {"type": "boolean", "default": False}}, ["report"])},
 )
@@ -133,6 +133,8 @@ def persist_subagent_completion(
     db_path: Path | str, run_id: str, *, seat_id: str, parent: str, issue: str, blind: bool,
     rc: int | None = None, out_tail: str = "", err_tail: str = "", err_msg: str | None = None,
     ok: bool | None = None, opened_event_id: int | None = None, tokens_used: int | None = None,
+    codex_thread_id: str | None = None, exit_checkpoint: str | None = None,
+    exit_checkpoint_path: str | None = None, changed_files: Sequence[str] | None = None,
 ) -> int:
     """Shared durable subagent.completed + outbox writer used by thread & detached MCP child reapers."""
     eff_ok = ((err_msg is None) and (rc is None or rc == 0)) if ok is None else bool(ok)
@@ -142,9 +144,14 @@ def persist_subagent_completion(
         "stderr_tail": str(err_tail or "")[-1000:], "error": err_msg,
         **({"opened_event_id": int(opened_event_id)} if opened_event_id is not None else {}),
         **({"tokens_used": int(tokens_used)} if isinstance(tokens_used, int) and not isinstance(tokens_used, bool) else {}),
+        **({"codex_thread_id": str(codex_thread_id)} if codex_thread_id else {}),
+        **({"exit_checkpoint": str(exit_checkpoint), "exit_checkpoint_path": str(exit_checkpoint_path or "")} if exit_checkpoint else {}),
+        **({"changed_files": list(changed_files)[:50]} if changed_files else {}),
     }
     with open_store(Path(db_path)) as bg_store:
         with bg_store.tx():
+            if exit_checkpoint and exit_checkpoint_path:
+                bg_store.append(str(run_id), "workspace.checkpoint", str(seat_id), {"checkpoint_id": str(exit_checkpoint), "path": str(exit_checkpoint_path), "seat_id": str(seat_id), "changed_files": list(changed_files or ())[:50]}, subject_id=str(exit_checkpoint))
             ceid = bg_store.append(str(run_id), "subagent.completed", str(seat_id), payload_c, subject_id=str(seat_id))
             bg_store.enqueue_outbox(f"subagent.completed:{run_id}:{seat_id}:{ceid}", ceid)
             return ceid
@@ -181,7 +188,9 @@ class ResearchSession:
 
     def _get_blind_sandbox(self) -> BlindSandbox:
         if self._blind is None:
-            prot = [self.work_dir, self.artifacts.root, self.store.path, self.engine.jobs_root]
+            ws_root = self.store.path.parent
+            codex_sess = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex")).resolve() / "sessions"
+            prot = [self.work_dir, self.artifacts.root, self.store.path, self.engine.jobs_root, ws_root / "workspaces", ws_root / "work_branches", codex_sess]
             st_raw = os.environ.get("GX_STATION_HOME")
             for extra_p in (Path(st_raw).expanduser().resolve() if st_raw else None, station_memory_dir(), self._global_cache_dir()):
                 if extra_p is not None and extra_p not in prot:
@@ -193,11 +202,27 @@ class ResearchSession:
         for ev in scan_all_events(self.store, self.run_id, after_event_id=self._hydrated_event_id):
             eid, k, p = int(ev["event_id"]), ev["kind"], ev["payload"]
             self._hydrated_event_id = max(self._hydrated_event_id, eid)
+            if k == "subagent.completed":
+                sid_c = str(p.get("seat_id") or ev.get("subject_id") or "")
+                s_cur = self._seats.get(sid_c)
+                if s_cur is not None:
+                    cur_oe, p_oe = int(s_cur.get("opened_event_id") or 0), p.get("opened_event_id")
+                    if p_oe is not None and cur_oe > 0 and int(p_oe) != cur_oe:
+                        continue
+                    s_cur["completed_event_id"] = eid
+                    if p.get("codex_thread_id"):
+                        s_cur["codex_thread_id"] = str(p["codex_thread_id"])
+                    if p.get("exit_checkpoint"):
+                        s_cur["exit_checkpoint"] = str(p["exit_checkpoint"])
+                        s_cur["exit_checkpoint_path"] = p.get("exit_checkpoint_path")
+                continue
             if k not in ("module.opened", "subagent.spawned"):
                 continue
             sid = str(p.get("module_id" if k == "module.opened" else "seat_id") or "")
             if not sid:
                 continue
+            prev_s = self._seats.get(sid) or {}
+            is_res = p.get("session_mode") == "resume"
             pmod = sid if k == "module.opened" else p.get("module_id")
             eff_blind = bool(p.get("blind") or (pmod and self._modules.get(str(pmod), {}).get("blind")))
             if k == "module.opened":
@@ -206,7 +231,13 @@ class ResearchSession:
                 "seat_id": sid, "kind": "module" if k == "module.opened" else "subagent", "module_id": pmod,
                 "blind": eff_blind, "parent": ev.get("actor") if k == "module.opened" else p.get("parent"),
                 "allowed_refs": list(p.get("refs") or ()), "bundle_dir": p.get("bundle_dir"),
-                "question": str(p.get("question") or ""), "opened_event_id": eid,
+                "question": str(p.get("question") or ""), "opened_event_id": eid, "completed_event_id": None,
+                "work_dir": p.get("work_dir") or (prev_s.get("work_dir") if is_res else None),
+                "base_checkpoint": p.get("base_checkpoint") or (prev_s.get("base_checkpoint") if is_res else None),
+                "session_mode": p.get("session_mode"),
+                "exit_checkpoint": prev_s.get("exit_checkpoint") if is_res else None,
+                "exit_checkpoint_path": prev_s.get("exit_checkpoint_path") if is_res else None,
+                "codex_thread_id": prev_s.get("codex_thread_id") if is_res else None,
             }
 
     def _ensure_blind_seat(self, seat: Mapping[str, Any]) -> dict[str, Any]:
@@ -253,7 +284,11 @@ class ResearchSession:
         if tool_name == "gx_run":
             return self.gx_run(str(a["method"]), inputs=a.get("inputs"), params=a.get("params"), ops=a.get("ops"), op_id=a.get("op_id"), wait=bool(a.get("wait", True)), seat_id=seat_id, issue=issue)
         if tool_name == "gx_delegate":
-            return self.gx_delegate(str(a["question"]), kind=str(a.get("kind") or "subagent"), module_id=a.get("module_id"), refs=a.get("refs"), blind=bool(a.get("blind", False)), background=bool(a.get("background", False)), seat_id=seat_id, issue=issue)
+            return self.gx_delegate(
+                str(a["question"]), kind=str(a.get("kind") or "subagent"), module_id=a.get("module_id"),
+                refs=a.get("refs"), blind=bool(a.get("blind", False)), background=bool(a.get("background", False)),
+                base=a.get("base"), session=a.get("session"), seat_id=seat_id, issue=issue,
+            )
         if tool_name == "gx_send":
             return self.gx_send(
                 str(a["to"]), str(a["text"]), refs=a.get("refs"), relation=a.get("relation"),
@@ -1006,12 +1041,20 @@ class ResearchSession:
         kind_norm = "skill" if (kind or "").strip().lower() == "skills" else kind
         if kind_norm in ("hypothesis", "board"):
             q_str = (query or "").strip()
-            if q_str.lower().startswith("since="):
+            q_low = q_str.lower()
+            if q_low.startswith("since="):
                 since_raw = q_str.split("=", 1)[1].strip()
                 return {"kind": "board_delta", "run_id": target_run, "delta": fold_board_delta(self.store, self.artifacts, target_run, since_event_id=(since_raw if "|" in since_raw else int(since_raw)))}
             full_board = fold_with_provenance(self.store, self.artifacts, target_run)
-            board_view = full_board if q_str.lower() == "full" else summarize_board(full_board)
+            if q_low == "full":
+                board_view = full_board
+            elif q_low in ("frontier", "compare"):
+                board_view = summarize_board(full_board, view=q_low)
+            else:
+                board_view = summarize_board(full_board)
             return {"kind": "board", "run_id": target_run, "board": board_view}
+        if kind_norm in ("branches", "checkpoints"):
+            return self._list_branches_and_checkpoints(kind_norm)
         if kind_norm == "provenance":
             return {"kind": "provenance", "provenance": build_run_provenance(self.store, self.artifacts, target_run)}
         if kind_norm == "runs":
@@ -2224,13 +2267,37 @@ class ResearchSession:
                 out["hint"] = "Script produced 0 sealed outputs; write files into $GX_OUT_DIR (or --out) to seal and pass them downstream."
         return out
 
+    def _checkpoint_dirs(self) -> dict[str, Path]:
+        out: dict[str, Path] = {}
+        for rid in reversed([self.run_id, *self._ancestor_run_ids()]):
+            for ev in scan_all_events(self.store, rid):
+                p = ev.get("payload") or {}
+                if ev["kind"] == "workspace.checkpoint" and p.get("checkpoint_id") and p.get("path"):
+                    out[str(p["checkpoint_id"])] = Path(str(p["path"]))
+                elif ev["kind"] == "subagent.completed" and p.get("exit_checkpoint") and p.get("exit_checkpoint_path"):
+                    out[str(p["exit_checkpoint"])] = Path(str(p["exit_checkpoint_path"]))
+        return out
+
+    def _list_branches_and_checkpoints(self, kind_norm: str) -> dict[str, Any]:
+        self._sync_seats()
+        cps = [{"checkpoint_id": k, "path": str(v), "exists": v.is_dir()} for k, v in self._checkpoint_dirs().items()]
+        branches = [
+            {k: s.get(k) for k in ("seat_id", "kind", "work_dir", "base_checkpoint", "exit_checkpoint", "codex_thread_id") if s.get(k)}
+            for sid, s in sorted(self._seats.items())
+            if sid != "lead" and not s.get("blind") and (s.get("work_dir") or s.get("base_checkpoint") or s.get("codex_thread_id"))
+        ]
+        return {"kind": kind_norm, "checkpoints": cps, "branches": branches}
+
     # -------------------------------------------------------- 5. gx_delegate
     def gx_delegate(
         self, question: str, *, kind: str = "subagent", module_id: str | None = None, refs: Sequence[str] | None = None,
-        blind: bool = False, background: bool = False, seat_id: str = "lead", issue: str = "default",
+        blind: bool = False, background: bool = False, base: str | None = None, session: str | None = None,
+        seat_id: str = "lead", issue: str = "default",
     ) -> dict[str, Any]:
         parent = self._seat(seat_id)
         eff_blind = bool(blind or parent["blind"])
+        if eff_blind and (base or session):
+            raise ScopeDenied("blind=True seat cannot use workspace base or warm session resume/fork")
         ref_list = list(refs or ())
         if parent["blind"]:
             allowed = set(parent.get("allowed_refs") or ())
@@ -2248,16 +2315,92 @@ class ResearchSession:
                 seat_id=child_id, run_id=self.run_id, artifacts=self.artifacts, refs=ref_list, question=question
             )
 
+        ws_root = self.store.path.parent
+        base_cp_id: str | None = None
+        base_cp_path: Path | None = None
+        branch_work_dir: Path | None = None
+        session_mode: str | None = None
+        target_thread_id: str | None = None
+        target_seat_id: str | None = None
+        if session and not eff_blind:
+            s_raw = str(session).strip()
+            s_mode, s_tgt = (s_raw.split(":", 1) + [""])[:2]
+            s_mode = s_mode.strip().lower()
+            if s_mode not in ("resume", "fork"):
+                raise SchemaInvalid(f"session must be 'resume[:<seat>]' or 'fork:<seat>', got {session!r}")
+            target_seat_id = s_tgt.strip() or (child_id if s_mode == "resume" else "")
+            if not target_seat_id or target_seat_id not in self._seats or target_seat_id == "lead":
+                raise SchemaInvalid(f"session target seat not found: {target_seat_id!r}")
+            prev_info = self._seats[target_seat_id]
+            if prev_info.get("blind"):
+                raise ScopeDenied("cannot resume or fork a blind=True seat")
+            if s_mode == "resume":
+                if not base and prev_info.get("completed_event_id") is None:
+                    raise SchemaInvalid(f"target seat {target_seat_id!r} is still running; wait or pass base='.' to fork")
+                child_id = target_seat_id
+            target_thread_id = prev_info.get("codex_thread_id")
+            session_mode = s_mode
+            if s_mode == "resume" and not base and prev_info.get("work_dir") and Path(str(prev_info["work_dir"])).is_dir():
+                branch_work_dir = Path(str(prev_info["work_dir"])).resolve()
+                base_cp_id = prev_info.get("base_checkpoint")
+                base_cp_path = self._checkpoint_dirs().get(str(base_cp_id)) if base_cp_id else None
+
+        if base and not eff_blind:
+            from .workspaces import fork_workspace, snapshot_workspace
+            b_str = str(base).strip()
+            cp_map = self._checkpoint_dirs()
+            if b_str == ".":
+                snap = snapshot_workspace(self.work_dir, ws_root / "workspaces")
+                base_cp_id, base_cp_path = str(snap["checkpoint_id"]), Path(str(snap["path"]))
+                with self.store.tx():
+                    self.store.append(self.run_id, "workspace.checkpoint", seat_id, {"checkpoint_id": base_cp_id, "path": str(base_cp_path), "source_dir": str(self.work_dir), "file_count": snap["file_count"]}, subject_id=base_cp_id)
+            elif b_str in cp_map and cp_map[b_str].is_dir():
+                base_cp_id, base_cp_path = b_str, cp_map[b_str]
+            elif b_str in self._seats and not self._seats[b_str].get("blind"):
+                s_src = self._seats[b_str]
+                ecp = s_src.get("exit_checkpoint") or s_src.get("base_checkpoint")
+                if ecp and str(ecp) in cp_map and cp_map[str(ecp)].is_dir():
+                    base_cp_id, base_cp_path = str(ecp), cp_map[str(ecp)]
+                elif s_src.get("work_dir") and Path(str(s_src["work_dir"])).is_dir():
+                    snap = snapshot_workspace(Path(str(s_src["work_dir"])), ws_root / "workspaces")
+                    base_cp_id, base_cp_path = str(snap["checkpoint_id"]), Path(str(snap["path"]))
+                    with self.store.tx():
+                        self.store.append(self.run_id, "workspace.checkpoint", seat_id, {"checkpoint_id": base_cp_id, "path": str(base_cp_path), "source_dir": str(s_src["work_dir"]), "file_count": snap["file_count"]}, subject_id=base_cp_id)
+                else:
+                    raise SchemaInvalid(f"no recoverable checkpoint or workspace found for seat {b_str!r}")
+            else:
+                raise SchemaInvalid(f"unknown base checkpoint or seat: {base!r}")
+            root_data = self.work_dir / "data"
+            branch_work_dir = fork_workspace(base_cp_path, ws_root / "work_branches" / f"{child_id}_{uuid.uuid4().hex[:6]}", shared_data_dir=(root_data if root_data.is_dir() else None))
+            if session_mode == "resume":
+                session_mode = "fork"
+
         ev_kind = "module.opened" if kind == "module" else "subagent.spawned"
         payload = {
             "issue": issue, "seat_id": child_id, "module_id": module_id or (child_id if kind == "module" else None),
             "parent": seat_id, "question": question, "refs": ref_list, "blind": eff_blind,
             "bundle_dir": sandbox_info["bundle_dir"] if sandbox_info else None,
+            **({"work_dir": str(branch_work_dir)} if branch_work_dir is not None else {}),
+            **({"base_checkpoint": base_cp_id} if base_cp_id else {}),
+            **({"session_mode": session_mode, "target_seat_id": target_seat_id} if session_mode else {}),
         }
         with self.store.tx():
             eid = self.store.append(self.run_id, ev_kind, seat_id, payload, subject_id=child_id)
             self.store.enqueue_outbox(f"wakeup:{self.run_id}:{child_id}:{eid}", eid)
         self._sync_seats()
+
+        def _capture_exit_cp() -> tuple[str | None, str | None, list[str], str | None]:
+            if eff_blind or branch_work_dir is None or base_cp_path is None or not branch_work_dir.is_dir():
+                return None, None, [], None
+            try:
+                from .workspaces import diff_workspace_files, snapshot_workspace
+                ch = diff_workspace_files(base_cp_path, branch_work_dir)
+                if not ch:
+                    return None, None, [], None
+                esnap = snapshot_workspace(branch_work_dir, ws_root / "workspaces")
+                return str(esnap["checkpoint_id"]), str(esnap["path"]), ch, None
+            except Exception as exc:
+                return None, None, [], f"{type(exc).__name__}: {exc}"
 
         def _subagent_done_args(cres: Any = None, err: Exception | None = None) -> dict[str, Any]:
             rc = cres.get("returncode") if isinstance(cres, Mapping) else None
@@ -2265,15 +2408,25 @@ class ResearchSession:
             ok = (err is None) and (rc is None or rc == 0) and st_raw not in ("codex_unavailable", "error", "failed")
             toks_raw = cres.get("tokens_used") if isinstance(cres, Mapping) else None
             toks = int(toks_raw) if isinstance(toks_raw, int) and not isinstance(toks_raw, bool) else None
+            tid = str(cres.get("codex_thread_id") or "").strip() or None if isinstance(cres, Mapping) else None
+            ecp_id, ecp_path, ch_files, cp_err = _capture_exit_cp()
+            err_tail = str(cres.get("stderr_tail") or "")[-1000:] if isinstance(cres, Mapping) else ""
+            if cp_err:
+                err_tail = (err_tail + f"\ncheckpoint_error: {cp_err}").strip()[-1000:]
             return {
                 "rc": rc, "ok": ok,
                 "out_tail": str(cres.get("output_tail") or cres.get("final_message") or "")[-2000:] if isinstance(cres, Mapping) else "",
-                "err_tail": str(cres.get("stderr_tail") or "")[-1000:] if isinstance(cres, Mapping) else "",
+                "err_tail": err_tail,
                 "err_msg": f"{type(err).__name__}: {err}" if err is not None else (None if ok else (st_raw or "failed")),
-                "tokens_used": toks,
+                "tokens_used": toks, "codex_thread_id": tid,
+                "exit_checkpoint": ecp_id, "exit_checkpoint_path": ecp_path, "changed_files": ch_files,
             }
 
-        res: dict[str, Any] = {"seat_id": child_id, "kind": kind, "blind": eff_blind, "event_id": eid, "refs": ref_list, "sandbox": sandbox_info}
+        res: dict[str, Any] = {
+            "seat_id": child_id, "kind": kind, "blind": eff_blind, "event_id": eid, "refs": ref_list, "sandbox": sandbox_info,
+            **({"work_dir": str(branch_work_dir), "base_checkpoint": base_cp_id, "base_checkpoint_path": str(base_cp_path) if base_cp_path else None} if branch_work_dir is not None else {}),
+            **({"session_mode": session_mode, "target_thread_id": target_thread_id, "target_seat_id": target_seat_id, **({"session_fallback": "local_or_cold"} if not target_thread_id else {})} if session_mode else {}),
+        }
         if self._child_runner is not None:
             if background:
                 db_path, run_id_local = self.store.path, self.run_id
@@ -2303,13 +2456,22 @@ class ResearchSession:
                 def _append_child_done(cres: Any = None, err: Exception | None = None) -> None:
                     info_d = _subagent_done_args(cres=cres, err=err)
                     with self.store.tx():
+                        if info_d.get("exit_checkpoint") and info_d.get("exit_checkpoint_path"):
+                            self.store.append(self.run_id, "workspace.checkpoint", child_id, {"checkpoint_id": info_d["exit_checkpoint"], "path": info_d["exit_checkpoint_path"], "seat_id": child_id, "changed_files": info_d["changed_files"]}, subject_id=info_d["exit_checkpoint"])
                         self.store.append(self.run_id, "subagent.completed", child_id, {
                             "issue": issue, "seat_id": child_id, "parent": seat_id, "blind": eff_blind,
                             "status": "OK" if info_d["ok"] else "FAILED", "returncode": info_d["rc"],
                             "output_tail": info_d["out_tail"], "stderr_tail": info_d["err_tail"],
                             "error": info_d["err_msg"], "opened_event_id": eid,
                             **({"tokens_used": info_d["tokens_used"]} if info_d.get("tokens_used") is not None else {}),
+                            **({"codex_thread_id": info_d["codex_thread_id"]} if info_d.get("codex_thread_id") else {}),
+                            **({"exit_checkpoint": info_d["exit_checkpoint"], "exit_checkpoint_path": info_d["exit_checkpoint_path"], "changed_files": info_d["changed_files"]} if info_d.get("exit_checkpoint") else {}),
                         }, subject_id=child_id)
+                    if info_d.get("exit_checkpoint"):
+                        res["exit_checkpoint"] = info_d["exit_checkpoint"]
+                        res["changed_files"] = info_d["changed_files"]
+                    if info_d.get("codex_thread_id"):
+                        res["codex_thread_id"] = info_d["codex_thread_id"]
                 try:
                     cres = self._child_runner(child_id, question, res)
                 except Exception as exc:
@@ -2519,9 +2681,19 @@ class ResearchSession:
                 for sub in (submissions if b_parents else ()):
                     if sub.get("ref"):
                         self.store.append(self.run_id, "source.derived", seat_id, {"origin_run": self.run_id, "ref": str(sub["ref"]), "parent_edges": b_parents}, subject_id=str(sub["ref"]))
-            if hypothesis_id or relation in ("propose", "predict") or prediction is not None:
-                self.store.append(self.run_id, "hypothesis.noted", seat_id, {"issue": issue, "id": hypothesis_id or f"hyp:{eid}", "relation": relation, "text": text, "refs": ref_list, "prediction": dict(prediction) if prediction else None})
-            if isinstance(observation, Mapping):
+            rel_low = str(relation or "").strip().lower()
+            obs_map = dict(observation) if isinstance(observation, Mapping) else {}
+            hyp_meta_keys = ("parent", "status", "lesson", "insight", "propagate_to", "checkpoint", "failure_kind")
+            has_hyp_meta = any(k in obs_map for k in hyp_meta_keys)
+            if hypothesis_id or rel_low in ("propose", "predict", "prune", "falsified", "dead_end", "superseded", "insight", "propagate", "leading", "parked") or prediction is not None or has_hyp_meta:
+                h_pay: dict[str, Any] = {"issue": issue, "id": hypothesis_id or f"hyp:{eid}", "relation": relation, "text": text, "refs": ref_list, "prediction": dict(prediction) if prediction else None}
+                for mk in hyp_meta_keys:
+                    if obs_map.get(mk) is not None:
+                        h_pay[mk] = obs_map[mk]
+                self.store.append(self.run_id, "hypothesis.noted", seat_id, h_pay)
+            hyp_mgmt_rels = ("propose", "predict", "prune", "falsified", "dead_end", "superseded", "insight", "propagate", "leading", "parked")
+            obs_only_meta = isinstance(observation, Mapping) and bool(obs_map) and rel_low in hyp_mgmt_rels and set(obs_map.keys()).issubset(set(hyp_meta_keys))
+            if isinstance(observation, Mapping) and not obs_only_meta:
                 obs_payload = {**dict(observation), "issue": issue, **({"output_ref": linked_obs_output_ref} if linked_obs_output_ref is not None else {})}
                 norm_top_rel = normalize_relation(relation)
                 if norm_top_rel and "relation" not in obs_payload:

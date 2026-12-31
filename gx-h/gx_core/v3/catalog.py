@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sys
 from typing import Any, Callable, Mapping, Sequence
 
@@ -94,7 +95,6 @@ def _load_domain_manifests(hroot: Path | None = None) -> dict[str, Any]:
     sniff_rules: list[dict[str, Any]] = []
     suffix_aliases: dict[str, str] = {}
     seed_patches: list[dict[str, str]] = []
-    compare_columns: dict[str, str] = {}
     uri_shorthands: dict[str, dict[str, str]] = {}
     manifest_files: list[Path] = []
     libs_dir = root / "gx_libs"
@@ -128,9 +128,6 @@ def _load_domain_manifests(hroot: Path | None = None) -> dict[str, Any]:
         for sp in doc.get("request_seed_patches") or ():
             if isinstance(sp, Mapping) and sp.get("role") and sp.get("field"):
                 seed_patches.append({str(k): str(v) for k, v in sp.items() if isinstance(v, str)})
-        for col, unit in (doc.get("compare_columns") or {}).items():
-            if isinstance(unit, str):
-                compare_columns[str(col)] = unit
         sc = doc.get("schema_compatibility")
         if isinstance(sc, Mapping):
             for grp in sc.get("aliases") or ():
@@ -150,14 +147,16 @@ def _load_domain_manifests(hroot: Path | None = None) -> dict[str, Any]:
         "schema_compatibility": {"aliases": sc_aliases, "method_slots": sc_slots},
         "format_map": fmt_map, "media_types": media_types, "media_tokens": media_tokens,
         "sniff_rules": sniff_rules, "suffix_aliases": suffix_aliases,
-        "request_seed_patches": seed_patches, "compare_columns": compare_columns,
-        "uri_shorthands": uri_shorthands,
+        "request_seed_patches": seed_patches, "uri_shorthands": uri_shorthands,
     }
 
 
-def domain_compare_columns(hroot: Path | None = None) -> dict[str, str]:
-    """Declarative domain prediction column -> unit mappings from gx_libs/domains/*.json."""
-    return _load_domain_manifests(hroot)["compare_columns"]
+def resolve_default_science_python() -> str:
+    """Unified default scientific Python shared by gx_exec, gx_run('./script.py'), and blind seats (zero split-brain)."""
+    for cand in (os.environ.get("GX_SCI_PYTHON"), shutil.which("python3"), shutil.which("python"), sys.executable):
+        if cand and os.access(cand, os.X_OK):
+            return os.path.abspath(cand)
+    return sys.executable
 
 
 def domain_uri_shorthands(hroot: Path | None = None) -> dict[str, dict[str, str]]:
@@ -1057,7 +1056,7 @@ def load_python_script_spec(
             description=str(spec_doc.get("description") or f"Single-file script {p.name}"),
             argv_template=_with_gx_out_dir(argv),
             entry_script=p,
-            env_python=env_py,
+            env_python=env_py or resolve_default_science_python(),
             launch_env=decl_env,
             input_roles=tuple(roles),
             optional_roles=frozenset(opt_roles),
@@ -1109,6 +1108,7 @@ def load_python_script_spec(
         description=f"Local Python script {p.name}",
         argv_template=_with_gx_out_dir(a),
         entry_script=p,
+        env_python=resolve_default_science_python(),
         launch_env=script_env,
         input_roles=tuple(roles),
         optional_roles=frozenset(roles),
@@ -1451,14 +1451,19 @@ class UnifiedCatalog:
                 parts = [str(it.get("description") or ""), str(it.get("title") or ""), str(it.get("_keywords") or "")]
                 if isinstance(sp, MethodSpec):
                     mc = sp.method_card or {}
-                    parts.extend([str(mc.get("family") or ""), str(mc.get("mechanism") or ""), str(mc.get("estimator") or ""), " ".join(sp.input_roles), " ".join(str(s.get("object_type") or "") for s in (sp.input_slots or {}).values() if isinstance(s, Mapping)), " ".join(str(v) for v in (sp.output_types or {}).values())])
+                    ad_raw = mc.get("applicable_domain")
+                    ad_txt = " ".join(str(x) for v in (ad_raw.values() if isinstance(ad_raw, Mapping) else ()) for x in (v if isinstance(v, (list, tuple)) else [v]))
+                    parts.extend([str(mc.get("family") or ""), str(mc.get("mechanism") or ""), str(mc.get("estimator") or ""), ad_txt, " ".join(sp.input_roles), " ".join(str(s.get("object_type") or "") for s in (sp.input_slots or {}).values() if isinstance(s, Mapping)), " ".join(str(v) for v in (sp.output_types or {}).values())])
                 blob = f"{iid} {' '.join(parts)}".lower()
                 sc = (50 if want_skill and it.get("kind") == "skill" else 0) + (100 if iid == q else (40 if q in iid else 0))
                 for cs in tok_groups:
-                    sc += 15 if any(c in iid for c in cs) else (6 if any(c in blob for c in cs) else 0)
+                    sc += 12 if any(c in iid for c in cs) else (8 if any(c in blob for c in cs) else 0)
                 if sc > 0:
-                    if isinstance(sp, MethodSpec) and sp.tier == "general":
-                        sc += 20
+                    if isinstance(sp, MethodSpec):
+                        if sp.tier == "general":
+                            sc += 25
+                        if sp.resources.get("gpu") or sp.gpu_resources:
+                            sc += 6
                     scored.append((-sc, iid, clean(it)))
             scored.sort(key=lambda x: (x[0], x[1]))
             return [x[2] for x in scored][:limit]

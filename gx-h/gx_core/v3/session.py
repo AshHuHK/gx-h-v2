@@ -18,6 +18,7 @@ import os
 from pathlib import Path, PurePosixPath
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -32,12 +33,11 @@ from ..v2.artifacts import ArtifactStore
 from ..v2.budgets import BudgetLedger
 from ..v2.compute import ComputeEngine
 from ..v2.store import Store, canonical_sha256, open_store, strict_json_dumps, strict_json_loads
-from .blind import BlindSandbox
-from .catalog import MethodSpec, UnifiedCatalog, bio_library_paths, discover_optional_skills, domain_media_types, domain_uri_shorthands, parse_seeds, read_optional_skill, validate_or_infer_upstream_output_name
+from .blind import BlindSandbox, _ensure_py_shim_dir
+from .catalog import MethodSpec, UnifiedCatalog, bio_library_paths, discover_optional_skills, domain_media_types, domain_uri_shorthands, parse_seeds, read_optional_skill, resolve_default_science_python, validate_or_infer_upstream_output_name
 from .evidence import (
     build_run_provenance,
     collect_provenance_graph,
-    compare_prediction_tables,
     decode_retraction_graph,
     fold,
     fold_board_delta,
@@ -56,6 +56,7 @@ from .materials import load_rows_from_material, preview_material
 CLASH_HTTP_PROXY = "http://127.0.0.1:7890"
 CLASH_SOCKS_PROXY = "socks5h://127.0.0.1:7891"
 MAX_TOOL_SCHEMA_BYTES = 6144
+MCP_SAFE_WAIT_SLICE_SECONDS = 150.0
 _CPU_LAUNCH_LOCK = threading.Lock()
 
 _EDGE_SCHEMA: dict[str, Any] = {
@@ -887,8 +888,14 @@ class ResearchSession:
                 py_parts = [str(self.work_dir), *bio_library_paths()]
                 if os.environ.get("PYTHONPATH"):
                     py_parts.append(os.environ["PYTHONPATH"])
+                sci_py = resolve_default_science_python()
+                shim_dir = _ensure_py_shim_dir(self.work_dir, sci_py)
+                sci_bins = ([shim_dir] if shim_dir else []) + [str(Path(sci_py).parent)]
+                cur_path = os.environ.get("PATH", "")
+                eff_path = os.pathsep.join(dict.fromkeys([*sci_bins, *(p for p in cur_path.split(os.pathsep) if p)]))
                 env = {
                     **os.environ,
+                    "PATH": eff_path,
                     "GX_WORK_DIR": str(self.work_dir),
                     "GX_OUT_DIR": str(out_dir),
                     "PYTHONPATH": os.pathsep.join(dict.fromkeys(py_parts)),
@@ -1092,22 +1099,6 @@ class ResearchSession:
         kind_norm = "skill" if (kind or "").strip().lower() == "skills" else kind
         if kind_norm in ("hypothesis", "board"):
             q_str = (query or "").strip()
-            if q_str.lower().startswith("compare="):
-                raw_refs = [x.strip() for x in q_str.split("=", 1)[1].split(",") if x.strip()]
-                tables: dict[str, list[dict[str, Any]]] = {}
-                for r_tok in raw_refs:
-                    lbl, r_item = (r_tok.split(":", 1) if (":" in r_tok and not Path(r_tok).is_file()) else (r_tok, r_tok))
-                    ar = self._find_artifact_run(r_item)
-                    if ar is not None:
-                        art_c = self.artifacts.describe(r_item, run_id=ar)
-                        rows_c = load_rows_from_material(self.artifacts.blob_path(r_item, run_id=ar), media_type=art_c.media_type)
-                    else:
-                        p_c = Path(r_item) if Path(r_item).is_absolute() else (self.work_dir / r_item)
-                        if not p_c.is_file():
-                            raise SchemaInvalid(f"compare target not found: {r_item!r}")
-                        rows_c = load_rows_from_material(p_c)
-                    tables[lbl] = rows_c
-                return {"kind": "comparison", "run_id": target_run, "comparison": compare_prediction_tables(tables)}
             if q_str.lower().startswith("since="):
                 since_eid = int(q_str.split("=", 1)[1].strip())
                 return {"kind": "board_delta", "run_id": target_run, "delta": fold_board_delta(self.store, self.artifacts, target_run, since_event_id=since_eid)}
@@ -1143,6 +1134,28 @@ class ResearchSession:
                 if job.get("completion_ref"):
                     out["completion"] = self.artifacts.read_json(str(job["completion_ref"]), run_id=jrun)
                 return out
+            # 1b. Persistent Subagent / Seat lookup (generation-scoped by opened_event_id; blind reviews never vanish after ACK!)
+            self._sync_seats()
+            if ref in self._seats and ref != "lead":
+                sinfo = self._seats[ref]
+                min_eid = int(sinfo.get("opened_event_id") or 0)
+                evs_s = scan_all_events(self.store, self.run_id, after_event_id=min_eid)
+                comp_ev = next((
+                    ev["payload"] for ev in reversed(evs_s)
+                    if ev["kind"] == "subagent.completed"
+                    and str(ev.get("subject_id") or ev["payload"].get("seat_id") or "") == ref
+                    and (ev["payload"].get("opened_event_id") is None or int(ev["payload"]["opened_event_id"]) == min_eid)
+                ), None)
+                msgs_s = [
+                    {"event_id": int(ev["event_id"]), **ev["payload"]} for ev in evs_s
+                    if ev["kind"] == "message.sent" and str(ev["payload"].get("from") or ev.get("actor") or "") == ref
+                ]
+                return {
+                    "kind": "subagent", "seat_id": ref, "blind": bool(sinfo.get("blind")),
+                    "question": sinfo.get("question", ""), "opened_event_id": min_eid,
+                    "status": ("COMPLETED" if comp_ev and not comp_ev.get("error") and int(comp_ev.get("returncode") or 0) == 0 else ("FAILED" if comp_ev else "RUNNING")),
+                    "completion": comp_ev, "messages": msgs_s,
+                }
             # 2. Explicit method card or optional skill lookup
             if kind_norm == "skill":
                 sk = read_optional_skill(ref)
@@ -1547,70 +1560,73 @@ class ResearchSession:
                 {"origin_run": self.run_id, "ref": str(e["ref"])} for e in in_list if e.get("ref")
             ]
             rstat, _ = resolve_retraction(check_edges, r_src, r_ref, d_par, derived_row_parents=d_row)
-            if rstat != "VALID":
+            if rstat != "VALID" or not self._verify_external_ancestors_live(graph["all_evs"], check_edges, d_par):
                 continue
             # 3. Atomic transaction: serialize idempotency + pre-commit retraction freshness + CAS blob registration!
-            prepared_outs = [
-                (oname, old_art, self.artifacts.prepare_file(self.artifacts.blob_path(old_art.ref, run_id=cand_run_id)))
+            items_to_commit = [
+                (
+                    oname, old_art.media_type, old_art.object_type,
+                    f"reused:{cand_run_id}:{cand_job_id}:{old_art.ref}",
+                    self.artifacts.prepare_file(self.artifacts.blob_path(old_art.ref, run_id=cand_run_id)),
+                    {"origin_run": cand_run_id, "role": "reused_from", "ref": old_art.ref},
+                    {"reused_from_run": cand_run_id, "reused_from_job": cand_job_id, "reused_from_ref": old_art.ref, "scientific_verdict": cand_comp.get("scientific_verdict")},
+                )
                 for oname, old_art in verified_outs
             ]
-            cur_parents = [{"origin_run": self.run_id, "role": e.get("role"), "ref": str(e["ref"])} for e in in_list if e.get("ref")]
-            new_outputs: dict[str, str] = {}
-            retracted_concurrently = False
-            with self.store.tx():
-                if self.store.conn.execute("SELECT 1 FROM jobs WHERE run_id=? AND op_id=? LIMIT 1", (self.run_id, call_op)).fetchone() is not None:
-                    return None
-                is_new, existing_res = self.store.begin_idempotent(self.run_id, call_op, req_sha)
-                if not is_new and existing_res is not None:
-                    return existing_res
-                retracted_concurrently = has_concurrent_retraction(self.store, graph["run_heads"])
-                if retracted_concurrently:
-                    # Delete uncompleted idempotency row before trying next candidate
-                    self.store.conn.execute("DELETE FROM idempotency WHERE run_id=? AND op_id=? AND response_json IS NULL", (self.run_id, call_op))
-                else:
-                    for oname, old_art, prep in prepared_outs:
-                        new_art = self.artifacts.register_prepared(
-                            self.run_id, prep, media_type=old_art.media_type, object_type=old_art.object_type,
-                            origin_ref=f"reused:{cand_run_id}:{cand_job_id}:{old_art.ref}",
-                        )
-                        new_outputs[oname] = new_art.ref
-                        self.store.append(
-                            self.run_id, "source.derived", "engine",
-                            {
-                                "origin_run": self.run_id, "ref": new_art.ref,
-                                "parent_edges": [*cur_parents, {"origin_run": cand_run_id, "role": "reused_from", "ref": old_art.ref}],
-                            },
-                            subject_id=new_art.ref,
-                        )
-                        self.store.append(
-                            self.run_id, "job.reused", "engine",
-                            {
-                                "capability_version": call.capability_version, "science_key": call.science_key,
-                                "reused_from_run": cand_run_id, "reused_from_job": cand_job_id,
-                                "reused_from_ref": old_art.ref, "output_name": oname, "ref": new_art.ref,
-                                "scientific_verdict": cand_comp.get("scientific_verdict"),
-                            },
-                            subject_id=new_art.ref,
-                        )
-                    out_res = {
-                        "kind": "job",
-                        "method": spec.method_id,
-                        "job_id": None,
-                        "op_id": call_op,
-                        "status": "SUCCEEDED",
-                        "reused": True,
-                        "reused_from_run": cand_run_id,
-                        "reused_from_job": cand_job_id,
-                        "science_key": call.science_key,
-                        "scientific_verdict": cand_comp.get("scientific_verdict"),
-                        "env_python": call.env_python,
-                        "outputs": new_outputs,
-                    }
-                    self.store.complete_idempotent(self.run_id, call_op, out_res)
-                    return out_res
-            if retracted_concurrently:
+            res_c, conc_retract = self._commit_reused_outputs(
+                spec=spec, call=call, in_list=in_list, call_op=call_op, req_sha=req_sha,
+                items=items_to_commit, run_heads=graph["run_heads"],
+                extra_res={"reused_from_run": cand_run_id, "reused_from_job": cand_job_id, "scientific_verdict": cand_comp.get("scientific_verdict")},
+            )
+            if res_c is not None:
+                return res_c
+            if conc_retract:
                 continue
         return None
+
+    def _commit_reused_outputs(
+        self,
+        *,
+        spec: MethodSpec,
+        call: Any,
+        in_list: Sequence[Mapping[str, Any]],
+        call_op: str,
+        req_sha: str,
+        items: Sequence[tuple[str, str, str, str, Any, Mapping[str, Any] | None, Mapping[str, Any]]],
+        extra_res: Mapping[str, Any],
+        run_heads: Mapping[str, int] | None = None,
+        pre_commit_check: Callable[[], bool] | None = None,
+    ) -> tuple[dict[str, Any] | None, bool]:
+        """Shared atomic idempotent registration for both cross-run and verified global-cache reuse."""
+        cur_parents = [{"origin_run": self.run_id, "role": e.get("role"), "ref": str(e["ref"])} for e in in_list if e.get("ref")]
+        new_outputs: dict[str, str] = {}
+        with self.store.tx():
+            if self.store.conn.execute("SELECT 1 FROM jobs WHERE run_id=? AND op_id=? LIMIT 1", (self.run_id, call_op)).fetchone() is not None:
+                return None, False
+            is_new, existing_res = self.store.begin_idempotent(self.run_id, call_op, req_sha)
+            if not is_new and existing_res is not None:
+                return existing_res, False
+            if (run_heads is not None and has_concurrent_retraction(self.store, run_heads)) or (pre_commit_check is not None and not pre_commit_check()):
+                self.store.conn.execute("DELETE FROM idempotency WHERE run_id=? AND op_id=? AND response_json IS NULL", (self.run_id, call_op))
+                return None, True
+            for oname, mtype, otype, oref_tag, prep, extra_parent, reuse_meta in items:
+                new_art = self.artifacts.register_prepared(self.run_id, prep, media_type=mtype, object_type=otype, origin_ref=oref_tag)
+                new_outputs[oname] = new_art.ref
+                pedges = [*cur_parents, *([dict(extra_parent)] if extra_parent else ())]
+                if pedges:
+                    self.store.append(self.run_id, "source.derived", "engine", {"origin_run": self.run_id, "ref": new_art.ref, "parent_edges": pedges}, subject_id=new_art.ref)
+                self.store.append(
+                    self.run_id, "job.reused", "engine",
+                    {"capability_version": call.capability_version, "science_key": call.science_key, "output_name": oname, "ref": new_art.ref, **reuse_meta},
+                    subject_id=new_art.ref,
+                )
+            out_res = {
+                "kind": "job", "method": spec.method_id, "job_id": None, "op_id": call_op,
+                "status": "SUCCEEDED", "reused": True, "science_key": call.science_key,
+                "env_python": call.env_python, "outputs": new_outputs, **extra_res,
+            }
+            self.store.complete_idempotent(self.run_id, call_op, out_res)
+            return out_res, False
 
     def _global_cache_dir(self) -> Path | None:
         raw = os.environ.get("GX_GLOBAL_CACHE")
@@ -1674,6 +1690,7 @@ class ResearchSession:
             blobs_d.mkdir(parents=True, exist_ok=True)
             idx_d.mkdir(parents=True, exist_ok=True)
             entries: dict[str, dict[str, Any]] = {}
+            src_out_refs: dict[str, str] = {}
             for oname, ent in sorted(omap.items()):
                 oref = ent.get("artifact_ref") if isinstance(ent, Mapping) else None
                 if not oref:
@@ -1686,6 +1703,7 @@ class ResearchSession:
                     shutil.copy2(self.artifacts.blob_path(art.ref, run_id=self.run_id), tmp_p)
                     os.replace(tmp_p, dst_p)
                 entries[str(oname)] = {"sha256": art.sha256, "bytes": art.bytes, "media_type": art.media_type, "object_type": art.object_type}
+                src_out_refs[str(oname)] = str(oref)
             meta = {
                 "schema": "gx.global_cache_entry/1",
                 "science_key": str(row["science_key"]),
@@ -1694,8 +1712,10 @@ class ResearchSession:
                 "env_python": adm.get("env_python"),
                 "argv_template": list(adm.get("argv_template") or ()),
                 "effective_seeds": adm.get("effective_seeds"),
+                "source_db": str(self.store.path.resolve()),
                 "source_run": self.run_id,
                 "source_job": job_id,
+                "source_output_refs": src_out_refs,
                 "outputs": entries,
             }
             idx_p = idx_d / f"{row['science_key']}.json"
@@ -1757,16 +1777,24 @@ class ResearchSession:
                 continue
         return launched
 
+    def _mcp_wait_slice(self) -> float:
+        try:
+            v = float(os.environ.get("GX_MCP_WAIT_SLICE_SECONDS") or MCP_SAFE_WAIT_SLICE_SECONDS)
+            return max(1.0, min(MCP_SAFE_WAIT_SLICE_SECONDS, v))
+        except Exception:
+            return MCP_SAFE_WAIT_SLICE_SECONDS
+
     def _wait_for_targets(
         self,
         *,
         job_ids: Sequence[str],
         seat_ids: Sequence[str],
         mode: str = "any",
-        timeout_seconds: float = 300.0,
+        timeout_seconds: float = 120.0,
     ) -> dict[str, Any]:
-        """Zero-token-burn selective barrier waking on job completion, background subagent completion, or PI steer."""
-        deadline = time.monotonic() + max(1.0, min(1800.0, float(timeout_seconds)))
+        """Zero-token-burn selective barrier with MCP-safe <=150s slicing (never kills or limits background jobs)."""
+        slice_cap = self._mcp_wait_slice()
+        deadline = time.monotonic() + max(1.0, min(slice_cap, float(timeout_seconds)))
         term_states = {"SUCCEEDED", "FAILED", "CANCELLED", "OUTCOME_UNKNOWN"}
         start_pi_eid = int(
             (self.store.conn.execute("SELECT COALESCE(MAX(event_id), 0) AS mx FROM events WHERE run_id=?", (self.run_id,)).fetchone() or {"mx": 0})["mx"]
@@ -1781,7 +1809,7 @@ class ResearchSession:
                 ).fetchall()
             ]
         sleep_s = 0.25
-        woke = "timeout"
+        woke = "still_running"
         while True:
             self._reconcile_and_pump()
             self._sync_seats()
@@ -1792,11 +1820,17 @@ class ResearchSession:
             s_done = {}
             for sid in slist:
                 min_eid = int((self._seats.get(sid) or {}).get("opened_event_id") or 0)
-                sr = self.store.conn.execute(
-                    "SELECT payload_json FROM events WHERE run_id=? AND kind='subagent.completed' AND subject_id=? AND event_id>? ORDER BY event_id DESC LIMIT 1",
+                s_rows = self.store.conn.execute(
+                    "SELECT payload_json FROM events WHERE run_id=? AND kind='subagent.completed' AND subject_id=? AND event_id>? ORDER BY event_id DESC LIMIT 10",
                     (self.run_id, sid, min_eid),
-                ).fetchone()
-                s_done[sid] = strict_json_loads(sr["payload_json"], require_object=True) if sr else None
+                ).fetchall()
+                matched_s = None
+                for sr in s_rows:
+                    sp = strict_json_loads(sr["payload_json"], require_object=True)
+                    if sp.get("opened_event_id") is None or min_eid <= 0 or int(sp["opened_event_id"]) == min_eid:
+                        matched_s = sp
+                        break
+                s_done[sid] = matched_s
             pi_msgs = [
                 ev["payload"] for ev in scan_all_events(self.store, self.run_id, after_event_id=start_pi_eid)
                 if ev["kind"] == "message.sent" and str(ev["payload"].get("from") or "").lower() == "pi"
@@ -1826,6 +1860,98 @@ class ResearchSession:
             seats_out[sid] = {"completed": s_done.get(sid) is not None, "completion": s_done.get(sid), "messages": msgs[-5:]}
         return {"kind": "wait", "mode": mode, "woke_reason": woke, "jobs": jobs_out, "seats": seats_out, "pi_messages": pi_msgs}
 
+    def _verify_external_ancestors_live(
+        self,
+        all_evs: Sequence[Mapping[str, Any]],
+        check_edges: Sequence[Mapping[str, Any]],
+        d_par: Mapping[tuple[str, str], Sequence[Mapping[str, Any]]],
+        *,
+        _visited: set[tuple[str, str, str]] | None = None,
+    ) -> bool:
+        """Recursively verify any transitive external global-cache ancestors reachable from check_edges."""
+        ext_imports: dict[tuple[str, str], Mapping[str, Any]] = {}
+        for ev in all_evs:
+            if ev["kind"] == "job.reused" and ev["payload"].get("reused_from_global_cache") and ev["payload"].get("ref"):
+                ext_imports[(str(ev["run_id"]), str(ev["payload"]["ref"]))] = ev["payload"]
+        if not ext_imports:
+            return True
+        q_anc = [(str(e["origin_run"]), str(e["ref"])) for e in check_edges if e.get("origin_run") and e.get("ref")]
+        vis_anc: set[tuple[str, str]] = set()
+        while q_anc:
+            cur = q_anc.pop(0)
+            if cur in vis_anc:
+                continue
+            vis_anc.add(cur)
+            imp = ext_imports.get(cur)
+            if imp is not None:
+                anc_meta = imp.get("origin_meta")
+                if not isinstance(anc_meta, Mapping) or not self._verify_global_cache_origin_live(anc_meta, _visited=_visited):
+                    return False
+            for par in d_par.get(cur, ()):
+                if par.get("origin_run") and par.get("ref"):
+                    q_anc.append((str(par["origin_run"]), str(par["ref"])))
+        return True
+
+    def _verify_global_cache_origin_live(self, meta: Mapping[str, Any], *, _visited: set[tuple[str, str, str]] | None = None) -> bool:
+        """Fail-closed cross-project R15 retraction check (verifies actual completion outputs, hashes & transitive external ancestry)."""
+        src_db_raw, src_run, src_job = meta.get("source_db"), str(meta.get("source_run") or ""), str(meta.get("source_job") or "")
+        want_skey = str(meta.get("science_key") or "")
+        outs_meta = meta.get("outputs") if isinstance(meta.get("outputs"), Mapping) else None
+        if not src_db_raw or not src_run or not src_job or not want_skey or not outs_meta:
+            return False
+        src_db = Path(str(src_db_raw))
+        if not src_db.is_file() or not (src_db.parent / "objects" / "blobs").is_dir():
+            return False
+        visit_key = (str(src_db.resolve()), src_run, src_job)
+        seen = set(_visited or ())
+        if visit_key in seen:
+            return True
+        seen.add(visit_key)
+        ro_conn: sqlite3.Connection | None = None
+        try:
+            ro_conn = sqlite3.connect(f"file:{src_db}?mode=ro", uri=True, timeout=5.0)
+            ro_conn.row_factory = sqlite3.Row
+            src_store = Store(src_db, ro_conn)
+            jrow = ro_conn.execute(
+                "SELECT status, science_key, admission_ref, completion_ref FROM jobs WHERE run_id=? AND job_id=?",
+                (src_run, src_job),
+            ).fetchone()
+            if not jrow or str(jrow["status"]) != "SUCCEEDED" or str(jrow["science_key"] or "") != want_skey or not jrow["admission_ref"] or not jrow["completion_ref"]:
+                return False
+            src_arts = ArtifactStore(src_store, src_db.parent / "objects")
+            src_adm = src_arts.read_json(str(jrow["admission_ref"]), run_id=src_run)
+            src_comp = src_arts.read_json(str(jrow["completion_ref"]), run_id=src_run)
+            if not isinstance(src_comp, Mapping) or src_comp.get("status") != "SUCCEEDED":
+                return False
+            comp_outs = src_comp.get("outputs") if isinstance(src_comp.get("outputs"), Mapping) else {}
+            if set(comp_outs.keys()) != set(outs_meta.keys()):
+                return False
+            actual_out_refs: list[str] = []
+            for oname, om in outs_meta.items():
+                cent = comp_outs.get(oname)
+                if not isinstance(cent, Mapping) or not isinstance(om, Mapping):
+                    return False
+                oref = str(cent.get("artifact_ref") or "")
+                csha = str(cent.get("sha256") or "")
+                if not oref or not csha or csha != str(om.get("sha256") or ""):
+                    return False
+                actual_out_refs.append(oref)
+            graph = collect_provenance_graph(src_store, src_arts, [src_run])
+            brd = fold(graph["all_evs"], primary_run_id=src_run)
+            r_src, r_ref, d_par, d_row = decode_retraction_graph(brd)
+            check_edges = [
+                {"origin_run": src_run, "ref": str(inp["artifact_ref"])}
+                for inp in ((src_adm.get("inputs") or ()) if isinstance(src_adm, Mapping) else ())
+                if isinstance(inp, Mapping) and inp.get("artifact_ref")
+            ] + [{"origin_run": src_run, "ref": oref} for oref in actual_out_refs]
+            rstat, _ = resolve_retraction(check_edges, r_src, r_ref, d_par, derived_row_parents=d_row)
+            return rstat == "VALID" and self._verify_external_ancestors_live(graph["all_evs"], check_edges, d_par, _visited=seen)
+        except Exception:
+            return False
+        finally:
+            if ro_conn is not None:
+                ro_conn.close()
+
     def _try_global_cache_reuse(
         self,
         *,
@@ -1834,7 +1960,7 @@ class ResearchSession:
         in_list: Sequence[Mapping[str, Any]],
         call_op: str,
     ) -> dict[str, Any] | None:
-        """Read-through station-wide cross-project cache reuse (opt-in via GX_GLOBAL_CACHE + ops.reuse=True)."""
+        """Read-through station-wide cross-project cache reuse with fail-closed origin R15 retraction verification."""
         cdir = self._global_cache_dir()
         if cdir is None or call.verifier:
             return None
@@ -1853,17 +1979,21 @@ class ResearchSession:
             or meta.get("effective_seeds") != call.effective_seeds
         ):
             return None
-        # Never bypass local retraction/eligibility by falling back to global cache for a job already in this workspace DB!
-        src_run = meta.get("source_run")
-        src_job = meta.get("source_job")
+        src_run, src_job = meta.get("source_run"), meta.get("source_job")
         if src_run and src_job and self.store.conn.execute(
             "SELECT 1 FROM jobs WHERE run_id=? AND job_id=? LIMIT 1", (str(src_run), str(src_job))
         ).fetchone() is not None:
             return None
+        if not self._verify_global_cache_origin_live(meta):
+            return None
         outs_meta = meta.get("outputs")
         if not isinstance(outs_meta, Mapping) or not outs_meta:
             return None
-        prepared: list[tuple[str, dict[str, Any], Any]] = []
+        origin_meta = {
+            "source_db": meta.get("source_db"), "source_run": src_run, "source_job": src_job,
+            "science_key": meta.get("science_key"), "outputs": dict(outs_meta),
+        }
+        items_to_commit = []
         for oname, om in sorted(outs_meta.items()):
             if not isinstance(om, Mapping) or not om.get("sha256"):
                 return None
@@ -1873,59 +2003,29 @@ class ResearchSession:
             raw = bp.read_bytes()
             if hashlib.sha256(raw).hexdigest() != str(om["sha256"]):
                 return None
-            prepared.append((str(oname), dict(om), self.artifacts.prepare_bytes(raw)))
+            items_to_commit.append((
+                str(oname), str(om.get("media_type") or "application/octet-stream"),
+                str(om.get("object_type") or "gx.cached_output/1"),
+                f"reused:global_cache:{call.science_key[:16]}:{oname}",
+                self.artifacts.prepare_bytes(raw), None,
+                {"reused_from_global_cache": True, "source_run": src_run, "origin_meta": origin_meta},
+            ))
         cur_parents = [{"origin_run": self.run_id, "role": e.get("role"), "ref": str(e["ref"])} for e in in_list if e.get("ref")]
+        local_heads: dict[str, int] | None = None
         if cur_parents:
             graph = collect_provenance_graph(self.store, self.artifacts, [self.run_id])
+            local_heads = graph["run_heads"]
             brd = fold(graph["all_evs"], primary_run_id=self.run_id)
             r_src, r_ref, d_par, d_row = decode_retraction_graph(brd)
             rstat, _ = resolve_retraction(cur_parents, r_src, r_ref, d_par, derived_row_parents=d_row)
             if rstat != "VALID":
                 return None
-        req_sha = self._reuse_request_sha(call, in_list)
-        new_outputs: dict[str, str] = {}
-        with self.store.tx():
-            if self.store.conn.execute("SELECT 1 FROM jobs WHERE run_id=? AND op_id=? LIMIT 1", (self.run_id, call_op)).fetchone() is not None:
-                return None
-            is_new, existing_res = self.store.begin_idempotent(self.run_id, call_op, req_sha)
-            if not is_new and existing_res is not None:
-                return existing_res
-            for oname, om, prep in prepared:
-                new_art = self.artifacts.register_prepared(
-                    self.run_id, prep, media_type=str(om.get("media_type") or "application/octet-stream"),
-                    object_type=str(om.get("object_type") or "gx.cached_output/1"),
-                    origin_ref=f"reused:global_cache:{call.science_key[:16]}:{oname}",
-                )
-                new_outputs[oname] = new_art.ref
-                if cur_parents:
-                    self.store.append(
-                        self.run_id, "source.derived", "engine",
-                        {"origin_run": self.run_id, "ref": new_art.ref, "parent_edges": cur_parents},
-                        subject_id=new_art.ref,
-                    )
-                self.store.append(
-                    self.run_id, "job.reused", "engine",
-                    {
-                        "capability_version": call.capability_version, "science_key": call.science_key,
-                        "reused_from_global_cache": True, "source_run": meta.get("source_run"),
-                        "output_name": oname, "ref": new_art.ref,
-                    },
-                    subject_id=new_art.ref,
-                )
-            out_res = {
-                "kind": "job",
-                "method": spec.method_id,
-                "job_id": None,
-                "op_id": call_op,
-                "status": "SUCCEEDED",
-                "reused": True,
-                "reused_from_global_cache": True,
-                "science_key": call.science_key,
-                "env_python": call.env_python,
-                "outputs": new_outputs,
-            }
-            self.store.complete_idempotent(self.run_id, call_op, out_res)
-        return out_res
+        res_g, _ = self._commit_reused_outputs(
+            spec=spec, call=call, in_list=in_list, call_op=call_op, req_sha=self._reuse_request_sha(call, in_list),
+            items=items_to_commit, extra_res={"reused_from_global_cache": True},
+            run_heads=local_heads, pre_commit_check=lambda: self._verify_global_cache_origin_live(meta),
+        )
+        return res_g
 
     # ------------------------------------------------------------ 4. gx_run
     def gx_run(
@@ -1954,7 +2054,7 @@ class ResearchSession:
                 job_ids=list(p_dict.get("job_ids") or ([p_dict["job_id"]] if p_dict.get("job_id") else ())),
                 seat_ids=list(p_dict.get("seat_ids") or ([p_dict["seat_id"]] if p_dict.get("seat_id") else ())),
                 mode=str(p_dict.get("mode") or "any").strip().lower(),
-                timeout_seconds=float(p_dict.get("timeout_seconds") or 300.0),
+                timeout_seconds=float(p_dict.get("timeout_seconds") or 120.0),
             )
         if method in ("cancel", "cancel_job"):
             jid = str(p_dict.get("job_id") or ops_dict.get("job_id") or op_id or "").strip()
@@ -1971,20 +2071,6 @@ class ResearchSession:
                 "kind": "cancel", "job_id": jid, "status": done["status"],
                 "completion_ref": done.get("completion_ref"), "reason": reason,
             }
-        # 0b. Optional parallel branch expansion (`ops.variants = [{label, params, ops}, ...]`)
-        if isinstance(ops_dict.get("variants"), Sequence) and not isinstance(ops_dict.get("variants"), (str, bytes)):
-            vlist = list(ops_dict.pop("variants"))
-            branches = []
-            for idx_v, vspec in enumerate(vlist):
-                if not isinstance(vspec, Mapping):
-                    raise SchemaInvalid("each ops.variants entry must be an object")
-                lbl = str(vspec.get("label") or f"v{idx_v + 1}")
-                vp = {**p_dict, **(vspec.get("params") if isinstance(vspec.get("params"), Mapping) else {})}
-                vo = {**ops_dict, **(vspec.get("ops") if isinstance(vspec.get("ops"), Mapping) else {})}
-                vop = f"{op_id}:{lbl}" if op_id else None
-                bres = self.gx_run(method, inputs=inputs, params=vp, ops=vo or None, op_id=vop, wait=False, seat_id=seat_id, issue=issue)
-                branches.append({"label": lbl, **bres})
-            return {"kind": "variants", "method": method, "branches": branches}
 
         # 1. Built-in post_filter (deterministic, auto-logged as filter.applied + post_hoc shift check)
         if method in ("post_filter", "post_filter@builtin"):
@@ -2223,11 +2309,16 @@ class ResearchSession:
         if (job.get("exec") or {}).get("cpu_cores"):
             out["cpu_cores"] = list(job["exec"]["cpu_cores"])
         if wait:
-            done = self.engine.wait(job["job_id"], timeout_seconds=float(call.resolved.wall_seconds or 60) + 15.0)
+            wait_cap = min(float(call.resolved.wall_seconds or 60) + 15.0, self._mcp_wait_slice())
+            done = self.engine.wait(job["job_id"], timeout_seconds=wait_cap)
             self._publish_job_cache_from_db(job["job_id"])
             self._reconcile_and_pump()
             out.update(self.format_job_summary(job["job_id"], materialize=True))
             out["method"] = spec.method_id
+            if out["status"] not in ("SUCCEEDED", "FAILED", "CANCELLED", "OUTCOME_UNKNOWN"):
+                out["still_running"] = True
+                out["hint"] = f"Job continues in background (MCP wait slice {int(wait_cap)}s); call gx_run('wait', params={{'job_ids': ['{job['job_id']}']}}) or gx_find(ref='{job['job_id']}')."
+                return out
             jdir = Path((done.get("exec") or {}).get("job_dir") or "")
             if jdir.is_dir():
                 for lf, key in (("stdout.log", "stdout_tail"), ("stderr.log", "stderr_tail")):

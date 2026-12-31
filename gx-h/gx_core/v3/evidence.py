@@ -364,6 +364,7 @@ def fold(
     terminal_jobs: dict[str, dict[str, Any]] = {}
     sealed_milestones: list[dict[str, Any]] = []
     board_notes: list[dict[str, Any]] = []
+    subagents: dict[str, dict[str, Any]] = {}
     last_msg_by_ctx: dict[tuple[str, str, str], dict[str, Any]] = {}
     last_hyp_by_ctx: dict[tuple[str, str, str], dict[str, Any]] = {}
 
@@ -419,14 +420,38 @@ def fold(
         elif kind == "message.sent":
             ctx = (rid, str(ev.get("actor") or ""), str(p.get("issue") or "default"))
             last_msg_by_ctx[ctx] = {"event_id": eid, "text": str(p.get("text") or ""), "refs": list(p.get("refs") or ())}
-            if str(p.get("to") or "").lower() == "board":
+            sender = str(p.get("from") or ev.get("actor") or "")
+            dest = str(p.get("to") or "").lower()
+            if dest == "board":
                 board_notes.append({
-                    "event_id": eid,
-                    "from": str(p.get("from") or ev.get("actor") or ""),
-                    "issue": str(p.get("issue") or "default"),
-                    "text": str(p.get("text") or "")[:400],
-                    "refs": list(p.get("refs") or ()),
+                    "event_id": eid, "from": sender, "issue": str(p.get("issue") or "default"),
+                    "text": str(p.get("text") or "")[:400], "refs": list(p.get("refs") or ()),
                 })
+            if sender and sender.lower() not in ("lead", "pi", "host", "engine") and dest in ("lead", "all", "board"):
+                srec = subagents.setdefault(sender, {"seat_id": sender, "blind": False, "status": "ACTIVE", "opened_event_id": 0, "replies": []})
+                srec["replies"].append({"event_id": eid, "to": dest, "text": str(p.get("text") or "")[:1200], "refs": list(p.get("refs") or ())})
+        elif kind in ("subagent.spawned", "module.opened"):
+            sid = str(p.get("seat_id") or p.get("module_id") or ev.get("subject_id") or "")
+            if sid:
+                prev_blind = bool(subagents.get(sid, {}).get("blind"))
+                subagents[sid] = {
+                    "seat_id": sid, "blind": bool(p.get("blind") or prev_blind), "status": "RUNNING",
+                    "question": str(p.get("question") or "")[:300], "opened_event_id": eid, "replies": [],
+                }
+        elif kind == "subagent.completed":
+            sid = str(p.get("seat_id") or ev.get("subject_id") or "")
+            if sid:
+                srec = subagents.setdefault(sid, {"seat_id": sid, "opened_event_id": 0, "replies": []})
+                cur_open = int(srec.get("opened_event_id") or 0)
+                p_open = p.get("opened_event_id")
+                gen_ok = (int(p_open) == cur_open) if (p_open is not None and cur_open > 0) else (eid > cur_open)
+                if gen_ok:
+                    srec.update({
+                        "blind": bool(p.get("blind") or srec.get("blind")),
+                        "status": "COMPLETED" if not p.get("error") and int(p.get("returncode") or 0) == 0 else "FAILED",
+                        "completed_event_id": eid, "returncode": p.get("returncode"), "error": p.get("error"),
+                        "output_tail": str(p.get("output_tail") or "")[:800],
+                    })
         elif kind == "hypothesis.noted":
             iss = _iss(str(p.get("issue") or "default"))
             hid = str(p.get("id") or f"hyp:{eid}")
@@ -692,6 +717,7 @@ def fold(
         "watermark_event_id": watermark_event_id,
         "issues": issues,
         "board_notes": board_notes[-30:],
+        "subagents": subagents,
         "prediction_divergences": hyp_divergences[:12],
         "sources": sources,
         "in_flight_jobs": in_flight_jobs,
@@ -703,114 +729,6 @@ def fold(
         "derived_row_parents": {f"{r}::{x}::{row}": v for (r, x, row), v in sorted(derived_row_parents.items())},
     }
     return {**body, "board_sha256": canonical_sha256(body)}
-
-
-def compare_prediction_tables(
-    tables: Mapping[str, Sequence[Mapping[str, Any]]],
-    *,
-    id_field: str | None = None,
-    value_field: str | None = None,
-    top_k: int = 10,
-) -> dict[str, Any]:
-    """Compare 2+ prediction tables on aligned sample IDs and return top-K highest-divergence discriminating samples."""
-    from .catalog import domain_compare_columns
-
-    labels = sorted(tables.keys())
-    if len(labels) < 2:
-        raise SchemaInvalid("compare requires at least 2 prediction tables")
-    sample_rows = next((list(v) for v in tables.values() if v), [])
-    if not sample_rows:
-        return {"labels": labels, "n_shared": 0, "top_divergent": []}
-    cols = list(sample_rows[0].keys())
-    idf = id_field or next((c for c in ("id", "sample_id", "target_id", "variant_id", "name") if c in cols), cols[0])
-    dom_units = domain_compare_columns()
-    pref_order = list(dom_units.keys()) + ["pred", "prediction", "y_pred", "value", "score"]
-
-    def _resolve_col(rows: Sequence[Mapping[str, Any]]) -> tuple[str | None, str | None]:
-        if not rows:
-            return None, None
-        tcols = list(rows[0].keys())
-        if value_field:
-            return (value_field if value_field in tcols else None), dom_units.get(value_field)
-        for c in pref_order:
-            if c in tcols:
-                return c, dom_units.get(c)
-        for c in tcols:
-            if c == idf:
-                continue
-            for r in rows:
-                raw_v = r.get(c)
-                if raw_v in (None, ""):
-                    continue
-                try:
-                    if math.isfinite(float(raw_v)):
-                        return c, dom_units.get(c)
-                except Exception:
-                    break
-        return None, None
-
-    by_lbl: dict[str, dict[str, float]] = {}
-    chosen_cols: dict[str, str | None] = {}
-    chosen_units: dict[str, str | None] = {}
-    for lbl in labels:
-        rows = tables[lbl]
-        vcol, unit = _resolve_col(rows)
-        chosen_cols[lbl] = vcol
-        chosen_units[lbl] = unit
-        m: dict[str, float] = {}
-        if vcol is not None:
-            for r in rows:
-                sid = str(r.get(idf) or "").strip()
-                raw_v = r.get(vcol)
-                if not sid or raw_v in (None, ""):
-                    continue
-                try:
-                    v = float(raw_v)
-                except Exception:
-                    continue
-                if math.isfinite(v):
-                    m[sid] = v
-        by_lbl[lbl] = m
-
-    shared = sorted(set.intersection(*(set(m.keys()) for m in by_lbl.values())))
-    known_units = {u for u in chosen_units.values() if u}
-    if not value_field and len(known_units) > 1:
-        return {
-            "labels": labels, "id_field": idf, "columns": chosen_cols, "units": chosen_units,
-            "n_shared": len(shared), "unit_mismatch": True,
-            "note": "Tables use incompatible units; compare same-unit models or pass an explicit normalized value_field.",
-            "n_sign_flips": 0, "mean_spread": 0.0, "top_divergent": [],
-        }
-
-    divs: list[dict[str, Any]] = []
-    raw_spreads: list[float] = []
-    sign_flips = 0
-    for sid in shared:
-        raw_vals = {lbl: by_lbl[lbl][sid] for lbl in labels}
-        vs = list(raw_vals.values())
-        sp = max(vs) - min(vs)
-        flip = (min(vs) < 0.0 < max(vs))
-        if flip:
-            sign_flips += 1
-        raw_spreads.append(sp)
-        disp_vals = {lbl: (round(v, 4) if (v == 0.0 or abs(v) >= 1e-4) else v) for lbl, v in raw_vals.items()}
-        divs.append({
-            "id": sid,
-            "spread": round(sp, 4) if (sp == 0.0 or sp >= 1e-4) else sp,
-            "_raw_spread": sp,
-            "sign_flip": flip,
-            "values": disp_vals,
-        })
-    divs.sort(key=lambda x: (-float(x["_raw_spread"]), x["id"]))
-    for d in divs:
-        d.pop("_raw_spread", None)
-    mean_sp = (sum(raw_spreads) / len(raw_spreads)) if raw_spreads else 0.0
-    return {
-        "labels": labels, "id_field": idf, "columns": chosen_cols, "units": chosen_units,
-        "n_shared": len(shared), "n_sign_flips": sign_flips,
-        "mean_spread": round(mean_sp, 4) if (mean_sp == 0.0 or mean_sp >= 1e-4) else mean_sp,
-        "top_divergent": divs[:max(1, min(50, int(top_k)))],
-    }
 
 
 def _read_json_cached(

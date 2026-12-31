@@ -62,7 +62,7 @@ GX_METHOD_SPEC = {
     "method_card": {
         "family": "physics_energy",
         "mechanism": "pyrosetta_all_atom_ddg_and_gnina_cnn_docking",
-        "applicable_domain": {"inputs": ["pdb", "mmcif", "ppi", "interface", "binding", "ddg", "epistasis", "ligand", "dock", "smiles"]},
+        "applicable_domain": {"inputs": ["pdb", "mmcif", "ppi", "interface", "binding", "ddg", "epistasis", "ligand", "dock", "docking", "gnina", "pyrosetta", "cartesian", "smiles"]},
     },
     "input_slots": {
         "structure": {"object_type": "bio.structure/1"},

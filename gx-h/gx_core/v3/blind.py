@@ -13,17 +13,45 @@ from typing import Any, Mapping, Sequence
 from ..errors import ScopeDenied
 from ..v2.artifacts import ArtifactStore
 from ..v2.store import strict_json_dumps
-from .catalog import load_site_environments
+from .catalog import resolve_default_science_python
 
 
-def _build_blind_path() -> str:
-    """Build a nobody-accessible PATH with scientific Python (numpy/scipy/gemmi/Bio) ready on turn 1."""
+def _ensure_py_shim_dir(base_dir: Path, sci_py: str) -> str | None:
+    """Create a minimal 2-symlink shim directory binding BOTH `python` and `python3` to exact `sci_py`."""
+    try:
+        sp = Path(sci_py)
+        if not sp.is_file() or not os.access(str(sp), os.X_OK):
+            return None
+        shim = base_dir / ".gx_py_shim"
+        shim.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(shim, 0o755)
+        except OSError:
+            pass
+        for nm in ("python", "python3"):
+            lnk = shim / nm
+            if lnk.is_symlink() and os.readlink(lnk) == str(sp):
+                continue
+            tmp = shim / f".{nm}.{os.getpid()}"
+            tmp.unlink(missing_ok=True)
+            os.symlink(str(sp), str(tmp))
+            os.replace(str(tmp), str(lnk))
+        return str(shim)
+    except Exception:
+        return None
+
+
+def _build_blind_path(root: Path | None = None) -> str:
+    """Build a nobody-accessible PATH binding BOTH `python` and `python3` to the unified scientific Python."""
     bins: list[str] = []
     try:
-        envs = load_site_environments()
-        cyc_py = str((envs.get("gx-cycpep-tools") or {}).get("python") or "")
-        if cyc_py:
-            cbin = Path(cyc_py).parent
+        sci_py = resolve_default_science_python()
+        if sci_py:
+            if root is not None:
+                shim = _ensure_py_shim_dir(root, sci_py)
+                if shim:
+                    bins.append(shim)
+            cbin = Path(sci_py).parent
             if cbin.is_dir() and os.access(str(cbin), os.R_OK | os.X_OK):
                 bins.append(str(cbin))
     except Exception:
@@ -169,7 +197,7 @@ class BlindSandbox:
             raise ScopeDenied(f"blind sandbox not provisioned for seat {seat_id!r}")
         uid, gid = int(info["uid"]), int(info["gid"])
         env = {
-            "PATH": _build_blind_path(),
+            "PATH": _build_blind_path(self.root),
             "HOME": info["home_dir"],
             "TMPDIR": info["tmp_dir"],
             "GX_BLIND_BUNDLE": info["bundle_dir"],

@@ -1,0 +1,23 @@
+{
+  "domain": "general",
+  "uri_shorthands": {
+    "epmc": {
+      "default": "https://www.ebi.ac.uk/europepmc/webservices/rest/search?query={id_quoted}&format=json&pageSize=15&resultType=core"
+    },
+    "pmc": {
+      "default": "https://www.ebi.ac.uk/europepmc/webservices/rest/{id_upper}/fullTextXML"
+    },
+    "openalex": {
+      "default": "https://api.openalex.org/works?search={id_quoted}&per-page=15&sort=relevance_score:desc"
+    },
+    "pubmed": {
+      "default": "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?db=pubmed&term={id_quoted}&retmax=15&retmode=json"
+    },
+    "chembl": {
+      "default": "https://www.ebi.ac.uk/chembl/api/data/molecule/search.json?q={id_quoted}&limit=15"
+    },
+    "pubchem": {
+      "default": "https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/name/{id_quoted}/property/CanonicalSMILES,IsomericSMILES,MolecularWeight,InChIKey,IUPACName/JSON"
+    }
+  }
+}

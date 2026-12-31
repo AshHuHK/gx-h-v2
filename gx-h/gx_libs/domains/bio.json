@@ -34,14 +34,6 @@
   "suffix_aliases": {
     "ase": "enzyme"
   },
-  "compare_columns": {
-    "pred_ddg_kcal": "ddg:kcal/mol",
-    "ddg_kcal": "ddg:kcal/mol",
-    "ddg": "ddg:kcal/mol",
-    "ddg_bind_reu": "ddg_bind:reu",
-    "ddg_total_reu": "ddg_total:reu",
-    "dg_separated": "dg_separated:reu"
-  },
   "request_seed_patches": [
     {
       "role": "request",

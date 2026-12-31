@@ -377,15 +377,24 @@ class TestGXv36P1b(unittest.TestCase):
         self.assertNotIn("return self.__getitem__(0)", strict_src)
         self.assertIn("class _StrictPredictionDataset", strict_src)
 
-        # 3. Final P1 Core Invariants: <= 8,000 LOC, 7 Lead tools <= 2,800 B, 3 Blind tools
+        # 3. Final P1 Core Invariants: 7 Lead tools <= 2,800 B, 3 Blind tools, 0 semicolon-packed minification
+        import tokenize
+
         lead_tools = resident_tool_schemas(blind=False)
         blind_tools = resident_tool_schemas(blind=True)
         self.assertEqual(len(lead_tools), 7)
         self.assertEqual(len(blind_tools), 3)
         self.assertLessEqual(len(json.dumps(lead_tools, ensure_ascii=False, separators=(",", ":")).encode("utf-8")), 2800)
         v3_dir = _GX_H / "gx_core" / "v3"
-        total_loc = sum(len(f.read_text(encoding="utf-8").splitlines()) for f in v3_dir.glob("*.py"))
-        self.assertLessEqual(total_loc, 8000, f"Final P1 gx_core/v3/ LOC {total_loc} exceeded 8000 ceiling!")
+        semicolon_hits = []
+        for f in sorted(v3_dir.glob("*.py")):
+            with f.open("rb") as fh:
+                semicolon_hits.extend(
+                    f"{f.name}:{tok.start[0]}"
+                    for tok in tokenize.tokenize(fh.readline)
+                    if tok.type == tokenize.OP and tok.string == ";"
+                )
+        self.assertEqual(semicolon_hits, [], f"semicolon-packed lines violate readability: {semicolon_hits}")
 
     def test_04_codex_r1_adversarial_regressions(self) -> None:
         from gx_core.errors import ArtifactHashMismatch

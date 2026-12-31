@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -13,6 +14,17 @@ import uuid
 
 from .evidence import compact_publish_receipt
 from .session import CLASH_HTTP_PROXY, CLASH_SOCKS_PROXY, ResearchSession, persist_subagent_completion
+
+
+def _parse_codex_tokens(stdout: str = "", stderr: str = "") -> int | None:
+    pat = r"(?im)^tokens used\s*\r?\n\s*([0-9,]+)\s*$"
+    for txt in (stderr, stdout):
+        if not txt:
+            continue
+        vals = re.findall(pat, txt)
+        if vals:
+            return int(vals[-1].replace(",", ""))
+    return None
 
 
 def build_codex_env(*, codex_home: Path | str | None = None, extra: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -94,7 +106,8 @@ def make_codex_child_runner(
             cwd = (work_dir or (workspace / "work")).resolve()
             prompt = (
                 f"You are delegated research subagent `{child_seat_id}` in GX v3. "
-                f"Use the `gx_v3` MCP tools to complete the delegated scientific task and report findings back to 'lead' via `gx_send(to='lead', text=..., refs=...)`.\n"
+                f"Use native shell/editing and `gx_v3` MCP tools freely to complete the delegated scientific task, "
+                f"and report findings back to 'lead' via `gx_send(to='lead', text=..., refs=...)`.\n"
                 f"Attached refs: {refs}\n\nTask:\n{question}"
             )
 
@@ -127,9 +140,11 @@ def make_codex_child_runner(
             return {"seat_id": child_seat_id, "blind": blind, "detached": True, "pid": p_bg.pid}
 
         proc = subprocess.run(cmd, input=prompt, capture_output=True, text=True, env=env, timeout=None)
+        toks = _parse_codex_tokens(proc.stdout or "", proc.stderr or "")
         return {
             "seat_id": child_seat_id, "blind": blind, "returncode": proc.returncode,
             "output_tail": (proc.stdout or "")[-4000:], "stderr_tail": (proc.stderr or "")[-1000:] if proc.returncode != 0 else "",
+            **({"tokens_used": toks} if toks is not None else {}),
         }
 
     _run_child._supports_detached_bg = True  # type: ignore[attr-defined]
@@ -144,11 +159,13 @@ def _run_detached_child_spec(spec_path: Path) -> int:
     out_tail = ""
     err_tail = ""
     err_msg: str | None = None
+    toks: int | None = None
     try:
         proc = subprocess.run(list(spec["cmd"]), input=str(spec["prompt"]), capture_output=True, text=True, env=env, timeout=None)
         rc = int(proc.returncode)
         out_tail = (proc.stdout or "")[-2000:]
         err_tail = (proc.stderr or "")[-1000:] if rc != 0 else ""
+        toks = _parse_codex_tokens(proc.stdout or "", proc.stderr or "")
     except Exception as exc:
         err_msg = f"{type(exc).__name__}: {exc}"
     persist_subagent_completion(
@@ -156,7 +173,7 @@ def _run_detached_child_spec(spec_path: Path) -> int:
         seat_id=str(spec["seat_id"]), parent=str(spec.get("parent") or "lead"),
         issue=str(spec.get("issue") or "default"), blind=bool(spec.get("blind", False)),
         rc=rc, out_tail=out_tail, err_tail=err_tail, err_msg=err_msg,
-        opened_event_id=spec.get("opened_event_id"),
+        opened_event_id=spec.get("opened_event_id"), tokens_used=toks,
     )
     if spec.get("cleanup_seat_dir"):
         shutil.rmtree(str(spec["cleanup_seat_dir"]), ignore_errors=True)

@@ -161,13 +161,15 @@ def _runner_execute(job_dir: Path) -> int:
             "job_id": spec["job_id"], "state": "RUNNING", "runner_pid": runner_pid, "runner_started": runner_started,
             "boot_id": boot_id, "tool_pid": tool_pid, "tool_started": tool_started, "pgid": tool_pid, "tool_started_at": started_iso,
         })
-        timeout_s, timed_out, cancelled, guard_abort = float(spec["timeout_seconds"]), False, False, None
+        raw_to = spec.get("timeout_seconds")
+        timeout_s = float(raw_to) if raw_to is not None else None
+        timed_out, cancelled, guard_abort = False, False, None
         max_rss = policy.get("max_group_rss_bytes")
         while os.waitid(os.P_PID, tool_pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
             if (job_dir / "cancel.req").exists():
                 cancelled = True
                 break
-            if time.monotonic() - t0 >= timeout_s:
+            if timeout_s is not None and (time.monotonic() - t0) >= timeout_s:
                 timed_out = True
                 break
             try:
@@ -431,9 +433,10 @@ class ComputeEngine:
             gpu_lim = lim.get("gpu") or {}
             if int(gpu["memory_mib"]) > int(gpu_lim["max_self_memory_mib"]):
                 raise ResourceDenied("exceeds live gpu.max_self_memory_mib", details={"rule": "gpu.max_self_memory_mib"})
-            max_wall = int(gpu_lim["max_wall_minutes"]) * 60
-            if int(resources["wall_seconds"]) > max_wall:
-                raise ResourceDenied(f"wall_seconds {resources['wall_seconds']}s exceeds live ceiling {max_wall}s", details={"rule": "gpu.max_wall_minutes"})
+            if (resources.get("guard_policy") or {}).get("enforce_time_limits", True):
+                max_wall = int(gpu_lim["max_wall_minutes"]) * 60
+                if int(resources["wall_seconds"]) > max_wall:
+                    raise ResourceDenied(f"wall_seconds {resources['wall_seconds']}s exceeds live ceiling {max_wall}s", details={"rule": "gpu.max_wall_minutes"})
         return lim
 
     def submit(
@@ -661,10 +664,11 @@ class ComputeEngine:
         # claim launch.claim INSIDE BEGIN IMMEDIATE (zero window after lease takeover or run cancel!).
         claim_token = secrets.token_hex(16)
         claimed = False
+        eff_timeout = int(res["wall_seconds"]) if (res.get("guard_policy") or {}).get("enforce_time_limits", True) else None
         try:
             _atomic_write_json(jdir / "spec.json", {
                 "job_id": job_id, "run_id": job["run_id"], "argv": argv, "cwd": admission.get("cwd") or str(jdir / "work"),
-                "launch_env": admission.get("launch_env") or {}, "timeout_seconds": int(res["wall_seconds"]),
+                "launch_env": admission.get("launch_env") or {}, "timeout_seconds": eff_timeout,
                 "guard_policy": res["guard_policy"], "gpu_uuid": gpu_slot["uuid"] if gpu_slot else None,
             })
             live_lim2 = self._check_live_policy(job["resources"])
@@ -726,7 +730,7 @@ class ComputeEngine:
             self.store.conn.execute("UPDATE jobs SET status='RUNNING', exec_json=? WHERE job_id=? AND status='SUBMITTING'", (strict_json_dumps(ex), job_id))
             self.store.append(
                 job["run_id"], "job.launched", owner,
-                {"job_id": job_id, "runner_pid": ack["runner_pid"], "timeout_seconds": int(res["wall_seconds"])}, subject_id=job_id,
+                {"job_id": job_id, "runner_pid": ack["runner_pid"], "timeout_seconds": eff_timeout}, subject_id=job_id,
             )
         return self.get_job(job_id)
 

@@ -29,7 +29,8 @@ def source_sha()->str:
 
 
 def policy_for(capability_version:str,resources:Mapping[str,Any],*,expected_gpu:Mapping[str,Any]|None=None,
-               instrument_selftest:bool=False,gpu_min_free_mib:int=4096)->dict:
+               instrument_selftest:bool=False,gpu_min_free_mib:int=4096,
+               enforce_time_limits:bool=True)->dict:
     """Use declared/tightened bounds; admission and current limits belong to JobService.
 
     A missing optional host-memory allowance is observed without an RSS abort
@@ -62,6 +63,7 @@ def policy_for(capability_version:str,resources:Mapping[str,Any],*,expected_gpu:
             'gpu_max_delta_mib':gpu['memory_mib'] if gpu else None,
             'expected_gpu':dict(expected_gpu) if expected_gpu else None,'cleanup_timeout_seconds':15.0,
             'instrument_selftest':instrument_selftest,
+            'enforce_time_limits':bool(enforce_time_limits),
             'required_env':required_env,
             'semantics':'sampled own-process-group RSS and shared-device aggregate growth/free-floor abort; no hard RAM/VRAM quota'}
 
@@ -72,8 +74,9 @@ def before_exec(parent_pid:int,policy:Mapping[str,Any])->None:
     allowed=sorted(os.sched_getaffinity(0));threads=policy['cpu_threads']
     if len(allowed)<threads:os._exit(125)
     os.sched_setaffinity(0,set(allowed[:threads]))
-    seconds=int(policy['cpu_seconds'])
-    resource.setrlimit(resource.RLIMIT_CPU,(seconds,seconds+1))
+    if policy.get('enforce_time_limits',True):
+        seconds=int(policy['cpu_seconds'])
+        resource.setrlimit(resource.RLIMIT_CPU,(seconds,seconds+1))
 
 
 def enable_subreaper()->None:

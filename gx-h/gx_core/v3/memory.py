@@ -27,8 +27,10 @@ def _verify_ref_in_db(db_p: Path, run_id: str, edges: list[dict[str, Any]], expe
     if not db_p.is_file() or not (db_p.parent / "objects" / "blobs").is_dir(): return "UNASSESSED", [f"source_db_missing:{db_p}"]
     ro: sqlite3.Connection | None = None
     try:
-        ro = sqlite3.connect(f"file:{db_p}?mode=ro", uri=True, timeout=5.0); ro.row_factory = sqlite3.Row
-        st_ro = Store(db_p, ro); ar_ro = ArtifactStore(st_ro, db_p.parent / "objects")
+        ro = sqlite3.connect(f"file:{db_p}?mode=ro", uri=True, timeout=5.0)
+        ro.row_factory = sqlite3.Row
+        st_ro = Store(db_p, ro)
+        ar_ro = ArtifactStore(st_ro, db_p.parent / "objects")
         for ref_k, want_sha in (expected_shas or {}).items():
             if (art := ar_ro.verify(ref_k, run_id=run_id)) and want_sha and art.sha256 != want_sha: return "UNASSESSED", [f"sha_mismatch:{ref_k}"]
         return resolve_validity(st_ro, ar_ro, [run_id], edges)[:2]
@@ -98,26 +100,35 @@ def _extract_aligned_pairs(
 
 
 def _compute_metric(metric: str, pairs: list[tuple[float, float]]) -> float | None:
-    m, xs, ys, n = metric.strip().lower(), [p[0] for p in pairs], [p[1] for p in pairs], len(pairs)
-    if m in ("mae", "mae_kcal"): return sum(abs(x - y) for x, y in pairs) / n
-    if m in ("rmse", "rmse_kcal"): return math.sqrt(sum((x - y) ** 2 for x, y in pairs) / n)
+    m = metric.strip().lower()
+    xs = [p[0] for p in pairs]
+    ys = [p[1] for p in pairs]
+    n = len(pairs)
+    if m in ("mae", "mae_kcal"):
+        return sum(abs(x - y) for x, y in pairs) / n
+    if m in ("rmse", "rmse_kcal"):
+        return math.sqrt(sum((x - y) ** 2 for x, y in pairs) / n)
     if m in ("pearson_r", "spearman_r", "r", "rho"):
-        if n < 2: return None
-        if m in ("spearman_r", "rho"):
-            def _rk(vs: list[float]) -> list[float]:
-                ord_i, out, i = sorted(range(n), key=lambda k: vs[k]), [0.0] * n, 0
-                while i < n:
-                    j = i
-                    while j + 1 < n and vs[ord_i[j + 1]] == vs[ord_i[i]]: j += 1
-                    for k in range(i, j + 1): out[ord_i[k]] = 0.5 * (i + j) + 1.0
-                    i = j + 1
-                return out
-            xs, ys = _rk(xs), _rk(ys)
-        mx, my = sum(xs) / n, sum(ys) / n
-        den = math.sqrt(sum((x - mx) ** 2 for x in xs) * sum((y - my) ** 2 for y in ys))
-        return (sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / den) if den > 1e-12 else 0.0
+        if n < 2:
+            return None
+        try:
+            from scipy.stats import pearsonr, spearmanr
+            if len(set(xs)) <= 1 or len(set(ys)) <= 1:
+                return 0.0
+            stat = spearmanr(xs, ys).statistic if m in ("spearman_r", "rho") else pearsonr(xs, ys).statistic
+            val = float(stat)
+            return val if math.isfinite(val) else 0.0
+        except ImportError:
+            if m in ("spearman_r", "rho"):
+                return None
+            if len(set(xs)) <= 1 or len(set(ys)) <= 1:
+                return 0.0
+            mx, my = sum(xs) / n, sum(ys) / n
+            den = math.sqrt(sum((x - mx) ** 2 for x in xs) * sum((y - my) ** 2 for y in ys))
+            return (sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / den) if den > 0.0 else 0.0
     if m == "r2":
-        my = sum(ys) / n; sst = sum((y - my) ** 2 for y in ys)
+        my = sum(ys) / n
+        sst = sum((y - my) ** 2 for y in ys)
         return (1.0 - sum((x - y) ** 2 for x, y in pairs) / sst) if sst > 1e-12 else None
     return None
 
@@ -234,15 +245,20 @@ def query_valid_calibrations(station_home: Path | str | None, *, method_id: str 
     return valid
 
 
-def _verify_promoted_smoke(code_bytes: bytes, smoke_inputs: Mapping[str, Any] | None) -> list[str]:
+def _verify_promoted_smoke(
+    code_bytes: bytes, smoke_inputs: Mapping[str, Any] | None, *, timeout_seconds: float | None = None,
+) -> list[str]:
     from .catalog import load_python_script_spec, resolve_default_science_python
     with tempfile.TemporaryDirectory(prefix="gx_prom_smoke_") as td:
         tdir, in_map = Path(td), {}
         mpy, odir = tdir / "method.py", tdir / "out"
-        mpy.write_bytes(code_bytes); odir.mkdir()
+        mpy.write_bytes(code_bytes)
+        odir.mkdir()
         for role, val in (smoke_inputs or {}).items():
             if isinstance(val, (bytes, bytearray)):
-                fp = tdir / f"in_{_safe_key(role)}"; fp.write_bytes(bytes(val)); in_map[str(role)] = str(fp)
+                fp = tdir / f"in_{_safe_key(role)}"
+                fp.write_bytes(bytes(val))
+                in_map[str(role)] = str(fp)
             else:
                 p = Path(str(val)).resolve()
                 if not p.is_file(): raise SchemaInvalid(f"promote_method smoke_inputs[{role!r}] not found: {val!r}")
@@ -273,7 +289,14 @@ def _verify_promoted_smoke(code_bytes: bytes, smoke_inputs: Mapping[str, Any] | 
                 argv.append(str(spec.parameter_defaults[pk]))
             else:
                 argv.append(tok)
-        proc = subprocess.run(argv, cwd=str(tdir), env={**os.environ, "GX_OUT_DIR": str(odir), "PYTHONDONTWRITEBYTECODE": "1"}, capture_output=True, text=True, timeout=30)
+        proc = subprocess.run(
+            argv,
+            cwd=str(tdir),
+            env={**os.environ, "GX_OUT_DIR": str(odir), "PYTHONDONTWRITEBYTECODE": "1"},
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+        )
         if proc.returncode != 0:
             raise SchemaInvalid(f"promote_method host smoke execution failed (rc={proc.returncode}): {(proc.stderr or proc.stdout)[-400:]}")
         produced = sorted(p.relative_to(odir).as_posix() for p in odir.rglob("*") if p.is_file())

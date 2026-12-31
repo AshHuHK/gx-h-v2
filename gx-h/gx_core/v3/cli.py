@@ -328,8 +328,8 @@ def _launch_codex_brain(
         f"Workspace: {wdir}\nRun ID: {rid}\n"
         f"{station_snap}\n"
         f"{extra_header}"
-        f"Use the `gx_v3` MCP server tools (`gx_find`, `gx_run`, `gx_exec`, `gx_fetch`, `gx_delegate`, `gx_send`, `gx_publish`) "
-        f"for all scientific tool execution, provenance, hypothesis tracking, blind reviews, and milestone publication.\n\n"
+        f"Optional `gx_v3` MCP tools (`gx_find`, `gx_run`, `gx_exec`, `gx_fetch`, `gx_delegate`, `gx_send`, `gx_publish`) "
+        f"are available alongside your native shell and file tools.\n\n"
         f"---\nResearch Task:\n{prompt_body}"
     )
     env = build_codex_env(codex_home=chome)

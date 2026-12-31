@@ -185,11 +185,73 @@ def preview_xlsx(path: Path, *, query: str | None = None) -> dict[str, Any]:
     q = _parse_query(query)
     start_row, end_row = _parse_range(q.get("rows") or q.get("row"), 1, 12, max_span=80)
     need_formulas = q.get("formulas", "").lower() in ("1", "true", "yes")
+    req_sheet = q.get("sheet")
+    try:
+        import openpyxl  # type: ignore
+
+        wb_val = openpyxl.load_workbook(str(path), read_only=True, data_only=True)
+        wb_frm = openpyxl.load_workbook(str(path), read_only=True, data_only=False) if need_formulas else None
+        try:
+            names = list(wb_val.sheetnames)
+            if not names:
+                return {"format": "xlsx", "sheets": [], "preview": "<empty workbook>"}
+            target_name = next((nm for nm in names if nm == req_sheet or (req_sheet and nm.lower() == req_sheet.lower())), None) if req_sheet else names[0]
+            if target_name is None:
+                return {
+                    "format": "xlsx",
+                    "error": f"sheet {req_sheet!r} not found; available sheets: {names}",
+                    "available_sheets": names,
+                    "sheets": [{"name": nm, "state": str(wb_val[nm].sheet_state or "visible")} for nm in names],
+                    "preview": f"Sheet {req_sheet!r} not found (available: {names}).",
+                }
+            sheets_info = [
+                {
+                    "name": nm,
+                    "state": str(wb_val[nm].sheet_state or "visible"),
+                    "max_row": int(wb_val[nm].max_row or 0),
+                    "max_column": int(wb_val[nm].max_column or 0),
+                }
+                for nm in names
+            ]
+            ws_val = wb_val[target_name]
+            ws_frm = wb_frm[target_name] if wb_frm is not None else None
+            selected_rows: list[dict[str, Any]] = []
+            val_iter = ws_val.iter_rows(min_row=start_row, max_row=end_row, values_only=True)
+            frm_iter = ws_frm.iter_rows(min_row=start_row, max_row=end_row, values_only=False) if ws_frm is not None else None
+            for r_offset, v_row in enumerate(val_iter):
+                r_num = start_row + r_offset
+                f_row = next(frm_iter, ()) if frm_iter is not None else ()
+                cells: dict[str, Any] = {}
+                formulas: dict[str, str] = {}
+                for c_idx, v in enumerate(v_row, start=1):
+                    col = _col_letter(c_idx)
+                    if v is not None:
+                        cells[col] = _clean_cell(v)
+                    if c_idx <= len(f_row):
+                        f_cell = f_row[c_idx - 1]
+                        if getattr(f_cell, "data_type", None) == "f" and isinstance(getattr(f_cell, "value", None), str):
+                            formulas[col] = f_cell.value if f_cell.value.startswith("=") else f"={f_cell.value}"
+                if cells or formulas:
+                    selected_rows.append({"row": r_num, "cells": cells, **({"formulas": formulas} if formulas else {})})
+            return {
+                "format": "xlsx",
+                "sheets": sheets_info,
+                "selected_sheet": target_name,
+                "row_range": [start_row, end_row],
+                "rows": selected_rows,
+                "preview": f"XLSX workbook ({len(sheets_info)} sheets); showing {target_name!r} rows {start_row}-{end_row}.",
+                "usage_hint": "Pass query='sheet=<name>;rows=1-40' (or ';formulas=true') to inspect any sheet or row slice.",
+            }
+        finally:
+            wb_val.close()
+            if wb_frm is not None:
+                wb_frm.close()
+    except ImportError:
+        pass
     with zipfile.ZipFile(str(path), "r") as zf:
         raw_sheets, shared = _read_xlsx_workbook_meta(zf)
         if not raw_sheets:
             return {"format": "xlsx", "sheets": [], "preview": "<empty workbook>"}
-        req_sheet = q.get("sheet")
         target = _select_xlsx_sheet(raw_sheets, req_sheet)
         if target is None:
             avail = [sm["name"] for sm in raw_sheets]
@@ -231,6 +293,16 @@ def _encode_png_pure(width: int, height: int, pixels: bytes, channels: int) -> b
     ctype = {1: 0, 3: 2, 4: 6}.get(channels)
     if ctype is None or width <= 0 or height <= 0 or len(pixels) < width * height * channels:
         return None
+    mode = {1: "L", 3: "RGB", 4: "RGBA"}.get(channels)
+    if mode is not None:
+        try:
+            from PIL import Image  # type: ignore
+
+            buf = io.BytesIO()
+            Image.frombytes(mode, (width, height), pixels[: width * height * channels]).save(buf, format="PNG")
+            return buf.getvalue()
+        except ImportError:
+            pass
     stride = width * channels
     chunk = lambda tag, d: struct.pack(">I", len(d)) + tag + d + struct.pack(">I", zlib.crc32(tag + d) & 0xFFFFFFFF)
     rows = b"".join(b"\x00" + pixels[y * stride : (y + 1) * stride] for y in range(height))

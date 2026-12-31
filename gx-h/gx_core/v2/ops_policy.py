@@ -310,6 +310,7 @@ def resolve_policy(
     resource_class: str | None = None,
     expected_gpu: Mapping[str, Any] | None = None,
     source_version: str = "inline",
+    enforce_time_limits: bool = True,
 ) -> ResolvedResources:
     """Resolve effective operational resources (`defaults < site < project < run < job`) once per attempt."""
     lim = dict(config.limits() if limits is None else limits)
@@ -371,12 +372,13 @@ def resolve_policy(
             raise ApprovalRequired(f"switch 'gpu_jobs' denies scope {gpu.get('scope')!r}", details={"switch": "gpu_jobs"})
         if int(gpu["memory_mib"]) > int(gpu_limits["max_self_memory_mib"]):
             raise ResourceDenied("exceeds gpu.max_self_memory_mib", details={"rule": "gpu.max_self_memory_mib"})
-        max_wall = int(gpu_limits["max_wall_minutes"]) * 60
-        if int(eff["wall_seconds"]) > max_wall:
-            raise ResourceDenied(
-                f"wall_seconds {eff['wall_seconds']}s exceeds gpu.max_wall_minutes ceiling {max_wall}s",
-                details={"rule": "gpu.max_wall_minutes", "needed_seconds": eff["wall_seconds"], "limit_seconds": max_wall},
-            )
+        if enforce_time_limits:
+            max_wall = int(gpu_limits["max_wall_minutes"]) * 60
+            if int(eff["wall_seconds"]) > max_wall:
+                raise ResourceDenied(
+                    f"wall_seconds {eff['wall_seconds']}s exceeds gpu.max_wall_minutes ceiling {max_wall}s",
+                    details={"rule": "gpu.max_wall_minutes", "needed_seconds": eff["wall_seconds"], "limit_seconds": max_wall},
+                )
 
     eff_wall, eff_mem = int(eff["wall_seconds"]), eff["memory_mib"]
     eff_res = {"cpu_threads": cpu_threads, "wall_seconds": eff_wall, "memory_mib": eff_mem, "gpu": gpu}
@@ -385,13 +387,16 @@ def resolve_policy(
         budget_amounts["gpu_jobs"] = 1
         budget_amounts["gpu_minutes"] = clean_amount(eff_wall / 60.0)
     guard_policy = resource_guard.policy_for(
-        capability_version, eff_res, expected_gpu=expected_gpu, gpu_min_free_mib=int(gpu_limits.get("min_free_mib", 4096))
+        capability_version, eff_res, expected_gpu=expected_gpu,
+        gpu_min_free_mib=int(gpu_limits.get("min_free_mib", 4096)),
+        enforce_time_limits=bool(enforce_time_limits),
     )
     resolved_core = {
         "capability_version": capability_version, "cpu_threads": cpu_threads, "wall_seconds": eff_wall,
         "memory_mib": eff_mem, "gpu": gpu, "queue_preference": eff["queue_preference"],
         "pool_preference": eff["pool_preference"], "retries": int(eff["retries"]),
         "probe_policy": eff["probe_policy"], "budget_amounts": budget_amounts,
+        **({"enforce_time_limits": False} if not enforce_time_limits else {}),
     }
     ops_sha = canonical_sha256([OPS_SCHEMA, resolved_core, chain])
     return ResolvedResources(

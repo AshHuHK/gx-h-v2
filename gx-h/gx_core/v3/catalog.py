@@ -8,7 +8,7 @@ One seamless path from discovery (`search`) to execution (`prepare_call`):
 """
 from __future__ import annotations
 
-import ast, hashlib, json, os, re, shutil, sys, uuid
+import ast, hashlib, json, math, os, re, shutil, sys, uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -613,19 +613,22 @@ class MethodSpec:
         params: Mapping[str, Any] | None, ops: Mapping[str, Any] | None, artifacts: ArtifactStore, store: Store,
         budget_ref: str, effective_seeds: Sequence[int] | None = None, host_verifier: Mapping[str, str] | None = None,
         work_dir: Path | None = None, ws_siblings: Sequence[tuple[str, str, str]] = (),
+        enforce_time_limits: bool | None = None,
     ) -> BoundCall:
         # 1. Normalize ordered NamedInputEdge[] preserving per-role seq (Bug #5 closure, zero bureaucracy!)
         role_counts: dict[str, int] = {}
         bound_edges: list[NamedInputEdge] = []
+        edge_rel_paths: list[str | None] = []
         skey_inputs: list[dict[str, Any]] = []
         for raw in edges:
             if isinstance(raw, NamedInputEdge):
-                role, ref, out_name, src_ref = raw.role, raw.ref, raw.output, raw.source_ref
+                role, ref, out_name, src_ref, raw_rel = raw.role, raw.ref, raw.output, raw.source_ref, None
             else:
                 role = str(raw["role"])
                 ref = str(raw["ref"])
                 out_name = raw.get("output")
                 src_ref = raw.get("source_ref")
+                raw_rel = str(raw["rel_path"]).strip() if raw.get("rel_path") else None
             art = artifacts.verify(ref, run_id=run_id)
             if src_ref is None and art.origin_ref:
                 if store.conn.execute("SELECT 1 FROM jobs WHERE job_id=? AND run_id=?", (art.origin_ref, run_id)).fetchone():
@@ -648,21 +651,23 @@ class MethodSpec:
             seq = role_counts.get(role, 0)
             role_counts[role] = seq + 1
             bound_edges.append(NamedInputEdge(role=role, ref=art.ref, output=out_name, seq=seq, origin="explicit", source_ref=src_ref))
+            edge_rel_paths.append(raw_rel)
             skey_inputs.append({"role": role, "seq": seq, "output": out_name, "sha256": art.sha256})
 
         # 1b. Apply manifest `default_from` input inheritance
         if self.input_defaults:
-            edges_by_role: dict[str, list[tuple[NamedInputEdge, dict[str, Any]]]] = {}
-            for be, si in zip(bound_edges, skey_inputs):
-                edges_by_role.setdefault(be.role, []).append((be, si))
+            edges_by_role: dict[str, list[tuple[NamedInputEdge, dict[str, Any], str | None]]] = {}
+            for be, si, rp in zip(bound_edges, skey_inputs, edge_rel_paths):
+                edges_by_role.setdefault(be.role, []).append((be, si, rp))
             for dst_role, src_role in self.input_defaults.items():
                 if role_counts.get(dst_role, 0) == 0 and src_role in edges_by_role:
-                    for be, si in edges_by_role[src_role]:
+                    for be, si, rp in edges_by_role[src_role]:
                         seq = role_counts.get(dst_role, 0)
                         role_counts[dst_role] = seq + 1
                         bound_edges.append(
                             NamedInputEdge(role=dst_role, ref=be.ref, output=be.output, seq=seq, origin="default_from", source_ref=be.source_ref)
                         )
+                        edge_rel_paths.append(rp)
                         skey_inputs.append({"role": dst_role, "seq": seq, "output": be.output, "sha256": si["sha256"]})
 
         # 2. Merge default parameters + caller params + bind effective_seeds into real execution seed params!
@@ -790,6 +795,22 @@ class MethodSpec:
                 if bname_counts.get(bn) == 1 and bn not in used_paths and "/" not in bn and bn not in (".", ".."):
                     used_paths.add(bn)
                     ws_files.append({"path": bn, "edge_index": idx_e, "sha256": art_e.sha256})
+                rel_e = edge_rel_paths[idx_e] if idx_e < len(edge_rel_paths) else None
+                if not rel_e and art_e.origin_ref and art_e.origin_ref.startswith("path:"):
+                    parts_o = art_e.origin_ref.split(":", 2)
+                    if len(parts_o) == 3 and "/" in parts_o[2] and not parts_o[2].startswith("/"):
+                        rel_e = parts_o[2]
+                if rel_e:
+                    norm_rel = rel_e.replace("\\", "/").lstrip("/")
+                    if (
+                        "/" in norm_rel
+                        and norm_rel not in used_paths
+                        and norm_rel != "out"
+                        and not norm_rel.startswith("out/")
+                        and ".." not in Path(norm_rel).parts
+                    ):
+                        used_paths.add(norm_rel)
+                        ws_files.append({"path": norm_rel, "edge_index": idx_e, "sha256": art_e.sha256})
             bound_edges.append(NamedInputEdge("_gx_ws_entry", sart.ref, self.entry_script.name, seq=0, origin="workspace"))
             ws_files.append({"path": self.entry_script.name, "edge_index": len(bound_edges) - 1, "sha256": sart.sha256})
             for dep_seq, (rel_p, exp_sha) in enumerate(sorted(self.local_deps.items())):
@@ -870,10 +891,22 @@ class MethodSpec:
                 raise SchemaInvalid(f"single-job multi-GPU (count={raw_g_cnt}) requires Stage 0 multi-slot upgrade; launch {raw_g_cnt} concurrent 1-GPU jobs with wait=False instead")
         if g_spec is not None:
             eff_base_resources["gpu"] = g_spec
+        raw_timeout = eff_ops.pop("timeout_seconds", None)
+        explicit_deadline = (eff_ops.get("wall_seconds") is not None) or (raw_timeout is not None)
+        if raw_timeout is not None:
+            if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)) or not (0 < float(raw_timeout) < float("inf")):
+                raise SchemaInvalid(f"ops.timeout_seconds must be a positive finite number, got {raw_timeout!r}")
+            to_int = max(1, int(math.ceil(float(raw_timeout))))
+            if "wall_seconds" in eff_ops and int(eff_ops["wall_seconds"]) != to_int:
+                raise SchemaInvalid(f"conflicting ops.wall_seconds={eff_ops['wall_seconds']} and ops.timeout_seconds={raw_timeout}")
+            eff_ops["wall_seconds"] = to_int
+            explicit_deadline = True
+        eff_enforce_time = bool(enforce_time_limits) if enforce_time_limits is not None else explicit_deadline
         ops_cfg = {"schema": "gx.ops/1", "job": [{"match": {"capabilities": [self.capability_version]}, "set": eff_ops}]} if eff_ops else None
         resolved = resolve_policy(
             self.capability_version, base_resources=eff_base_resources, ops_config=ops_cfg,
-            limits=v3_limits_provider(), package_id=self.package_id, package_version=self.package_version, package_sha=self.package_sha,
+            limits=v3_limits_provider(), package_id=self.package_id, package_version=self.package_version,
+            package_sha=self.package_sha, enforce_time_limits=eff_enforce_time,
         )
         env_lock_val = eff_env_py
         lock_extra: dict[str, Any] = {}
@@ -891,21 +924,30 @@ class MethodSpec:
                     if p.is_file(): return _fsig(p, True)
                     h, cnt, hbytes, stack, seen_d = hashlib.sha256(), 0, 0, [p], set()
                     while stack:
-                        cur = stack.pop(); rcur = str(cur.resolve())
-                        if rcur in seen_d: continue
-                        seen_d.add(rcur); cst = cur.stat()
+                        cur = stack.pop()
+                        rcur = str(cur.resolve())
+                        if rcur in seen_d:
+                            continue
+                        seen_d.add(rcur)
+                        cst = cur.stat()
                         h.update(f"D:{cur.relative_to(p).as_posix()}:{cst.st_mtime_ns}:{cst.st_ctime_ns}\n".encode("utf-8"))
-                        try: ents = sorted(os.scandir(cur), key=lambda e: e.name)
-                        except OSError: continue
+                        try:
+                            ents = sorted(os.scandir(cur), key=lambda e: e.name)
+                        except OSError:
+                            continue
                         subs: list[Path] = []
                         for e in ents:
-                            if e.is_dir(follow_symlinks=True): subs.append(Path(e.path))
+                            if e.is_dir(follow_symlinks=True):
+                                subs.append(Path(e.path))
                             elif e.is_file(follow_symlinks=True):
-                                cnt += 1; fp = Path(e.path); st = fp.stat()
+                                cnt += 1
+                                fp = Path(e.path)
+                                st = fp.stat()
                                 if cnt > 2048 or (st.st_size <= 1_048_576 and hbytes + st.st_size > 32 * 1_048_576):
                                     unverified_large_dw = True
                                     return ("d_unverified_large", cnt, h.hexdigest())
-                                if st.st_size <= 1_048_576: hbytes += st.st_size
+                                if st.st_size <= 1_048_576:
+                                    hbytes += st.st_size
                                 h.update(f"{fp.relative_to(p).as_posix()}:{_fsig(fp, True)}\n".encode("utf-8"))
                         stack.extend(reversed(subs))
                     return ("d", cnt, h.hexdigest())
@@ -1474,43 +1516,86 @@ def build_ambient_station_snapshot(
     """Purely observational <=384 B (5-line) station capability snapshot for Lead boot (0 imperatives, never in blind seats)."""
     py_exe = resolve_default_science_python()
     gpu_line = f"Station CPU-only | {py_exe}"
-    try:
-        probe_fn = getattr(gpu_allocator, "_device_probe", None)
-        devs = probe_fn(1.5) if callable(probe_fn) else (getattr(gpu_allocator, "device_probe", None).probe() if hasattr(getattr(gpu_allocator, "device_probe", None), "probe") else ())
-        if devs:
-            d0 = devs[0]
-            free_m = float(d0["free_mib"] if isinstance(d0, Mapping) else getattr(d0, "free_mib", 0))
-            dname = str(d0.get("name", "GPU") if isinstance(d0, Mapping) else getattr(d0, "name", "GPU")).replace("NVIDIA ", "")[:24]
-            gpu_line = f"Station {len(devs)}x {dname} free {int(round(free_m / 1024.0))} GiB | resident unknown | {py_exe}"
-    except Exception:
-        pass
+    if gpu_allocator is not None:
+        try:
+            probe_fn = getattr(gpu_allocator, "_device_probe", None)
+            dp_obj = getattr(gpu_allocator, "device_probe", None)
+            raw_probe = probe_fn(1.5) if callable(probe_fn) else (dp_obj.probe() if hasattr(dp_obj, "probe") else ())
+            devs: Sequence[Any] = ()
+            if isinstance(raw_probe, Mapping):
+                if raw_probe.get("ok") is False:
+                    err_s = str(raw_probe.get("error") or "probe_failed")[:36]
+                    gpu_line = f"Station GPU probe error: {err_s} | {py_exe}"
+                else:
+                    devs = list(raw_probe.get("devices") or ())
+            elif isinstance(raw_probe, (list, tuple)):
+                devs = list(raw_probe)
+            if devs:
+                d0 = devs[0]
+                if isinstance(d0, Mapping):
+                    free_raw = d0.get("memory_free_mib")
+                    if free_raw is None:
+                        free_raw = d0.get("free_mib", 0)
+                    dname_raw = d0.get("name", "GPU")
+                else:
+                    free_raw = getattr(d0, "memory_free_mib", getattr(d0, "free_mib", 0))
+                    dname_raw = getattr(d0, "name", "GPU")
+                free_m = float(free_raw or 0)
+                dname = str(dname_raw or "GPU").replace("NVIDIA ", "")[:24]
+                gpu_line = f"Station {len(devs)}x {dname} free {int(round(free_m / 1024.0))} GiB | {py_exe}"
+        except Exception as exc:
+            gpu_line = f"Station GPU probe error: {type(exc).__name__} | {py_exe}"
+
     catalog._ensure_installed()
-    gen_specs = [sp for sp, _ in catalog._dedup_methods() if sp.tier == "general"]
+    promoted_ids = set(getattr(catalog, "_promoted_ids", set()))
+    cand_specs = [sp for sp, _ in catalog._dedup_methods() if sp.tier == "general" or sp.method_id in promoted_ids]
+    cand_by_id = {sp.method_id: sp for sp in cand_specs}
     if task:
-        hits = catalog.search(query=task[:200], limit=6, compact=True, include_legacy=False)
+        hits = catalog.search(query=task[:4000], limit=6, compact=True, include_legacy=False)
         hit_ids = [str(h["id"]) for h in hits if h.get("kind") == "method"]
-        gen_by_id = {sp.method_id: sp for sp in gen_specs}
-        chosen = [gen_by_id[hid] for hid in hit_ids if hid in gen_by_id][:3]
-        for sp in gen_specs:
-            if len(chosen) >= 3:
-                break
-            if sp not in chosen:
-                chosen.append(sp)
+        chosen = [cand_by_id[hid] for hid in hit_ids if hid in cand_by_id][:3]
     else:
-        chosen = gen_specs[:3]
-    lines = [gpu_line]
-    for sp in chosen[:3]:
+        chosen = sorted(cand_specs, key=lambda sp: (0 if sp.method_id in promoted_ids else 1, sp.method_id))[:3]
+
+    sk_cnt = len(discover_optional_skills())
+    if calibrations_count == 0 and promoted_count == 0:
+        from .memory import count_station_memory
+        calibrations_count, promoted_count = count_station_memory(None)
+
+    def _fit_utf8(s: str, limit_b: int) -> str:
+        raw = s.encode("utf-8")
+        return raw[:limit_b].decode("utf-8", errors="ignore") if len(raw) > limit_b else s
+
+    def _fmt_method(sp: MethodSpec) -> str:
         g_spec = sp.resources.get("gpu") or sp.gpu_resources.get("gpu")
         g_txt = f"{int(round(int(g_spec.get('memory_mib', 0)) / 1024.0))} GiB" if isinstance(g_spec, Mapping) and g_spec.get("memory_mib") else "CPU"
         if not sp.resources.get("gpu") and sp.gpu_resources:
             g_txt = f"CUDA {g_txt} opt"
         b_txt = " | batch" if isinstance((sp.method_card or {}).get("batch"), Mapping) else ""
-        lines.append(f"{sp.method_id} ({g_txt}{b_txt}) - {sp.description[:44]}")
-    sk_cnt = len(discover_optional_skills())
-    if calibrations_count == 0 and promoted_count == 0:
-        from .memory import count_station_memory
-        calibrations_count, promoted_count = count_station_memory(None)
-    lines.append(f"gx_find(ref=...) | skills {sk_cnt} | promoted {promoted_count} | calibrations {calibrations_count}")
-    txt = "\n".join(lines[:5])
-    raw_b = txt.encode("utf-8")
-    return raw_b[:384].decode("utf-8", errors="ignore") if len(raw_b) > 384 else txt
+        return f"{sp.method_id} ({g_txt}{b_txt}) - {_fit_utf8(sp.description, 44)}"
+
+    header = _fit_utf8(gpu_line, 120)
+    mid_lines: list[str] = []
+    shown_ids: set[str] = set()
+    for sp in chosen[:3]:
+        cand_shown = shown_ids | {sp.method_id}
+        unshown_prom = sorted(promoted_ids - cand_shown)[:2]
+        prom_txt = f"promoted {promoted_count} ({','.join(unshown_prom)})" if unshown_prom else f"promoted {promoted_count}"
+        footer_cand = f"gx_find(ref=...) | skills {sk_cnt} | {prom_txt} | cal {calibrations_count}"
+        line = _fmt_method(sp)
+        trial = "\n".join([header, *mid_lines, line, footer_cand])
+        if len(trial.encode("utf-8")) <= 384:
+            mid_lines.append(line)
+            shown_ids.add(sp.method_id)
+        else:
+            rem_b = 384 - len("\n".join([header, *mid_lines, footer_cand]).encode("utf-8")) - 1
+            if rem_b >= len(sp.method_id.encode("utf-8")) + 6:
+                mid_lines.append(_fit_utf8(line, rem_b))
+                shown_ids.add(sp.method_id)
+            break
+
+    unshown_prom = sorted(promoted_ids - shown_ids)[:2]
+    prom_txt = f"promoted {promoted_count} ({','.join(unshown_prom)})" if unshown_prom else f"promoted {promoted_count}"
+    footer = f"gx_find(ref=...) | skills {sk_cnt} | {prom_txt} | cal {calibrations_count}"
+    txt = "\n".join([header, *mid_lines, footer][:5])
+    return _fit_utf8(txt, 384)

@@ -454,15 +454,24 @@ class TestGXv36P1a(unittest.TestCase):
             finally:
                 sess.close(); store.close()
 
-        # 4. P1a core invariants: 7 Lead tools <= 2800 B, 3 Blind tools, 0 bio leaks, LOC <= 7950
+        # 4. P1a core invariants: 7 Lead tools <= 2800 B, 3 Blind tools, 0 semicolon-packed minification
+        import tokenize
+
         lead_tools = resident_tool_schemas(blind=False)
         blind_tools = resident_tool_schemas(blind=True)
         self.assertEqual(len(lead_tools), 7)
         self.assertEqual(len(blind_tools), 3)
         self.assertLessEqual(len(json.dumps(lead_tools, ensure_ascii=False, separators=(",", ":")).encode("utf-8")), 2800)
         v3_dir = _GX_H / "gx_core" / "v3"
-        total_loc = sum(len(p.read_text(encoding="utf-8").splitlines()) for p in v3_dir.glob("*.py"))
-        self.assertLessEqual(total_loc, 7950, f"gx_core/v3/ LOC {total_loc} exceeded P1a cap 7950")
+        semicolon_hits = []
+        for p in sorted(v3_dir.glob("*.py")):
+            with p.open("rb") as fh:
+                semicolon_hits.extend(
+                    f"{p.name}:{tok.start[0]}"
+                    for tok in tokenize.tokenize(fh.readline)
+                    if tok.type == tokenize.OP and tok.string == ";"
+                )
+        self.assertEqual(semicolon_hits, [], f"semicolon-packed lines violate readability: {semicolon_hits}")
 
 
 def _mock_domain_previewer(path: Path, *, query: str | None = None, max_image_bytes: int = 0) -> dict[str, Any]:

@@ -71,13 +71,13 @@ def _obj(props: dict[str, Any], required: list[str] | None = None) -> dict[str, 
 
 
 RESIDENT_TOOLS: tuple[dict[str, Any], ...] = (
-    {"type": "function", "name": "gx_exec", "description": "Shell/Python（out/ 自动封存；inputs 按产物声明如 {\"a.csv\":[\"ref\"]}）", "inputSchema": _obj({"command": {"type": "string"}, "cwd": {"type": "string"}, "timeout_seconds": {"type": "number"}, "inputs": {"type": "object"}}, ["command"])},
-    {"type": "function", "name": "gx_fetch", "description": "经 Clash 代理抓取网络/文献/数据原件并封存返回 ref", "inputSchema": _obj({"url": {"type": "string"}, "output": {"type": "string"}}, ["url"])},
-    {"type": "function", "name": "gx_find", "description": "检索方法/脚本/历史；直接看本地图/PDF页(render=page:N)/表/看板", "inputSchema": _obj({"query": {"type": "string"}, "kind": {"type": "string"}, "ref": {"type": "string"}})},
-    {"type": "function", "name": "gx_run", "description": "统一运行脚本/工具/科学方法（wait/cancel 等待或取消）", "inputSchema": _obj({"method": {"type": "string"}, "inputs": {"type": "array", "items": _EDGE_SCHEMA}, "params": {"type": "object"}, "ops": {"type": "object"}, "op_id": {"type": "string"}, "wait": {"type": "boolean", "default": True}}, ["method"])},
-    {"type": "function", "name": "gx_delegate", "description": "委派子代理或模块（blind=true 物理盲审；background=true 后台并行）", "inputSchema": _obj({"question": {"type": "string"}, "kind": {"type": "string", "enum": ["module", "subagent"], "default": "subagent"}, "module_id": {"type": "string"}, "refs": {"type": "array", "items": {"type": "string"}}, "blind": {"type": "boolean", "default": False}, "background": {"type": "boolean", "default": False}}, ["question"])},
-    {"type": "function", "name": "gx_send", "description": "向席位/PI/看板发消息、记录竞争假设或登记结构化观测", "inputSchema": _obj({"to": {"type": "string"}, "text": {"type": "string"}, "refs": {"type": "array", "items": {"type": "string"}}, "relation": {"type": "string"}, "hypothesis_id": {"type": "string"}, "prediction": {"type": "object"}, "observation": {"type": "object"}}, ["to", "text"])},
-    {"type": "function", "name": "gx_publish", "description": "发布里程碑或终稿（自动附证据/反证/撤回摘要，不拦截探索分析）", "inputSchema": _obj({"report": {"type": "string"}, "refs": {"type": "array", "items": {"type": "string"}}, "final": {"type": "boolean", "default": False}, "verdict": {"type": "string", "enum": ["SUPPORTED", "REFUTED", "INCONCLUSIVE", "NEGATIVE", "EXPLORATORY"]}, "claims": {"type": "array", "items": {"type": "string"}}, "require_verified": {"type": "boolean", "default": False}}, ["report"])},
+    {"type": "function", "name": "gx_exec", "description": "Shell/Python（out/ 自动封存；inputs 声明血缘）", "inputSchema": _obj({"command": {"type": "string"}, "cwd": {"type": "string"}, "timeout_seconds": {"type": "number"}, "inputs": {"type": "object"}}, ["command"])},
+    {"type": "function", "name": "gx_fetch", "description": "经 Clash 抓取文献/数据原件并封存返回 ref", "inputSchema": _obj({"url": {"type": "string"}, "output": {"type": "string"}}, ["url"])},
+    {"type": "function", "name": "gx_find", "description": "检索方法/脚本/历史；看图/PDF页(render=page:N)/表/看板", "inputSchema": _obj({"query": {"type": "string"}, "kind": {"type": "string"}, "ref": {"type": "string"}})},
+    {"type": "function", "name": "gx_run", "description": "运行脚本/工具/方法（wait/cancel）", "inputSchema": _obj({"method": {"type": "string"}, "inputs": {"type": "array", "items": _EDGE_SCHEMA}, "params": {"type": "object"}, "ops": {"type": "object"}, "op_id": {"type": "string"}, "wait": {"type": "boolean", "default": True}}, ["method"])},
+    {"type": "function", "name": "gx_delegate", "description": "委派子代理或盲审（blind/background）", "inputSchema": _obj({"question": {"type": "string"}, "kind": {"type": "string", "enum": ["module", "subagent"], "default": "subagent"}, "module_id": {"type": "string"}, "refs": {"type": "array", "items": {"type": "string"}}, "blind": {"type": "boolean", "default": False}, "background": {"type": "boolean", "default": False}}, ["question"])},
+    {"type": "function", "name": "gx_send", "description": "发消息/记假设/记观测/撤回信源(retract_ref)", "inputSchema": _obj({"to": {"type": "string"}, "text": {"type": "string"}, "refs": {"type": "array", "items": {"type": "string"}}, "relation": {"type": "string"}, "hypothesis_id": {"type": "string"}, "prediction": {"type": "object"}, "observation": {"type": "object"}, "retract_ref": {"type": "string"}, "retract_reason": {"type": "string"}}, ["to", "text"])},
+    {"type": "function", "name": "gx_publish", "description": "发布里程碑或终稿（附证据/反证/撤回摘要）", "inputSchema": _obj({"report": {"type": "string"}, "refs": {"type": "array", "items": {"type": "string"}}, "final": {"type": "boolean", "default": False}, "verdict": {"type": "string", "enum": ["SUPPORTED", "REFUTED", "INCONCLUSIVE", "NEGATIVE", "EXPLORATORY"]}, "claims": {"type": "array", "items": {"type": "string"}}, "require_verified": {"type": "boolean", "default": False}}, ["report"])},
 )
 
 
@@ -132,7 +132,7 @@ def _default_proxy_fetch(url: str) -> tuple[bytes, str]:
 def persist_subagent_completion(
     db_path: Path | str, run_id: str, *, seat_id: str, parent: str, issue: str, blind: bool,
     rc: int | None = None, out_tail: str = "", err_tail: str = "", err_msg: str | None = None,
-    ok: bool | None = None, opened_event_id: int | None = None,
+    ok: bool | None = None, opened_event_id: int | None = None, tokens_used: int | None = None,
 ) -> int:
     """Shared durable subagent.completed + outbox writer used by thread & detached MCP child reapers."""
     eff_ok = ((err_msg is None) and (rc is None or rc == 0)) if ok is None else bool(ok)
@@ -141,6 +141,7 @@ def persist_subagent_completion(
         "status": "OK" if eff_ok else "FAILED", "returncode": rc, "output_tail": str(out_tail or "")[-2000:],
         "stderr_tail": str(err_tail or "")[-1000:], "error": err_msg,
         **({"opened_event_id": int(opened_event_id)} if opened_event_id is not None else {}),
+        **({"tokens_used": int(tokens_used)} if isinstance(tokens_used, int) and not isinstance(tokens_used, bool) else {}),
     }
     with open_store(Path(db_path)) as bg_store:
         with bg_store.tx():
@@ -254,7 +255,12 @@ class ResearchSession:
         if tool_name == "gx_delegate":
             return self.gx_delegate(str(a["question"]), kind=str(a.get("kind") or "subagent"), module_id=a.get("module_id"), refs=a.get("refs"), blind=bool(a.get("blind", False)), background=bool(a.get("background", False)), seat_id=seat_id, issue=issue)
         if tool_name == "gx_send":
-            return self.gx_send(str(a["to"]), str(a["text"]), refs=a.get("refs"), relation=a.get("relation"), hypothesis_id=a.get("hypothesis_id"), prediction=a.get("prediction"), observation=a.get("observation"), seat_id=seat_id, issue=issue, opened_event_id=opened_event_id)
+            return self.gx_send(
+                str(a["to"]), str(a["text"]), refs=a.get("refs"), relation=a.get("relation"),
+                hypothesis_id=a.get("hypothesis_id"), prediction=a.get("prediction"), observation=a.get("observation"),
+                retract_ref=a.get("retract_ref"), retract_reason=a.get("retract_reason"),
+                seat_id=seat_id, issue=issue, opened_event_id=opened_event_id,
+            )
         if tool_name == "gx_publish":
             return self.gx_publish(str(a["report"]), refs=a.get("refs"), final=bool(a.get("final", False)), verdict=a.get("verdict"), claims=a.get("claims"), require_verified=bool(a.get("require_verified", False)), seat_id=seat_id, issue=issue)
         raise SchemaInvalid(f"unknown tool: {tool_name!r}")
@@ -585,6 +591,7 @@ class ResearchSession:
         out_dir: Path, before: Mapping[str, tuple[int, int, str]],
         input_rules: Sequence[tuple[str, list[dict[str, Any]], list[str]]],
         lineage_warnings: list[str], cancelled: bool = False,
+        stdout_log_path: str | None = None, stderr_log_path: str | None = None,
     ) -> dict[str, Any]:
         sealed: list[dict[str, Any]] = []
         derived_to_log: list[tuple[str, list[dict[str, Any]]]] = []
@@ -651,26 +658,41 @@ class ResearchSession:
         if len(stdout or "") > 8000:
             out_res["stdout_truncated"] = True
             out_res["stdout_total_chars"] = len(stdout)
+            if stdout_log_path:
+                out_res["stdout_log_path"] = stdout_log_path
         if len(stderr or "") > 4000:
             out_res["stderr_truncated"] = True
+            if stderr_log_path:
+                out_res["stderr_log_path"] = stderr_log_path
         if lineage_warnings:
             out_res["lineage_warnings"] = lineage_warnings
         return out_res
 
     def _reap_exec_handle(self, h: Mapping[str, Any], *, rc: int, timed_out: bool = False, cancelled: bool = False, lock: bool = False) -> dict[str, Any]:
         for k in ("out_fh", "err_fh"):
-            try: h[k].close()
-            except Exception: pass
+            try:
+                h[k].close()
+            except Exception:
+                pass
         stdout = h["out_path"].read_text(encoding="utf-8", errors="replace") if h["out_path"].is_file() else ""
         stderr = h["err_path"].read_text(encoding="utf-8", errors="replace") if h["err_path"].is_file() else ""
-        h["out_path"].unlink(missing_ok=True)
-        h["err_path"].unlink(missing_ok=True)
+        out_log_path: str | None = None
+        err_log_path: str | None = None
+        if len(stdout) > 8000 and h["out_path"].is_file():
+            out_log_path = str(h["out_path"])
+        else:
+            h["out_path"].unlink(missing_ok=True)
+        if len(stderr) > 4000 and h["err_path"].is_file():
+            err_log_path = str(h["err_path"])
+        else:
+            h["err_path"].unlink(missing_ok=True)
         def _do() -> dict[str, Any]:
             try:
                 return self._finalize_exec_result(
                     command=h["command"], run_cwd=h["run_cwd"], seat_id=h["seat_id"], rc=rc, timed_out=timed_out, cancelled=cancelled,
                     stdout=stdout, stderr=stderr, out_dir=h["out_dir"], before=h["before"],
                     input_rules=h["input_rules"], lineage_warnings=h["lineage_warnings"],
+                    stdout_log_path=out_log_path, stderr_log_path=err_log_path,
                 )
             finally:
                 if h.get("isolated_cwd"): shutil.rmtree(str(h["isolated_cwd"]), ignore_errors=True)
@@ -816,27 +838,40 @@ class ResearchSession:
                         try:
                             pids = [int(x) for x in mf.read_text(encoding="utf-8").strip().split(":") if x.strip()]
                             for pv in pids:
-                                try: os.kill(pv, 0); has_other_active = True; break
-                                except OSError: pass
-                            if has_other_active: break
-                        except Exception: pass
+                                try:
+                                    os.kill(pv, 0)
+                                    has_other_active = True
+                                    break
+                                except OSError:
+                                    pass
+                            if has_other_active:
+                                break
+                        except Exception:
+                            pass
                         mf.unlink(missing_ok=True)
                 if has_other_active:
-                    eff_out_dir = iso_out = bg_dir / f"{exec_id}_out"; eff_out_dir.mkdir(exist_ok=True)
+                    eff_out_dir = iso_out = bg_dir / f"{exec_id}_out"
+                    eff_out_dir.mkdir(exist_ok=True)
                     env["GX_OUT_DIR"], before = str(eff_out_dir), {}
                     if run_cwd == self.work_dir or run_cwd.is_relative_to(self.work_dir):
                         rel_parts = run_cwd.relative_to(self.work_dir).parts
                         if rel_parts and rel_parts[0] == "out":
-                            eff_cwd = eff_out_dir.joinpath(*rel_parts[1:]); eff_cwd.mkdir(parents=True, exist_ok=True)
+                            eff_cwd = eff_out_dir.joinpath(*rel_parts[1:])
+                            eff_cwd.mkdir(parents=True, exist_ok=True)
                         else:
-                            iso_cwd = bg_dir / f"{exec_id}_cwd"; iso_cwd.mkdir(exist_ok=True)
+                            iso_cwd = bg_dir / f"{exec_id}_cwd"
+                            iso_cwd.mkdir(exist_ok=True)
                             cur_real, cur_iso = self.work_dir, iso_cwd
                             for idx_p, part in enumerate((*rel_parts, None)):
                                 for child_p in cur_real.iterdir():
-                                    if (idx_p == 0 and child_p.name in ("out", ".gx_exec_runs", ".gx_out_seal.lock")) or (part is not None and child_p.name == part): continue
+                                    if (idx_p == 0 and child_p.name in ("out", ".gx_exec_runs", ".gx_out_seal.lock")) or (part is not None and child_p.name == part):
+                                        continue
                                     (cur_iso / child_p.name).symlink_to(child_p)
-                                if idx_p == 0: (cur_iso / "out").symlink_to(eff_out_dir)
-                                if part is not None: cur_real, cur_iso = cur_real / part, cur_iso / part; cur_iso.mkdir(exist_ok=True)
+                                if idx_p == 0:
+                                    (cur_iso / "out").symlink_to(eff_out_dir)
+                                if part is not None:
+                                    cur_real, cur_iso = cur_real / part, cur_iso / part
+                                    cur_iso.mkdir(exist_ok=True)
                             eff_cwd, env["GX_WORK_DIR"] = cur_iso, str(iso_cwd)
                 out_p, err_p, act_p = bg_dir / f"{exec_id}.out", bg_dir / f"{exec_id}.err", bg_dir / f"{exec_id}.active"
                 out_fh, err_fh = out_p.open("wb"), err_p.open("wb")
@@ -1078,11 +1113,15 @@ class ResearchSession:
         anc_dirs = [self._run_work_dir(ar) for ar in self._ancestor_run_ids()]
         is_default_browse = (not (query or "").strip()) and (not kind_norm)
         if is_default_browse:
-            items = self.catalog.search(query=None, kind=None, limit=6, extra_work_dirs=anc_dirs, compact=True, include_legacy=False)
+            items = self._attach_inline_calibrations(
+                self.catalog.search(query=None, kind=None, limit=6, extra_work_dirs=anc_dirs, compact=True, include_legacy=False)
+            )
             cat_res: dict[str, Any] = {"kind": "catalog", "items": items, "legacy_hidden": self.catalog.legacy_count(), "hint": "Use gx_find(ref=<id>) for full card, or query='legacy=true ...' for legacy plugins."}
         else:
             use_compact = bool((query or "").strip()) and (kind_norm is None)
-            items = self.catalog.search(query=query, kind=kind_norm, limit=(8 if use_compact else 30), extra_work_dirs=anc_dirs, compact=use_compact)
+            items = self._attach_inline_calibrations(
+                self.catalog.search(query=query, kind=kind_norm, limit=(8 if use_compact else 30), extra_work_dirs=anc_dirs, compact=use_compact)
+            )
             cat_res = {"kind": "catalog", "items": items}
         if is_default_browse:
             skills_avail = [s["id"] for s in discover_optional_skills()]
@@ -1144,6 +1183,11 @@ class ResearchSession:
                 cand = Path(str(local_path)) if Path(str(local_path)).is_absolute() else (self.work_dir / str(local_path))
                 if not cand.is_file():
                     raise SchemaInvalid(f"input file not found: {local_path!r}")
+                cand_res = cand.resolve()
+                if cand_res.is_relative_to(self.work_dir):
+                    rel_cand = cand_res.relative_to(self.work_dir).as_posix()
+                    if "/" in rel_cand and not rel_cand.startswith("out/"):
+                        e.setdefault("rel_path", rel_cand)
                 data = cand.read_bytes()
                 sha, out_name = hashlib.sha256(data).hexdigest(), e.get("output") or cand.name
                 tracked_ed, track_warn = self._resolve_exec_input_edge(str(cand))
@@ -1173,6 +1217,18 @@ class ResearchSession:
                     e["ref"] = reused_ref or self.artifacts.seal(self.run_id, data, media_type=_guess_media_type(cand), object_type="gx.local_input/1", origin_ref=want_orig).ref
                     e.setdefault("output", cand.name)
                 e.pop("path", None)
+            elif e.get("ref") and not e.get("rel_path"):
+                ev_r = self.store.conn.execute(
+                    "SELECT payload_json FROM events WHERE run_id=? AND subject_id=? AND kind IN ('source.acquired','source.materialized') ORDER BY event_id DESC LIMIT 1",
+                    (self.run_id, str(e["ref"])),
+                ).fetchone()
+                if ev_r and ev_r["payload_json"]:
+                    try:
+                        rp_ev = str(strict_json_loads(ev_r["payload_json"], require_object=True).get("rel_path") or "").strip()
+                        if "/" in rp_ev and not rp_ev.startswith("out/"):
+                            e["rel_path"] = rp_ev
+                    except Exception:
+                        pass
             out.append(e)
         return out
 
@@ -1478,6 +1534,31 @@ class ResearchSession:
             out["calibrations"] = cals
         return out
 
+    def _attach_inline_calibrations(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        mdir = station_memory_dir(None)
+        if mdir is None or not (mdir / "calibration").is_dir():
+            return items
+        out: list[dict[str, Any]] = []
+        for it in items:
+            if it.get("kind") != "method" or not it.get("id"):
+                out.append(it)
+                continue
+            mid = str(it["id"])
+            sp = self.catalog.resolve_method(mid, work_dir=self.work_dir)
+            cals = query_valid_calibrations(None, method_id=mid, expected_method_sha=(str(sp.package_sha) if sp and sp.package_sha else None), limit=2)
+            if cals:
+                parts = []
+                for c in cals:
+                    sc = str(c["scope"])
+                    if len(sc) > 36:
+                        sc = sc[:33] + "..."
+                    n_txt = f"(n={c['n_samples']})" if c.get("n_samples") is not None else ""
+                    parts.append(f"{sc}:{c['metric']}={c['value']}{n_txt}")
+                out.append({**it, "cal": "; ".join(parts)[:140]})
+            else:
+                out.append(it)
+        return out
+
     def record_station_calibration(self, *, seat_id: str = "lead", **kwargs: Any) -> dict[str, Any]:
         if self._seat(seat_id)["blind"]:
             raise ScopeDenied("blind=True seat cannot access Station Memory")
@@ -1514,7 +1595,8 @@ class ResearchSession:
             return
         from .catalog import is_unverified_large_skey
         if is_unverified_large_skey(str(row["science_key"] or "")):
-            self._published_cache_jobs.add(job_id); return
+            self._published_cache_jobs.add(job_id)
+            return
         try:
             adm = self.artifacts.read_json(str(row["admission_ref"]), run_id=self.run_id)
             comp = self.artifacts.read_json(str(row["completion_ref"]), run_id=self.run_id)
@@ -1629,21 +1711,37 @@ class ResearchSession:
                 except Exception:
                     pass
         sdir = ep.parent
-        excluded_names = {ep.name, "out", "results", "__pycache__"} | set(spec.local_deps.keys())
-        cands: list[Path] = []
+        root_excluded = {ep.name, "out", "results", "work_runs", "jobs", "objects"}
+        any_depth_excluded = {"__pycache__"}
+        local_dep_rels = set(spec.local_deps.keys())
+        cands: list[tuple[str, Path]] = []
         total_bytes = 0
-        for p in sorted(sdir.iterdir(), key=lambda x: x.name):
-            if p.name.startswith(".") or p.name in excluded_names or p.is_symlink() or not p.is_file():
-                continue
-            st = p.stat()
-            if st.st_size > WS_MAX_FILE_BYTES:
-                raise SchemaInvalid(f"workspace file {p.name!r} ({st.st_size} B) exceeds {WS_MAX_FILE_BYTES} B inline snapshot cap; pass explicit inputs or a gx.dataset_manifest/1 ref")
-            total_bytes += st.st_size
-            if total_bytes > WS_MAX_TOTAL_BYTES or len(cands) + 1 > WS_MAX_ENTRIES:
-                raise SchemaInvalid(f"workspace directory exceeds bounded inline snapshot limit ({WS_MAX_ENTRIES} files / {WS_MAX_TOTAL_BYTES} B); pass explicit inputs=[...] to scope this job")
-            cands.append(p)
+
+        def _walk_ws(cur: Path, depth: int) -> None:
+            nonlocal total_bytes
+            for p in sorted(cur.iterdir(), key=lambda x: x.name):
+                if p.name.startswith(".") or p.is_symlink():
+                    continue
+                rel_p = p.relative_to(sdir).as_posix()
+                if p.name in any_depth_excluded or (depth == 0 and p.name in root_excluded) or rel_p in local_dep_rels:
+                    continue
+                if p.is_dir():
+                    if depth < 6:
+                        _walk_ws(p, depth + 1)
+                    continue
+                if not p.is_file():
+                    continue
+                st = p.stat()
+                if st.st_size > WS_MAX_FILE_BYTES:
+                    raise SchemaInvalid(f"workspace file {rel_p!r} ({st.st_size} B) exceeds {WS_MAX_FILE_BYTES} B inline snapshot cap; pass explicit inputs or a gx.dataset_manifest/1 ref")
+                total_bytes += st.st_size
+                if total_bytes > WS_MAX_TOTAL_BYTES or len(cands) + 1 > WS_MAX_ENTRIES:
+                    raise SchemaInvalid(f"workspace directory exceeds bounded inline snapshot limit ({WS_MAX_ENTRIES} files / {WS_MAX_TOTAL_BYTES} B); pass explicit inputs=[...] to scope this job")
+                cands.append((rel_p, p))
+
+        _walk_ws(sdir, 0)
         resolved: list[tuple[str, str, str]] = []
-        for p in cands:
+        for rel_p, p in cands:
             tracked_ed, track_warn = self._resolve_exec_input_edge(str(p))
             if tracked_ed is not None and tracked_ed.get("ref"):
                 art = self.artifacts.describe(self._link_if_ancestor(str(tracked_ed["ref"])), run_id=self.run_id)
@@ -1651,8 +1749,8 @@ class ResearchSession:
                 raise SchemaInvalid(track_warn)
             else:
                 from .catalog import _seal_or_reuse_internal
-                art = _seal_or_reuse_internal(self.store, self.artifacts, self.run_id, p.read_bytes(), media_type=_guess_media_type(p), object_type="gx.workspace_file/1", origin_ref=f"ws_file:{p.name}")
-            resolved.append((p.name, art.ref, art.sha256))
+                art = _seal_or_reuse_internal(self.store, self.artifacts, self.run_id, p.read_bytes(), media_type=_guess_media_type(p), object_type="gx.workspace_file/1", origin_ref=f"ws_file:{rel_p}")
+            resolved.append((rel_p, art.ref, art.sha256))
         return resolved
 
     def _attach_promoted_origin_if_needed(self, job_id: str) -> None:
@@ -1981,7 +2079,9 @@ class ResearchSession:
             lim = bst.get("limits") or {}
             return float(lim[key]) - float((bst.get("spent") or {}).get(key, 0)) - float((bst.get("reserved") or {}).get(key, 0)) if key in lim else None
 
-        caller_explicit_wall = "wall_seconds" in ops_dict
+        if "timeout_seconds" in ops_dict and ops_dict.get("timeout_seconds") is None:
+            ops_dict.pop("timeout_seconds", None)
+        caller_explicit_wall = (ops_dict.get("wall_seconds") is not None) or ("timeout_seconds" in ops_dict)
         script_implicit_wall_fit: bool | None = None
         script_fitted_wall: int | None = None
         if spec.source_mode == "script" and spec.resources.get("wall_seconds") == 300:
@@ -2021,6 +2121,7 @@ class ResearchSession:
             run_id=self.run_id, op_id=call_op, edges=in_list, params=p_dict, ops=ops_dict or None,
             artifacts=self.artifacts, store=self.store, budget_ref=self.budget_ref,
             effective_seeds=effective_seeds, work_dir=self.work_dir, ws_siblings=ws_siblings,
+            enforce_time_limits=caller_explicit_wall,
         )
 
         # Opt-in cross-run & cross-project compute reuse (strictly skipped on exploratory/mutable dataset manifests!)
@@ -2079,7 +2180,10 @@ class ResearchSession:
             **({"cpu_cores": list(job["exec"]["cpu_cores"])} if (job.get("exec") or {}).get("cpu_cores") else {}),
         }
         if wait:
-            wait_cap = min(float(call.resolved.wall_seconds or 60) + 15.0, self._mcp_wait_slice())
+            if call.resolved.guard_policy.get("enforce_time_limits", True):
+                wait_cap = min(float(call.resolved.wall_seconds or 60) + 15.0, self._mcp_wait_slice())
+            else:
+                wait_cap = self._mcp_wait_slice()
             if queued_rule:
                 self._wait_for_targets(job_ids=[job["job_id"]], seat_ids=(), mode="all", timeout_seconds=wait_cap)
                 done = self.engine.get_job(job["job_id"])
@@ -2141,11 +2245,14 @@ class ResearchSession:
             rc = cres.get("returncode") if isinstance(cres, Mapping) else None
             st_raw = str(cres.get("status") or "").lower() if isinstance(cres, Mapping) else ""
             ok = (err is None) and (rc is None or rc == 0) and st_raw not in ("codex_unavailable", "error", "failed")
+            toks_raw = cres.get("tokens_used") if isinstance(cres, Mapping) else None
+            toks = int(toks_raw) if isinstance(toks_raw, int) and not isinstance(toks_raw, bool) else None
             return {
                 "rc": rc, "ok": ok,
                 "out_tail": str(cres.get("output_tail") or cres.get("final_message") or "")[-2000:] if isinstance(cres, Mapping) else "",
                 "err_tail": str(cres.get("stderr_tail") or "")[-1000:] if isinstance(cres, Mapping) else "",
                 "err_msg": f"{type(err).__name__}: {err}" if err is not None else (None if ok else (st_raw or "failed")),
+                "tokens_used": toks,
             }
 
         res: dict[str, Any] = {"seat_id": child_id, "kind": kind, "blind": eff_blind, "event_id": eid, "refs": ref_list, "sandbox": sandbox_info}
@@ -2183,6 +2290,7 @@ class ResearchSession:
                             "status": "OK" if info_d["ok"] else "FAILED", "returncode": info_d["rc"],
                             "output_tail": info_d["out_tail"], "stderr_tail": info_d["err_tail"],
                             "error": info_d["err_msg"], "opened_event_id": eid,
+                            **({"tokens_used": info_d["tokens_used"]} if info_d.get("tokens_used") is not None else {}),
                         }, subject_id=child_id)
                 try:
                     cres = self._child_runner(child_id, question, res)
@@ -2200,15 +2308,140 @@ class ResearchSession:
                 self._bg_threads.pop(k, None)
         return list(dict.fromkeys(k.rsplit(":", 1)[0] for k in alive_keys))
 
+    def _resolve_or_seal_ref(self, item: str, *, seat_id: str) -> str:
+        """Resolve an existing artifact ref OR lazily seal a regular file inside `work_dir` (native-bash bridge)."""
+        s = str(item or "").strip()
+        if not s:
+            return s
+        arun = self._find_artifact_run(s)
+        if arun is not None:
+            return self._link_ancestor_artifact(arun, s) if arun != self.run_id else s
+        cand = Path(s) if Path(s).is_absolute() else (self.work_dir / s)
+        try:
+            cand_res = cand.resolve()
+        except Exception:
+            return s
+        if (
+            cand_res.is_file()
+            and not cand.is_symlink()
+            and cand_res.is_relative_to(self.work_dir)
+            and not cand_res.is_relative_to(self.artifacts.blobs_dir.resolve())
+        ):
+            ed, _warn = self._resolve_exec_input_edge(str(cand_res), base_dir=self.work_dir, auto_seal_local=True, seat_id=seat_id)
+            if ed is not None and ed.get("ref"):
+                return self._link_if_ancestor(str(ed["ref"]))
+        return s
+
+    def _resolve_retraction_targets(self, raw_target: str) -> list[tuple[str, str, str]]:
+        """Resolve a ref, source_id, rel_path, or unique workspace basename into (origin_run, source_id, ref) tuples."""
+        t = str(raw_target or "").strip()
+        if not t:
+            return []
+        allowed_runs = [self.run_id, *self._ancestor_run_ids()]
+        arun = self._find_artifact_run(t)
+        if arun is not None:
+            sid = f"ref:{t}"
+            for ev in reversed(scan_all_events(self.store, arun)):
+                if ev["kind"] in ("source.acquired", "source.materialized") and str((ev.get("payload") or {}).get("ref") or "") == t:
+                    sid = str(ev["payload"].get("source_id") or sid)
+                    break
+            return [(arun, sid, t)]
+
+        def _strip_dot_slash(p_str: str) -> str:
+            s_out = p_str.replace("\\", "/")
+            while s_out.startswith("./"):
+                s_out = s_out[2:]
+            return s_out
+
+        t_norm = _strip_dot_slash(t)
+        sid_matches: list[tuple[str, str, str]] = []
+        sid_seen: set[tuple[str, str]] = set()
+        path_matches: list[tuple[str, str, str]] = []
+        path_seen: set[tuple[str, str]] = set()
+        base_matches: list[tuple[str, str, str]] = []
+        base_seen: set[tuple[str, str]] = set()
+        for rid in allowed_runs:
+            cur_sid: list[tuple[str, str, str]] = []
+            cur_path: list[tuple[str, str, str]] = []
+            for ev in scan_all_events(self.store, rid):
+                if ev["kind"] not in ("source.acquired", "source.materialized"):
+                    continue
+                p = ev.get("payload") or {}
+                eref = str(p.get("ref") or "")
+                if not eref:
+                    continue
+                esid = str(p.get("source_id") or f"ref:{eref}")
+                erel = _strip_dot_slash(str(p.get("rel_path") or ""))
+                epath = str(p.get("path") or "")
+                orun = str(p.get("origin_run") or rid)
+                key = (orun, eref)
+                if esid == t:
+                    if key not in sid_seen:
+                        sid_seen.add(key)
+                        cur_sid.append((orun, esid, eref))
+                elif (erel and erel == t_norm) or (epath and epath == t):
+                    if key not in path_seen:
+                        path_seen.add(key)
+                        cur_path.append((orun, esid, eref))
+                elif "/" not in t_norm and ((erel and Path(erel).name == t_norm) or (epath and Path(epath).name == t_norm)):
+                    if key not in base_seen:
+                        base_seen.add(key)
+                        base_matches.append((orun, esid, eref))
+            if cur_sid:
+                sid_matches.extend(cur_sid)
+                break
+            if cur_path and not path_matches:
+                path_matches.extend(cur_path)
+        if sid_matches:
+            return sid_matches
+        if path_matches:
+            return path_matches
+        if len(base_matches) == 1:
+            return base_matches
+        if len(base_matches) > 1:
+            raise SchemaInvalid(
+                f"ambiguous retract_ref {t!r} matches {len(base_matches)} distinct sources; pass explicit artifact ref or relative path"
+            )
+
+        ed, _warn = self._resolve_exec_input_edge(t, base_dir=self.work_dir, auto_seal_local=False)
+        if ed is not None and ed.get("ref"):
+            orun = str(ed.get("origin_run") or self.run_id)
+            return [(orun, str(ed.get("source_id") or f"path:{t_norm}"), str(ed["ref"]))]
+
+        orig_matches: list[tuple[str, str, str]] = []
+        orig_seen: set[tuple[str, str]] = set()
+        for rid in allowed_runs:
+            rows = self.store.conn.execute(
+                "SELECT ref, origin_ref FROM artifacts WHERE run_id=? AND origin_ref IS NOT NULL",
+                (rid,),
+            ).fetchall()
+            for r in rows:
+                oref = str(r["origin_ref"] or "")
+                if oref.endswith(f":{t_norm}") or ("/" not in t_norm and oref.endswith(f"/{t_norm}")):
+                    key = (rid, str(r["ref"]))
+                    if key not in orig_seen:
+                        orig_seen.add(key)
+                        orig_matches.append((rid, oref, str(r["ref"])))
+            if orig_matches:
+                break
+        if len(orig_matches) > 1:
+            raise SchemaInvalid(
+                f"ambiguous retract_ref {t!r} matches {len(orig_matches)} artifacts; pass explicit artifact ref or relative path"
+            )
+        return orig_matches
+
     # ------------------------------------------------------------ 6. gx_send
     def gx_send(
         self, to: str, text: str, *, refs: Sequence[str] | None = None, relation: str | None = None,
         hypothesis_id: str | None = None, prediction: Mapping[str, Any] | None = None,
-        observation: Mapping[str, Any] | None = None, seat_id: str = "lead", issue: str = "default",
+        observation: Mapping[str, Any] | None = None, retract_ref: str | Sequence[str] | None = None,
+        retract_reason: str | None = None, seat_id: str = "lead", issue: str = "default",
         opened_event_id: int | None = None,
     ) -> dict[str, Any]:
         seat = self._seat(seat_id)
-        ref_list = list(refs or ())
+        if seat["blind"] and retract_ref is not None:
+            raise ScopeDenied("blind=True seat cannot retract project sources")
+        ref_list = list(refs or ()) if seat["blind"] else [self._resolve_or_seal_ref(str(r), seat_id=seat_id) for r in (refs or ())]
         submissions: list[dict[str, Any]] = []
         if seat["blind"]:
             self._ensure_blind_seat(seat)
@@ -2223,12 +2456,33 @@ class ResearchSession:
                 seat_id, artifacts=self.artifacts, run_id=self.run_id, prior_submissions=prior_subs,
             )
             ref_list.extend(s["ref"] for s in submissions)
-        linked_obs_output_ref = self._link_if_ancestor(str(observation["output_ref"])) if (isinstance(observation, Mapping) and observation.get("output_ref")) else None
+        retract_targets: list[tuple[str, str, str]] = []
+        if retract_ref is not None:
+            raw_rlist = [retract_ref] if isinstance(retract_ref, str) else [str(x) for x in retract_ref]
+            for raw_r in raw_rlist:
+                if not str(raw_r).strip():
+                    continue
+                resolved_r = self._resolve_retraction_targets(str(raw_r))
+                if not resolved_r:
+                    raise SchemaInvalid(f"retract_ref not found: {raw_r!r}")
+                for tup in resolved_r:
+                    if tup not in retract_targets:
+                        retract_targets.append(tup)
+        eff_retract_reason = str(retract_reason or text or "retracted").strip() or "retracted"
+        linked_obs_output_ref = self._resolve_or_seal_ref(str(observation["output_ref"]), seat_id=seat_id) if (isinstance(observation, Mapping) and observation.get("output_ref") and not seat["blind"]) else (self._link_if_ancestor(str(observation["output_ref"])) if (isinstance(observation, Mapping) and observation.get("output_ref")) else None)
         recorded_obs_id: str | None = None
+        retracted_records: list[dict[str, Any]] = []
         eff_oeid = opened_event_id if opened_event_id is not None else seat.get("opened_event_id")
         with self.store.tx():
             msg_pay: dict[str, Any] = {"issue": issue, "from": seat_id, "to": to, "text": text, "refs": ref_list, "submissions": submissions, **({"opened_event_id": int(eff_oeid)} if seat_id != "lead" and eff_oeid else {})}
             eid = self.store.append(self.run_id, "message.sent", seat_id, msg_pay)
+            for r_orun, r_sid, r_ref in retract_targets:
+                reid = self.store.append(
+                    self.run_id, "source.retracted", seat_id,
+                    {"origin_run": r_orun, "source_id": r_sid, "ref": r_ref, "reason": eff_retract_reason},
+                    subject_id=r_ref or r_sid,
+                )
+                retracted_records.append({"event_id": reid, "origin_run": r_orun, "source_id": r_sid, "ref": r_ref, "reason": eff_retract_reason})
             if seat["blind"] and submissions:
                 b_parents = [{"origin_run": self.run_id, "role": "blind_bundle", "ref": str(r)} for r in (seat.get("allowed_refs") or ()) if r]
                 for sub in (submissions if b_parents else ()):
@@ -2268,7 +2522,11 @@ class ResearchSession:
                 recorded_obs_id = str(obs_payload.get("observation_id") or f"obs:{self.run_id}:{obs_eid}")
             if to not in ("board", seat_id):
                 self.store.enqueue_outbox(f"msg:{self.run_id}:{to}:{eid}", eid)
-        return {"event_id": eid, "to": to, "refs": ref_list, "submissions": submissions, **({"observation_id": recorded_obs_id} if recorded_obs_id is not None else {})}
+        return {
+            "event_id": eid, "to": to, "refs": ref_list, "submissions": submissions,
+            **({"observation_id": recorded_obs_id} if recorded_obs_id is not None else {}),
+            **({"retracted": retracted_records} if retracted_records else {}),
+        }
 
     # --------------------------------------------------------- 7. gx_publish
     def gx_publish(
@@ -2282,7 +2540,7 @@ class ResearchSession:
             raise ScopeDenied("blind=True seat cannot call gx_publish; send findings to lead via gx_send")
         return publish_milestone(
             self.store, self.artifacts, self.run_id, issue=issue, report=report,
-            refs=[self._link_if_ancestor(str(r)) for r in (refs or ())], actor=seat_id, final=final,
+            refs=[self._resolve_or_seal_ref(str(r), seat_id=seat_id) for r in (refs or ())], actor=seat_id, final=final,
             claim_verdict=verdict, claimed_hypothesis_ids=list(claims or ()), require_verified=require_verified,
             op_id=op_id, related_stores=related_stores, related_artifacts=related_artifacts,
         )

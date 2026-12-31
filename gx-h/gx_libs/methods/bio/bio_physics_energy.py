@@ -237,7 +237,8 @@ def _run_pyrosetta_protocol(args: argparse.Namespace) -> dict[str, Any]:
         if not any(vid.upper() == "WT" for vid, _ in variants):
             variants = [("WT", []), *variants]
 
-        # Collect union of mutated sites in pure Python (parent NEVER calls pyrosetta.init before spawn!)
+        # Collect union of mutated sites in pure Python (parent NEVER calls pyrosetta.init before fork,
+        # and Linux fork avoids multiprocessing.resource_tracker rogue-descendant leaks at exit!)
         seen_rp: set[tuple[str, int, str]] = set()
         ref_pts: list[dict[str, Any]] = []
         for _, pts in variants:
@@ -257,7 +258,7 @@ def _run_pyrosetta_protocol(args: argparse.Namespace) -> dict[str, Any]:
         ]
         n_w = min(max(1, int(args.workers)), len(tasks))
         if n_w > 1:
-            with ProcessPoolExecutor(max_workers=n_w, mp_context=multiprocessing.get_context("spawn")) as ex:
+            with ProcessPoolExecutor(max_workers=n_w, mp_context=multiprocessing.get_context("fork")) as ex:
                 rows = list(ex.map(_eval_pyrosetta_worker, tasks))
         else:
             rows = [_eval_pyrosetta_worker(t) for t in tasks]

@@ -266,5 +266,64 @@ class TestV37P18aExploration(unittest.TestCase):
         self.assertEqual(semis, [])
 
 
+    def test_05_continue_materializes_valid_ancestors_excludes_retracted_and_keeps_r15(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gx_p18a_anc_") as td:
+            root = Path(td)
+            ws = root / "ws"
+            fa, fb, fc = root / "batch_a.csv", root / "batch_b.csv", root / "wave2_c.csv"
+            fa.write_text("id,v\n1,10\n", encoding="utf-8")
+            fb.write_text("id,v\n1,20\n", encoding="utf-8")
+            fc.write_text("id,v\n1,30\n", encoding="utf-8")
+            s1, r1, _ = continue_v3_run(ws, data_files=[fa, fb])
+            try:
+                (s1.work_dir / "out" / "w1.json").write_text('{"ok": true}', encoding="utf-8")
+                # Retract batch_a before Wave 2, publish clean report on batch_b
+                s1.gx_send("board", "Retract batch_a", retract_ref="batch_a.csv", retract_reason="qc_fail")
+                p1 = s1.gx_publish("Wave 1 report body.", refs=["out/w1.json"], verdict="SUPPORTED", final=True)
+                self.assertTrue(p1["sealed"], p1)
+            finally:
+                s1.close()
+                s1.store.close()
+
+            s2, _r2, c2 = continue_v3_run(ws, from_run_id=r1, data_files=[fc])
+            try:
+                # Valid ancestor batch_b.csv & parent_report.md are immediately available locally in cwd; retracted batch_a.csv is NOT!
+                self.assertTrue((s2.work_dir / "data" / "batch_b.csv").is_file())
+                self.assertTrue((s2.work_dir / "data" / "wave2_c.csv").is_file())
+                self.assertFalse((s2.work_dir / "data" / "batch_a.csv").exists())
+                self.assertTrue((s2.work_dir / "prior_data" / "parent_report.md").is_file())
+                self.assertIn("Wave 1 report body.", (s2.work_dir / "prior_data" / "parent_report.md").read_text(encoding="utf-8"))
+                self.assertEqual(c2.get("parent_report_path"), "prior_data/parent_report.md")
+                ctx = _format_continue_context(s2, c2)
+                self.assertIn("prior_data/parent_report.md", ctx)
+
+                # Consuming materialized local data/batch_b.csv via gx_exec preserves exact ancestor R15 lineage!
+                rex = s2.gx_exec(
+                    "python3 -c 'import json; open(\"out/from_b.json\",\"w\").write(json.dumps({\"ok\":1}))'",
+                    inputs={"from_b.json": ["data/batch_b.csv"]},
+                )
+                b_out_ref = rex["sealed_outputs"][0]["ref"]
+                blk = s2.gx_publish(
+                    "Try claiming on newly retracted batch_b",
+                    refs=[b_out_ref],
+                    retractions=["batch_b.csv"],
+                    verdict="SUPPORTED",
+                )
+                self.assertFalse(blk["sealed"], blk)
+                self.assertTrue(any(b.get("code") == "cited_ref_retracted" for b in blk["blockers"]), blk)
+            finally:
+                s2.close()
+                s2.store.close()
+
+            # Resuming ACTIVE child run AFTER batch_b was retracted MUST clean up materialized data/batch_b.csv!
+            s2_res, _, _ = continue_v3_run(ws, from_run_id=r1)
+            try:
+                self.assertFalse((s2_res.work_dir / "data" / "batch_b.csv").exists())
+                self.assertTrue((s2_res.work_dir / "data" / "wave2_c.csv").is_file())
+            finally:
+                s2_res.close()
+                s2_res.store.close()
+
+
 if __name__ == "__main__":
     unittest.main()

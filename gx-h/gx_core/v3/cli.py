@@ -13,7 +13,7 @@ from ..v2.gpu_allocator import GpuAllocator
 from ..v2.store import open_store, strict_json_loads
 from .agent_loop import OpenAICompatibleLLM, ResearchAgentLoop, SYSTEM_PROMPT_LEAD
 from .catalog import V3VerifierRegistry, build_ambient_station_snapshot, v3_limits_provider
-from .evidence import fold_with_provenance, scan_all_events
+from .evidence import fold_with_provenance, resolve_validity, scan_all_events
 from .mcp_server import _find_codex_bin, build_codex_env, build_codex_exec_cmd
 from .session import ResearchSession, _guess_media_type
 
@@ -223,6 +223,103 @@ def _ensure_materialized_acquisitions(sess: ResearchSession) -> list[dict[str, A
     return _finalize_mat_records(shown)
 
 
+def _materialize_ancestor_valid_sources(sess: ResearchSession) -> str | None:
+    """Materialize non-retracted ancestor sources into child work_dir/data/ (R15-safe, cleans newly retracted files on resume)."""
+    anc_runs = sess._ancestor_run_ids()
+    if not anc_runs:
+        return None
+    rep_dst = sess.work_dir / "prior_data" / "parent_report.md"
+    try:
+        board = fold_with_provenance(sess.store, sess.artifacts, sess.run_id)
+    except Exception:
+        rep_dst.unlink(missing_ok=True)
+        return None
+    retr_refs = set(board.get("retracted_refs") or ())
+    retr_scoped_sids: set[tuple[str, str]] = set()
+    for rsid in board.get("retracted_sources") or ():
+        s_rsid = str(rsid)
+        retr_scoped_sids.add(tuple(s_rsid.split("::", 1)) if "::" in s_rsid else ("", s_rsid))  # type: ignore[arg-type]
+    for rid in [sess.run_id, *anc_runs]:
+        for ev in scan_all_events(sess.store, rid):
+            if ev["kind"] == "source.retracted":
+                p = ev.get("payload") or {}
+                orun = str(p.get("origin_run") or rid)
+                if p.get("ref"):
+                    retr_refs.add(str(p["ref"]))
+                if p.get("source_id"):
+                    retr_scoped_sids.add((orun, str(p["source_id"])))
+
+    def _is_ret(orun_v: str, sid_v: str, ref_v: str) -> bool:
+        return (ref_v in retr_refs) or (f"{orun_v}::{ref_v}" in retr_refs) or (bool(sid_v) and ((orun_v, sid_v) in retr_scoped_sids or ("", sid_v) in retr_scoped_sids))
+
+    cur_evs = scan_all_events(sess.store, sess.run_id)
+    owners_map = _reserved_rel_owners(cur_evs)
+    claimed_rels: dict[str, str] = {}
+    verified_refs: set[str] = set()
+    # Reconcile prior child materializations: remove newly retracted managed files, verify surviving ones by SHA!
+    for ev in cur_evs:
+        if ev["kind"] not in ("source.acquired", "source.materialized"):
+            continue
+        ep = ev.get("payload") or {}
+        ref, sha = str(ep.get("ref") or "").strip(), str(ep.get("sha256") or "").strip()
+        orun, sid, rel = str(ep.get("origin_run") or sess.run_id), str(ep.get("source_id") or ""), str(ep.get("rel_path") or "")
+        if not ref:
+            continue
+        dest = (sess.work_dir / rel).resolve() if rel else None
+        if ev["kind"] == "source.materialized" and _is_ret(orun, sid, ref):
+            if dest is not None and dest.is_relative_to(sess.work_dir) and _safe_file_matches_sha(dest, sha) is True:
+                dest.unlink(missing_ok=True)
+            continue
+        if dest is not None and _safe_file_matches_sha(dest, sha) is True:
+            verified_refs.add(ref)
+            if rel:
+                claimed_rels[rel] = ref
+
+    for anc_rid in reversed(anc_runs):
+        for ev in scan_all_events(sess.store, anc_rid):
+            if ev["kind"] != "source.acquired" or ev.get("actor") != "pi":
+                continue
+            ep = ev.get("payload") or {}
+            ref, sha = str(ep.get("ref") or "").strip(), str(ep.get("sha256") or "").strip()
+            orun, sid = str(ep.get("origin_run") or anc_rid), str(ep.get("source_id") or "")
+            if not ref or ref in verified_refs or _is_ret(orun, sid, ref):
+                continue
+            orig_name = str(ep.get("orig_name") or Path(str(ep.get("rel_path") or "data.bin")).name)
+            try:
+                raw = sess.artifacts.blob_path(ref, run_id=anc_rid).read_bytes()
+            except Exception:
+                continue
+            rel, dest, _err = _materialize_acquisition(
+                sess.work_dir, ref=ref, orig_name=orig_name, raw=raw, sha=sha,
+                owners_map=owners_map, claimed_rels=claimed_rels, preferred_rel=_latest_mat_rel(cur_evs, ref, ep.get("rel_path")),
+            )
+            if rel and dest:
+                verified_refs.add(ref)
+                with sess.store.tx():
+                    if not any(e["kind"] == "source.materialized" and e["payload"].get("ref") == ref and e["payload"].get("rel_path") == rel and e["payload"].get("sha256") == sha for e in cur_evs):
+                        sess.store.append(sess.run_id, "source.materialized", "pi", {"origin_run": orun, "source_id": sid or f"data:{ref}", "ref": ref, "sha256": sha, "path": str(dest), "rel_path": rel, "orig_name": orig_name}, subject_id=ref)
+                cur_evs.append({"kind": "source.materialized", "payload": {"origin_run": orun, "source_id": sid, "ref": ref, "rel_path": rel, "sha256": sha}})
+
+    # Validate parent_report_ref through full derived R15 lineage (fail closed & unlink stale report if retracted!)
+    pins = dict((sess.store.get_run(sess.run_id) or {}).get("pins") or {})
+    prep_ref = str(pins.get("parent_report_ref") or "").strip()
+    if prep_ref:
+        try:
+            rstat, _, _ = resolve_validity(sess.store, sess.artifacts, [sess.run_id], [{"origin_run": anc_runs[0], "ref": prep_ref}])
+        except Exception:
+            rstat = "UNASSESSED"
+        if rstat == "VALID":
+            try:
+                raw_rep = sess.artifacts.blob_path(prep_ref, run_id=anc_runs[0]).read_bytes()
+                _atomic_write_bytes(rep_dst, raw_rep)
+                return "prior_data/parent_report.md"
+            except Exception:
+                rep_dst.unlink(missing_ok=True)
+                return None
+    rep_dst.unlink(missing_ok=True)
+    return None
+
+
 def continue_v3_run(
     root_dir: Path, *, from_run_id: str | None = None, data_files: Sequence[str | Path] = (),
     project: str = "gx-v3-research", gpu_slots_db: Path | None = None,
@@ -304,6 +401,9 @@ def continue_v3_run(
 
     if resolved_data:
         info["ingested_data"] = _ingest_data_files(sess, resolved_data)
+    prior_rep_rel = _materialize_ancestor_valid_sources(sess)
+    if prior_rep_rel:
+        info["parent_report_path"] = prior_rep_rel
     return sess, target_rid, info
 
 
@@ -338,6 +438,14 @@ def _format_continue_context(sess: ResearchSession, cinfo: Mapping[str, Any]) ->
                     hyp_order[str(eh).strip()] = seq_i
     seen_refs: set[str] = set()
     src_entries: list[str] = []
+    # Only advertise a local cwd path when the current run's materialized file actually exists and matches SHA-256!
+    local_rel_by_ref: dict[str, str] = {}
+    for rid, ev in chain_evs:
+        if rid == sess.run_id and ev["kind"] in ("source.acquired", "source.materialized"):
+            p = ev.get("payload") or {}
+            ref_l, rel_l, sha_l = str(p.get("ref") or ""), str(p.get("rel_path") or ""), str(p.get("sha256") or "")
+            if ref_l and rel_l and _safe_file_matches_sha((sess.work_dir / rel_l).resolve(), sha_l) is True:
+                local_rel_by_ref[ref_l] = rel_l
     for rid, ev in chain_evs:
         if ev["kind"] not in ("source.acquired", "source.materialized"):
             continue
@@ -346,12 +454,19 @@ def _format_continue_context(sess: ResearchSession, cinfo: Mapping[str, Any]) ->
         if not ref or ref in seen_refs:
             continue
         seen_refs.add(ref)
-        label = str(p.get("rel_path") or p.get("orig_name") or (Path(str(p["path"])).name if p.get("path") else "") or p.get("source_id") or ref)
         orun, sid = str(p.get("origin_run") or rid), str(p.get("source_id") or "")
-        is_ret = (ref in retr_refs) or (bool(sid) and ((orun, sid) in retr_scoped_sids or ("", sid) in retr_scoped_sids))
-        src_entries.append(f"{label}->{ref}{'[RETRACTED]' if is_ret else ''}")
+        is_ret = (ref in retr_refs) or (f"{orun}::{ref}" in retr_refs) or (bool(sid) and ((orun, sid) in retr_scoped_sids or ("", sid) in retr_scoped_sids))
+        if ref in local_rel_by_ref:
+            label = local_rel_by_ref[ref]
+            tag = "[RETRACTED]" if is_ret else ""
+        else:
+            label = str(p.get("rel_path") or p.get("orig_name") or (Path(str(p["path"])).name if p.get("path") else "") or sid or ref)
+            tag = "[RETRACTED]" if is_ret else ("[not_local]" if sess._ancestor_run_ids() else "")
+        src_entries.append(f"{label}->{ref}{tag}")
     if src_entries:
-        lines.append(f"Prior/Active Sealed Sources ({len(src_entries)}): " + ", ".join(src_entries[-24:]))
+        lines.append(f"Local/Sealed Sources ({len(src_entries)}, valid files already in cwd): " + ", ".join(src_entries[-24:]))
+    if cinfo.get("parent_report_path"):
+        lines.append(f"Prior Report File: {cinfo['parent_report_path']}")
     pins = dict((sess.store.get_run(sess.run_id) or {}).get("pins") or {})
     parent_rep = pins.get("parent_report_ref") or (board["sealed_milestones"][-1].get("report_ref") if board.get("sealed_milestones") else None)
     recent_hyps = [h for h, _ in sorted(hyp_order.items(), key=lambda kv: (-kv[1], kv[0]))][:8]

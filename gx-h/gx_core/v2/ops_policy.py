@@ -384,8 +384,9 @@ def resolve_policy(
     eff_res = {"cpu_threads": cpu_threads, "wall_seconds": eff_wall, "memory_mib": eff_mem, "gpu": gpu}
     budget_amounts: dict[str, float | int] = {"job_submissions": 1, "cpu_seconds": clean_amount(cpu_threads * eff_wall)}
     if gpu is not None:
-        budget_amounts["gpu_jobs"] = 1
-        budget_amounts["gpu_minutes"] = clean_amount(eff_wall / 60.0)
+        g_cnt = max(1, int(gpu.get("count") or 1))
+        budget_amounts["gpu_jobs"] = g_cnt
+        budget_amounts["gpu_minutes"] = clean_amount((eff_wall / 60.0) * g_cnt)
     guard_policy = resource_guard.policy_for(
         capability_version, eff_res, expected_gpu=expected_gpu,
         gpu_min_free_mib=int(gpu_limits.get("min_free_mib", 4096)),

@@ -147,12 +147,14 @@ class TestV34GeneralPrimitives(unittest.TestCase):
                 self.assertEqual(call1.resolved.gpu["memory_mib"], 8192)
                 self.assertNotIn("count", call1.resolved.gpu)
 
-                with self.assertRaisesRegex(SchemaInvalid, "single-job multi-GPU"):
-                    spec.to_bound_call(
-                        run_id=rid, op_id="op2", edges=(), params={},
-                        ops={"gpu_mib": 8192, "gpu_count": 2},
-                        artifacts=sess.artifacts, store=sess.store, budget_ref=sess.budget_ref,
-                    )
+                call2 = spec.to_bound_call(
+                    run_id=rid, op_id="op2", edges=(), params={},
+                    ops={"gpu_mib": 8192, "gpu_count": 2},
+                    artifacts=sess.artifacts, store=sess.store, budget_ref=sess.budget_ref,
+                )
+                self.assertIsNotNone(call2.resolved.gpu)
+                self.assertEqual(call2.resolved.gpu["count"], 2)
+                self.assertEqual(call2.resolved.budget_amounts["gpu_jobs"], 2)
             finally:
                 sess.close()
                 sess.store.close()

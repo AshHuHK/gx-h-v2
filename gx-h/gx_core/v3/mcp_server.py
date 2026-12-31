@@ -13,7 +13,130 @@ from typing import Any, Mapping
 import uuid
 
 from .evidence import compact_publish_receipt
-from .session import CLASH_HTTP_PROXY, CLASH_SOCKS_PROXY, ResearchSession, persist_subagent_completion
+from .session import CLASH_HTTP_PROXY, CLASH_SOCKS_PROXY, ResearchSession, persist_subagent_completion, sync_steer_inbox
+
+
+def resolve_child_route(
+    req_model: str | None, req_effort: str | None, *, default_model: str, default_effort: str,
+) -> dict[str, Any]:
+    """Resolve heterogeneous child model/backend routing without adding bureaucracy or core model locks."""
+    raw_m = str(req_model or "").strip()
+    eff_effort = str(req_effort or default_effort or "high").strip() or "high"
+    routes_env = os.environ.get("GX_MODEL_ROUTES")
+    if raw_m and routes_env:
+        try:
+            rmap = json.loads(routes_env)
+            if isinstance(rmap, Mapping) and raw_m in rmap and isinstance(rmap[raw_m], Mapping):
+                cfg = dict(rmap[raw_m])
+                return {
+                    "backend": str(cfg.get("backend") or "api").strip().lower(),
+                    "model": str(cfg.get("model") or raw_m).strip(),
+                    "effort": str(req_effort or cfg.get("effort") or eff_effort).strip(),
+                    "base_url": cfg.get("base_url"),
+                    "api_key_env": cfg.get("api_key_env"),
+                }
+        except Exception:
+            pass
+    if raw_m.startswith("api:"):
+        return {"backend": "api", "model": raw_m[4:].strip() or default_model, "effort": eff_effort, "base_url": None, "api_key_env": None}
+    if raw_m.startswith("codex:"):
+        return {"backend": "codex", "model": raw_m[6:].strip() or default_model, "effort": eff_effort, "base_url": None, "api_key_env": None}
+    low_m = raw_m.lower()
+    if low_m.startswith(("deepseek", "kimi", "moonshot", "claude", "qwen", "gemini")):
+        key_env = "DEEPSEEK_API_KEY" if low_m.startswith("deepseek") else ("KIMI_API_KEY" if low_m.startswith(("kimi", "moonshot")) else None)
+        if os.environ.get("GX_LLM_BASE_URL") or (key_env and os.environ.get(key_env)) or os.environ.get("GX_LLM_API_KEY"):
+            return {"backend": "api", "model": raw_m, "effort": eff_effort, "base_url": None, "api_key_env": key_env}
+    return {"backend": "codex", "model": raw_m or default_model, "effort": eff_effort, "base_url": None, "api_key_env": None}
+
+
+def _mark_gpu_lease_launching(gpu_lease: Mapping[str, Any] | None) -> None:
+    """Transition seat GPU slots out of RESERVED BEFORE Popen so reconcile() can NEVER release via never_started."""
+    if not isinstance(gpu_lease, Mapping) or not gpu_lease.get("db_path") or not gpu_lease.get("job_id"):
+        return
+    from ..v2.gpu_allocator import GpuAllocator
+    alloc = GpuAllocator(Path(str(gpu_lease["db_path"])))
+    try:
+        alloc.bind_job_slots(str(gpu_lease["job_id"]), list(gpu_lease.get("slots") or ()), {"launching": True}, state="RUNNING")
+    finally:
+        alloc.close()
+
+
+def _bind_gpu_lease_spec(gpu_lease: Mapping[str, Any] | None, *, pid: int, pgid: int) -> None:
+    if not isinstance(gpu_lease, Mapping) or not gpu_lease.get("db_path") or not gpu_lease.get("job_id"):
+        return
+    from ..capabilities import procs
+    from ..v2.gpu_allocator import GpuAllocator
+    ticks = procs.process_start_ticks(pid, raise_unreadable=False)
+    alloc = GpuAllocator(Path(str(gpu_lease["db_path"])))
+    try:
+        alloc.bind_job_slots(
+            str(gpu_lease["job_id"]), list(gpu_lease.get("slots") or ()),
+            {"runner_pid": int(pid), "runner_started": ticks, "tool_pid": int(pid), "tool_started": ticks, "pgid": int(pgid)},
+            state="RUNNING",
+        )
+    finally:
+        alloc.close()
+
+
+def _release_gpu_lease_spec(gpu_lease: Mapping[str, Any] | None, *, never_started: bool = False) -> None:
+    if not isinstance(gpu_lease, Mapping) or not gpu_lease.get("db_path") or not gpu_lease.get("job_id"):
+        return
+    try:
+        from ..v2.gpu_allocator import GpuAllocator
+        alloc = GpuAllocator(Path(str(gpu_lease["db_path"])))
+        try:
+            alloc.release_job_slots(str(gpu_lease["job_id"]), list(gpu_lease.get("slots") or ()), never_started=never_started)
+        finally:
+            alloc.close()
+    except Exception:
+        pass
+
+
+def _run_api_child_inproc(
+    *, workspace: Path, run_id: str, child_seat_id: str, question: str, cwd: Path | None,
+    blind: bool, route: Mapping[str, Any], opened_event_id: int | None = None,
+) -> dict[str, Any]:
+    """Execute a heterogeneous API child seat (DeepSeek/Kimi/OpenAI-compatible) directly on the same GX Run."""
+    from .agent_loop import OpenAICompatibleLLM, ResearchAgentLoop
+    from .cli import open_v3_workspace
+
+    sess, _rid = open_v3_workspace(workspace, run_id=run_id, work_dir_override=(cwd if not blind else None))
+    try:
+        api_key = os.environ.get(str(route.get("api_key_env") or "")) if route.get("api_key_env") else None
+        llm = OpenAICompatibleLLM(model=str(route["model"]), api_key=api_key, base_url=route.get("base_url"))
+        loop = ResearchAgentLoop(sess, llm)
+        out = loop.run(question, seat_id=child_seat_id, max_turns=None, wait_for_jobs=False)
+        return {
+            "seat_id": child_seat_id, "blind": blind, "returncode": 0, "backend": "api", "model": str(route["model"]),
+            "opened_event_id": opened_event_id, "output_tail": str(out.get("final_message") or "")[-4000:],
+        }
+    finally:
+        sess.close()
+        sess.store.close()
+
+
+def _run_api_child_isolated(
+    *, spec_doc: Mapping[str, Any], env: Mapping[str, str], py_path: str, cwd: Path,
+) -> dict[str, Any]:
+    """Run an API child in an isolated subprocess (prevents concurrent os.environ CUDA_VISIBLE_DEVICES races!)."""
+    sub_dir = Path(str(spec_doc["workspace"])) / "jobs" / "_subagents"
+    sub_dir.mkdir(parents=True, exist_ok=True)
+    sp = sub_dir / f"api_{spec_doc['seat_id']}_{uuid.uuid4().hex[:8]}.json"
+    sp.write_text(json.dumps(dict(spec_doc), ensure_ascii=False), encoding="utf-8")
+    _mark_gpu_lease_launching(spec_doc.get("gpu_lease"))
+    p = subprocess.Popen(
+        [sys.executable, "-B", "-m", "gx_core.v3.mcp_server", "--run-api-child", str(sp)],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        cwd=str(cwd), env={**env, "PYTHONPATH": py_path}, start_new_session=True,
+    )
+    _bind_gpu_lease_spec(spec_doc.get("gpu_lease"), pid=p.pid, pgid=p.pid)
+    out_s, err_s = p.communicate()
+    _release_gpu_lease_spec(spec_doc.get("gpu_lease"), never_started=False)
+    sp.unlink(missing_ok=True)
+    try:
+        return json.loads((out_s or "").strip().splitlines()[-1])
+    except Exception:
+        return {"seat_id": spec_doc["seat_id"], "blind": bool(spec_doc.get("blind")), "returncode": p.returncode, "backend": "api", "output_tail": (out_s or "")[-2000:], "stderr_tail": (err_s or "")[-1000:]}
 
 
 def _parse_codex_tokens(stdout: str = "", stderr: str = "") -> int | None:
@@ -149,15 +272,24 @@ def make_codex_child_runner(
             )
 
         oeid_val = int(info["event_id"]) if info.get("event_id") is not None else None
+        route = resolve_child_route(info.get("model"), info.get("effort"), default_model=model, default_effort=effort)
+        gpu_uuids = str(info["gpu_uuids"]) if (info.get("gpu_uuids") and not blind) else None
+        extra_env = {"CUDA_VISIBLE_DEVICES": gpu_uuids} if gpu_uuids else None
         eff_codex_home = _prepare_blind_codex_home(Path(info["sandbox"]["seat_dir"]), codex_home) if (blind and isinstance(info.get("sandbox"), Mapping) and info["sandbox"].get("seat_dir")) else codex_home
-        env = build_codex_env(codex_home=eff_codex_home)
-        cmd, py_path = build_codex_exec_cmd(
-            codex_bin=codex_bin, workspace=workspace, run_id=run_id, seat_id=child_seat_id,
-            cwd=cwd, model=model, effort=effort, codex_home=eff_codex_home, blind=blind,
-            opened_event_id=oeid_val, work_dir_override=(cwd if info.get("work_dir") and not blind else None),
-            session_mode=(None if blind else info.get("session_mode")),
-            target_session_id=(None if blind else info.get("target_thread_id")),
-        )
+        env = build_codex_env(codex_home=eff_codex_home, extra=extra_env)
+        hroot = Path(__file__).resolve().parents[2]
+        py_path = f"{hroot.parent}:{hroot}"
+        cmd: list[str] = []
+        if route["backend"] == "codex":
+            if not codex_bin:
+                return {"status": "codex_unavailable", "seat_id": child_seat_id}
+            cmd, py_path = build_codex_exec_cmd(
+                codex_bin=codex_bin, workspace=workspace, run_id=run_id, seat_id=child_seat_id,
+                cwd=cwd, model=str(route["model"]), effort=str(route["effort"]), codex_home=eff_codex_home, blind=blind,
+                opened_event_id=oeid_val, work_dir_override=(cwd if info.get("work_dir") and not blind else None),
+                session_mode=(None if blind else info.get("session_mode")),
+                target_session_id=(None if blind else info.get("target_thread_id")),
+            )
         if info.get("background"):
             # Launch detached reaper subprocess with generation-unique spec filename so overlapping modules NEVER collide!
             sub_dir = (workspace.resolve() / "jobs" / "_subagents")
@@ -165,41 +297,67 @@ def make_codex_child_runner(
             spec_name = f"{child_seat_id}_e{oeid_val}.json" if oeid_val is not None else f"{child_seat_id}_{uuid.uuid4().hex[:8]}.json"
             spec_path = sub_dir / spec_name
             spec_doc = {
-                "db_path": str((workspace.resolve() / "project.db")), "run_id": run_id, "seat_id": child_seat_id,
+                "db_path": str((workspace.resolve() / "project.db")), "workspace": str(workspace.resolve()),
+                "run_id": run_id, "seat_id": child_seat_id,
                 "parent": str(info.get("parent") or "lead"), "issue": str(info.get("issue") or "default"),
-                "opened_event_id": oeid_val, "blind": blind, "cmd": cmd, "prompt": prompt, "cwd": str(cwd),
+                "opened_event_id": oeid_val, "blind": blind, "backend": route["backend"], "route": route,
+                "cmd": cmd, "prompt": prompt, "cwd": str(cwd),
                 "codex_home": str(eff_codex_home) if eff_codex_home else None,
                 "work_dir": str(cwd) if (info.get("work_dir") and not blind) else None,
                 "base_checkpoint_path": info.get("base_checkpoint_path") if not blind else None,
                 "workspaces_root": str(workspace.resolve() / "workspaces"),
                 "cleanup_seat_dir": info["sandbox"]["seat_dir"] if (blind and isinstance(info.get("sandbox"), Mapping)) else None,
+                "gpu_uuids": gpu_uuids, "gpu_lease": info.get("gpu_lease"),
             }
             spec_path.write_text(json.dumps(spec_doc, ensure_ascii=False), encoding="utf-8")
+            _mark_gpu_lease_launching(info.get("gpu_lease"))
             p_bg = subprocess.Popen(
                 [py_exe, "-B", "-m", "gx_core.v3.mcp_server", "--run-child-detached", str(spec_path)],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 cwd=str(cwd), env={**env, "PYTHONPATH": py_path}, start_new_session=True,
             )
-            return {"seat_id": child_seat_id, "blind": blind, "detached": True, "pid": p_bg.pid}
+            _bind_gpu_lease_spec(info.get("gpu_lease"), pid=p_bg.pid, pgid=p_bg.pid)
+            return {"seat_id": child_seat_id, "blind": blind, "detached": True, "pid": p_bg.pid, "backend": route["backend"], "model": route["model"]}
 
-        proc = subprocess.run(cmd, input=prompt, cwd=str(cwd), capture_output=True, text=True, env=env, timeout=None)
-        toks = _parse_codex_tokens(proc.stdout or "", proc.stderr or "")
-        tid = None if blind else _parse_codex_session_id(proc.stdout or "", proc.stderr or "")
+        if route["backend"] == "api":
+            if gpu_uuids:
+                return _run_api_child_isolated(
+                    spec_doc={
+                        "workspace": str(workspace.resolve()), "run_id": run_id, "seat_id": child_seat_id,
+                        "prompt": prompt, "work_dir": str(cwd) if (info.get("work_dir") and not blind) else None,
+                        "blind": blind, "route": route, "opened_event_id": oeid_val, "gpu_lease": info.get("gpu_lease"),
+                    },
+                    env=env, py_path=py_path, cwd=cwd,
+                )
+            return _run_api_child_inproc(
+                workspace=workspace.resolve(), run_id=run_id, child_seat_id=child_seat_id, question=prompt,
+                cwd=(cwd if info.get("work_dir") and not blind else None), blind=blind, route=route, opened_event_id=oeid_val,
+            )
+        _mark_gpu_lease_launching(info.get("gpu_lease"))
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=str(cwd), env=env, start_new_session=True)
+        _bind_gpu_lease_spec(info.get("gpu_lease"), pid=proc.pid, pgid=proc.pid)
+        out_s, err_s = proc.communicate(input=prompt)
+        _release_gpu_lease_spec(info.get("gpu_lease"), never_started=False)
+        toks = _parse_codex_tokens(out_s or "", err_s or "")
+        tid = None if blind else _parse_codex_session_id(out_s or "", err_s or "")
         return {
             "seat_id": child_seat_id, "blind": blind, "returncode": proc.returncode,
-            "output_tail": (proc.stdout or "")[-4000:], "stderr_tail": (proc.stderr or "")[-1000:] if proc.returncode != 0 else "",
+            "backend": "codex", "model": str(route["model"]), "effort": str(route["effort"]),
+            "output_tail": (out_s or "")[-4000:], "stderr_tail": (err_s or "")[-1000:] if proc.returncode != 0 else "",
             **({"tokens_used": toks} if toks is not None else {}),
             **({"codex_thread_id": tid} if tid else {}),
         }
 
     _run_child._supports_detached_bg = True  # type: ignore[attr-defined]
+    _run_child._binds_gpu_lease = True  # type: ignore[attr-defined]
     return _run_child
 
 
 def _run_detached_child_spec(spec_path: Path) -> int:
-    """Detached child reaper: runs Codex child and durably writes subagent.completed + outbox even after MCP disconnect."""
+    """Detached child reaper: runs Codex or heterogeneous API child, persists completion, and releases GPU leases."""
     spec = json.loads(spec_path.read_text(encoding="utf-8"))
-    env = build_codex_env(codex_home=spec.get("codex_home"))
+    extra_env = {"CUDA_VISIBLE_DEVICES": str(spec["gpu_uuids"])} if (spec.get("gpu_uuids") and not spec.get("blind")) else None
+    env = build_codex_env(codex_home=spec.get("codex_home"), extra=extra_env)
     rc: int | None = None
     out_tail = ""
     err_tail = ""
@@ -209,16 +367,34 @@ def _run_detached_child_spec(spec_path: Path) -> int:
     ecp_id: str | None = None
     ecp_path: str | None = None
     ch_files: list[str] = []
+    child_started = False
     try:
-        proc = subprocess.run(list(spec["cmd"]), input=str(spec["prompt"]), cwd=spec.get("cwd") or None, capture_output=True, text=True, env=env, timeout=None)
-        rc = int(proc.returncode)
-        out_tail = (proc.stdout or "")[-2000:]
-        err_tail = (proc.stderr or "")[-1000:] if rc != 0 else ""
-        toks = _parse_codex_tokens(proc.stdout or "", proc.stderr or "")
-        if not spec.get("blind"):
-            tid = _parse_codex_session_id(proc.stdout or "", proc.stderr or "")
+        if spec.get("backend") == "api" and isinstance(spec.get("route"), Mapping):
+            child_started = True
+            _bind_gpu_lease_spec(spec.get("gpu_lease"), pid=os.getpid(), pgid=os.getpgrp())
+            res_api = _run_api_child_inproc(
+                workspace=Path(str(spec.get("workspace") or Path(str(spec["db_path"])).parent)),
+                run_id=str(spec["run_id"]), child_seat_id=str(spec["seat_id"]), question=str(spec["prompt"]),
+                cwd=(Path(str(spec["work_dir"])) if spec.get("work_dir") else None),
+                blind=bool(spec.get("blind", False)), route=spec["route"], opened_event_id=spec.get("opened_event_id"),
+            )
+            rc = int(res_api.get("returncode") or 0)
+            out_tail = str(res_api.get("output_tail") or "")[-2000:]
+        else:
+            proc = subprocess.Popen(list(spec["cmd"]), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=spec.get("cwd") or None, env=env, start_new_session=True)
+            child_started = True
+            _bind_gpu_lease_spec(spec.get("gpu_lease"), pid=proc.pid, pgid=proc.pid)
+            out_s, err_s = proc.communicate(input=str(spec["prompt"]))
+            rc = int(proc.returncode)
+            out_tail = (out_s or "")[-2000:]
+            err_tail = (err_s or "")[-1000:] if rc != 0 else ""
+            toks = _parse_codex_tokens(out_s or "", err_s or "")
+            if not spec.get("blind"):
+                tid = _parse_codex_session_id(out_s or "", err_s or "")
     except Exception as exc:
         err_msg = f"{type(exc).__name__}: {exc}"
+    finally:
+        _release_gpu_lease_spec(spec.get("gpu_lease"), never_started=not child_started)
     if not spec.get("blind") and spec.get("work_dir") and spec.get("base_checkpoint_path") and spec.get("workspaces_root"):
         try:
             from .workspaces import diff_workspace_files, snapshot_workspace
@@ -343,6 +519,11 @@ class GXv3MCPServer:
         self._pending_bind_opened_eid = None
         for okey in ack_keys:
             self.session.store.ack(okey)
+        if ack_keys and self.seat_id == "lead":
+            try:
+                sync_steer_inbox(self.session.work_dir, self.session.store, self.session.run_id)
+            except Exception:
+                pass
 
     def handle_request(self, msg: Mapping[str, Any], *, auto_ack: bool = True) -> dict[str, Any] | None:
         self._pending_ack_keys = []
@@ -451,10 +632,20 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--effort", default="max")
     ap.add_argument("--codex-home")
     ap.add_argument("--run-child-detached", help="Internal detached background subagent reaper spec JSON")
+    ap.add_argument("--run-api-child", help="Internal isolated subprocess API child spec JSON")
     args = ap.parse_args(argv)
 
     if args.run_child_detached:
         return _run_detached_child_spec(Path(args.run_child_detached))
+    if args.run_api_child:
+        sp_doc = json.loads(Path(args.run_api_child).read_text(encoding="utf-8"))
+        out_api = _run_api_child_inproc(
+            workspace=Path(str(sp_doc["workspace"])), run_id=str(sp_doc["run_id"]), child_seat_id=str(sp_doc["seat_id"]),
+            question=str(sp_doc["prompt"]), cwd=(Path(str(sp_doc["work_dir"])) if sp_doc.get("work_dir") else None),
+            blind=bool(sp_doc.get("blind", False)), route=sp_doc["route"], opened_event_id=sp_doc.get("opened_event_id"),
+        )
+        print(json.dumps(out_api, ensure_ascii=False))
+        return int(out_api.get("returncode") or 0)
     if not args.workspace:
         ap.error("--workspace is required")
 

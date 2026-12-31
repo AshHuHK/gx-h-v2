@@ -133,6 +133,7 @@ def _runner_execute(job_dir: Path) -> int:
     policy = spec["guard_policy"]
     child_env = {
         **_MIN_ENV, "HOME": str(job_dir / "home"), "TMPDIR": str(job_dir / "tmp"),
+        "GX_OUT_DIR": str(job_dir / "out"),
         "OMP_NUM_THREADS": str(policy["cpu_threads"]), "MKL_NUM_THREADS": str(policy["cpu_threads"]),
         "OPENBLAS_NUM_THREADS": str(policy["cpu_threads"]),
     }
@@ -574,14 +575,10 @@ class ComputeEngine:
 
     def _release_aborted_gpu_slot(self, jdir: Path, job_id: str, gpu_slot: Mapping[str, Any] | None, reason: str) -> None:
         fenced = try_fence_launch(jdir, reason)
-        if gpu_slot is None or self.gpu_allocator is None:
+        if gpu_slot is None or self.gpu_allocator is None or not fenced:
             return
-        if fenced and self.gpu_allocator.slot_for_job(job_id) is not None:
-            proof = self.gpu_allocator.drain(
-                gpu_slot["uuid"], gpu_slot["slot"], job_id, gpu_slot["token"], never_started=True
-            )
-            if proof["ready_to_release"]:
-                self.gpu_allocator.release(gpu_slot["uuid"], gpu_slot["slot"], job_id, gpu_slot["token"], drain_proof=proof)
+        slots = list(gpu_slot.get("slots") or (gpu_slot,))
+        self.gpu_allocator.release_job_slots(job_id, slots, never_started=True)
 
     def launch(
         self, job_id: str, *, owner: str = "host", ttl_seconds: float = 60.0,
@@ -637,12 +634,15 @@ class ComputeEngine:
             opt_uuid = gopts.get("expected_uuid")
             if frozen_uuid and opt_uuid and frozen_uuid != opt_uuid:
                 raise ResourceDenied(f"GPU expected_uuid conflict: frozen {frozen_uuid} vs {opt_uuid}")
+            req_gpu_cnt = max(1, int(res["gpu"].get("count") or 1))
             gpu_slot = self.gpu_allocator.acquire(
                 job_id, int(res["gpu"]["memory_mib"]),
                 max_slots=eff_max_slots, min_free_mib=eff_min_free,
                 exclusive=bool(gopts.get("exclusive", False)), expected_uuid=frozen_uuid or opt_uuid,
+                exclude_uuids=gopts.get("exclude_uuids"), count=req_gpu_cnt,
                 owner_meta={"project_db": str(self.store.path), "run_id": job["run_id"], "attempt_id": job["attempt_id"], "job_dir": str(jdir)},
             )
+            gpu_slots = list(gpu_slot.get("slots") or (gpu_slot,))
             try:
                 with self.store.tx():
                     self.store.assert_job_lease(job_id, owner, lease["epoch"])
@@ -653,6 +653,7 @@ class ComputeEngine:
                         raise IllegalTransition(f"run {job['run_id']} not ACTIVE after GPU acquire")
                     ex = dict(cur_after["exec"])
                     ex["gpu_slot"] = {"uuid": gpu_slot["uuid"], "slot": gpu_slot["slot"], "token": gpu_slot["token"], "mib": gpu_slot["mib"]}
+                    ex["gpu_slots"] = [{"uuid": s["uuid"], "slot": s["slot"], "token": s["token"], "mib": s["mib"]} for s in gpu_slots]
                     self.store.conn.execute("UPDATE jobs SET exec_json=? WHERE job_id=?", (strict_json_dumps(ex), job_id))
             except BaseException:
                 self._release_aborted_gpu_slot(jdir, job_id, gpu_slot, "aborted-after-gpu-acquire")
@@ -665,24 +666,26 @@ class ComputeEngine:
         claim_token = secrets.token_hex(16)
         claimed = False
         eff_timeout = int(res["wall_seconds"]) if (res.get("guard_policy") or {}).get("enforce_time_limits", True) else None
+        gpu_slots_acq = list(gpu_slot.get("slots") or (gpu_slot,)) if gpu_slot is not None else []
         try:
             _atomic_write_json(jdir / "spec.json", {
                 "job_id": job_id, "run_id": job["run_id"], "argv": argv, "cwd": admission.get("cwd") or str(jdir / "work"),
                 "launch_env": admission.get("launch_env") or {}, "timeout_seconds": eff_timeout,
-                "guard_policy": res["guard_policy"], "gpu_uuid": gpu_slot["uuid"] if gpu_slot else None,
+                "guard_policy": res["guard_policy"], "gpu_uuid": (",".join(s["uuid"] for s in gpu_slots_acq) if gpu_slots_acq else None),
             })
             live_lim2 = self._check_live_policy(job["resources"])
-            if gpu_slot is not None and self.gpu_allocator is not None:
+            if gpu_slots_acq and self.gpu_allocator is not None:
                 gpu_lim2 = live_lim2.get("gpu") or {}
                 live_max2 = int(gpu_lim2.get("max_concurrent_gpu_jobs", 3))
                 live_min2 = int(gpu_lim2.get("min_free_mib", res["guard_policy"]["gpu_min_free_mib"]))
                 eff_max2 = min(int(gopts["max_slots"]), live_max2) if "max_slots" in gopts else live_max2
                 eff_min2 = max(int(gopts["min_free_mib"]), live_min2) if "min_free_mib" in gopts else max(int(res["guard_policy"]["gpu_min_free_mib"]), live_min2)
-                self.gpu_allocator.verify_slot_limits(
-                    gpu_slot["uuid"], gpu_slot["slot"], job_id, gpu_slot["token"],
-                    max_slots=eff_max2, min_free_mib=eff_min2, device=gpu_slot["device"],
-                    headroom_mib=gpu_slot.get("headroom_mib"),
-                )
+                for sl in gpu_slots_acq:
+                    self.gpu_allocator.verify_slot_limits(
+                        sl["uuid"], sl["slot"], job_id, sl["token"],
+                        max_slots=eff_max2, min_free_mib=eff_min2, device=sl["device"],
+                        headroom_mib=sl.get("headroom_mib"),
+                    )
             with self.store.tx():
                 self.store.assert_job_lease(job_id, owner, lease["epoch"])
                 cur_pre = self.get_job(job_id)
@@ -717,9 +720,9 @@ class ComputeEngine:
             ack = {}
         if done.returncode != 0 or not isinstance(ack.get("runner_pid"), int) or not ack.get("runner_started"):
             raise OutcomeUnknown(f"launcher exited {done.returncode} without ACK for {job_id}: {done.stdout[-160:]} {done.stderr[-160:]}")
-        if gpu_slot is not None and self.gpu_allocator is not None:
-            self.gpu_allocator.bind_owner(
-                gpu_slot["uuid"], gpu_slot["slot"], job_id, gpu_slot["token"],
+        if gpu_slots_acq and self.gpu_allocator is not None:
+            self.gpu_allocator.bind_job_slots(
+                job_id, gpu_slots_acq,
                 {"runner_pid": ack["runner_pid"], "runner_started": ack["runner_started"], "boot_id": ack.get("boot_id")},
                 state="RUNNING",
             )
@@ -808,8 +811,9 @@ class ComputeEngine:
             return None
         used: dict[str, float | int] = {"job_submissions": 1, "cpu_seconds": clean_amount(float(resources["cpu_threads"]) * float(wall))}
         if resources.get("gpu") is not None:
-            used["gpu_jobs"] = 1
-            used["gpu_minutes"] = clean_amount(float(wall) / 60.0)
+            g_cnt = max(1, int(resources["gpu"].get("count") or 1))
+            used["gpu_jobs"] = g_cnt
+            used["gpu_minutes"] = clean_amount((float(wall) / 60.0) * g_cnt)
         return used
 
     def _commit_terminal(
@@ -941,15 +945,9 @@ class ComputeEngine:
             if res["status"] == "DUE" and res["actual"] is not None:
                 self.budgets.settle_due(res_ref)
         if job["status"] in TERMINAL_STATUSES:
-            live_slot = self.gpu_allocator.slot_for_job(job_id) if self.gpu_allocator else None
-            if live_slot is not None and self.gpu_allocator is not None:
+            if self.gpu_allocator is not None and self.gpu_allocator.slots_for_job(job_id):
                 never_started = self._is_fenced(jdir) and not job["exec"].get("started")
-                proof = self.gpu_allocator.drain(
-                    live_slot["uuid"], live_slot["slot"], job_id, live_slot["token"],
-                    terminate=False, cleanup_timeout_s=0.5, never_started=never_started,
-                )
-                if proof["ready_to_release"]:
-                    self.gpu_allocator.release(live_slot["uuid"], live_slot["slot"], job_id, live_slot["token"], drain_proof=proof)
+                self.gpu_allocator.release_job_slots(job_id, terminate=False, never_started=never_started)
             return self.get_job(job_id)
         if job["status"] == "CREATED":
             if job["exec"].get("cancel_requested"):
@@ -978,11 +976,8 @@ class ComputeEngine:
         if obs["state"] == "NOT_STARTED":
             if not try_fence_launch(jdir, "fenced-unstarted"):
                 return self.reconcile_job(job_id, owner=owner, fault_hooks=hooks)
-            live_slot = self.gpu_allocator.slot_for_job(job_id) if self.gpu_allocator else None
-            if live_slot is not None and self.gpu_allocator is not None:
-                proof = self.gpu_allocator.drain(live_slot["uuid"], live_slot["slot"], job_id, live_slot["token"], never_started=True)
-                if proof["ready_to_release"]:
-                    self.gpu_allocator.release(live_slot["uuid"], live_slot["slot"], job_id, live_slot["token"], drain_proof=proof)
+            if self.gpu_allocator is not None and self.gpu_allocator.slots_for_job(job_id):
+                self.gpu_allocator.release_job_slots(job_id, never_started=True)
             return self._commit_terminal(
                 job_id=job_id, owner=owner, lease_epoch=lease["epoch"],
                 terminal_status="CANCELLED" if job["exec"].get("cancel_requested") else "FAILED",
@@ -1016,19 +1011,22 @@ class ComputeEngine:
             if isinstance(item, Mapping) and isinstance(item.get("pid"), int) and item["pid"] > 0:
                 all_pids.add(item["pid"])
 
-        live_slot = self.gpu_allocator.slot_for_job(job_id) if self.gpu_allocator else None
-        drain_proof: dict[str, Any] | None = None
-        if live_slot is not None and self.gpu_allocator is not None:
-            drain_proof = self.gpu_allocator.drain(
-                live_slot["uuid"], live_slot["slot"], job_id, live_slot["token"],
-                terminate=False, cleanup_timeout_s=0.5, never_started=(outcome.get("started") is False),
-                owner_patch={
-                    "tool_pid": outcome.get("tool_pid"), "tool_started": outcome.get("tool_started"),
-                    "pgid": outcome.get("pgid"), "runner_pid": outcome.get("runner_pid"),
-                    "runner_started": outcome.get("runner_started"), "pids": sorted(all_pids),
-                },
-            )
-            if not drain_proof["ready_to_release"]:
+        live_slots = self.gpu_allocator.slots_for_job(job_id) if self.gpu_allocator else []
+        drain_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        if live_slots and self.gpu_allocator is not None:
+            opatch = {
+                "tool_pid": outcome.get("tool_pid"), "tool_started": outcome.get("tool_started"),
+                "pgid": outcome.get("pgid"), "runner_pid": outcome.get("runner_pid"),
+                "runner_started": outcome.get("runner_started"), "pids": sorted(all_pids),
+            }
+            for sl in live_slots:
+                dp = self.gpu_allocator.drain(
+                    sl["uuid"], sl["slot"], job_id, sl["token"],
+                    terminate=False, cleanup_timeout_s=0.5, never_started=(outcome.get("started") is False),
+                    owner_patch=opatch,
+                )
+                drain_pairs.append((sl, dp))
+            if not all(dp["ready_to_release"] for _, dp in drain_pairs):
                 return self._mark_unknown(job_id, owner, lease["epoch"], "gpu_context_not_yet_clear")
 
         admission = self.artifacts.read_json(job["admission_ref"], run_id=job["run_id"])
@@ -1108,9 +1106,8 @@ class ComputeEngine:
             },
             fault_hooks=hooks,
         )
-        if live_slot and drain_proof and drain_proof["ready_to_release"] and self.gpu_allocator:
-            if self.gpu_allocator.slot_for_job(job_id) is not None:
-                self.gpu_allocator.release(live_slot["uuid"], live_slot["slot"], job_id, live_slot["token"], drain_proof=drain_proof)
+        if drain_pairs and self.gpu_allocator:
+            self.gpu_allocator.commit_drained_slots(job_id, drain_pairs)
         shutil.rmtree(jdir / "out", ignore_errors=True)
         return settled
 

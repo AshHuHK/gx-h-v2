@@ -1,7 +1,7 @@
 """Direct CLI entrypoint for GX v3 autonomous scientific research runs (zero p0)."""
 from __future__ import annotations
 
-import argparse, hashlib, json, os, subprocess
+import argparse, hashlib, json, os, shlex, signal, sqlite3, subprocess, sys, threading, time
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -14,8 +14,8 @@ from ..v2.store import open_store, strict_json_loads
 from .agent_loop import OpenAICompatibleLLM, ResearchAgentLoop, SYSTEM_PROMPT_LEAD
 from .catalog import V3VerifierRegistry, build_ambient_station_snapshot, v3_limits_provider
 from .evidence import fold_with_provenance, resolve_validity, scan_all_events
-from .mcp_server import _find_codex_bin, build_codex_env, build_codex_exec_cmd
-from .session import ResearchSession, _guess_media_type
+from .mcp_server import _find_codex_bin, _parse_codex_session_id, build_codex_env, build_codex_exec_cmd
+from .session import ResearchSession, _guess_media_type, sync_steer_inbox
 
 DEFAULT_UNLIMITED_BUDGET: dict[str, int] = {
     "job_submissions": 1_000_000, "cpu_seconds": 100_000_000, "gpu_jobs": 100_000,
@@ -495,11 +495,49 @@ def _format_continue_context(sess: ResearchSession, cinfo: Mapping[str, Any]) ->
         meta_parts.append("reopen_candidates=" + ",".join(reopen))
     if lessons:
         meta_parts.append("lessons=" + "; ".join(list(dict.fromkeys(lessons))[-3:]))
+    if board.get("in_flight_jobs"):
+        meta_parts.append("live_jobs=" + ",".join(list(board["in_flight_jobs"])[:6]))
     if meta_parts:
         brief = "Prior Ledger Context: " + " | ".join(meta_parts)
         raw_b = brief.encode("utf-8")
         lines.append(raw_b[:499].decode("utf-8", errors="ignore") if len(raw_b) > 499 else brief)
     return ("\n".join(lines) + "\n") if lines else ""
+
+
+def _read_only_watch_snapshot(workspace: Path, *, run_id: str | None = None) -> dict[str, Any]:
+    """Strictly read-only SQLite observer (zero write locks) for live PI monitoring."""
+    ws = Path(workspace).resolve()
+    db_p = ws / "project.db"
+    if not db_p.is_file():
+        return {"error": f"project.db not found in {ws}"}
+    con = sqlite3.connect(f"file:{db_p}?mode=ro", uri=True, timeout=5.0)
+    con.row_factory = sqlite3.Row
+    try:
+        rrow = (
+            con.execute("SELECT run_id, status FROM runs WHERE run_id=?", (run_id,)).fetchone()
+            if run_id else con.execute("SELECT run_id, status FROM runs ORDER BY rowid DESC LIMIT 1").fetchone()
+        )
+        if rrow is None:
+            return {"error": "no runs found"}
+        rid = str(rrow["run_id"])
+        jobs = [dict(r) for r in con.execute("SELECT job_id, op_id, status FROM jobs WHERE run_id=? ORDER BY rowid ASC", (rid,)).fetchall()]
+        max_eid = int((con.execute("SELECT COALESCE(MAX(event_id), 0) AS mx FROM events WHERE run_id=?", (rid,)).fetchone() or {"mx": 0})["mx"])
+        recent = [
+            {"event_id": int(r["event_id"]), "kind": str(r["kind"]), "subject_id": r["subject_id"]}
+            for r in con.execute("SELECT event_id, kind, subject_id FROM events WHERE run_id=? ORDER BY event_id DESC LIMIT 8", (rid,)).fetchall()
+        ][::-1]
+        gpu_slots: list[dict[str, Any]] = []
+        gdb = ws / "gpu_slots.db"
+        if gdb.is_file():
+            gcon = sqlite3.connect(f"file:{gdb}?mode=ro", uri=True, timeout=2.0)
+            gcon.row_factory = sqlite3.Row
+            try:
+                gpu_slots = [dict(r) for r in gcon.execute("SELECT uuid, slot, job_id, mib, state FROM gpu_slots ORDER BY uuid, slot").fetchall()]
+            finally:
+                gcon.close()
+        return {"run_id": rid, "status": str(rrow["status"]), "max_event_id": max_eid, "jobs": jobs, "gpu_slots": gpu_slots, "recent_events": recent}
+    finally:
+        con.close()
 
 
 def _launch_codex_brain(
@@ -528,10 +566,104 @@ def _launch_codex_brain(
         f"are available alongside your native shell and file tools.\n\n"
         f"---\nResearch Task:\n{prompt_body}"
     )
-    env = build_codex_env(codex_home=chome)
-    cmd, _ = build_codex_exec_cmd(codex_bin=codex_bin, workspace=ws, run_id=rid, seat_id="lead", cwd=wdir, model=model, effort=effort, codex_home=chome, blind=False, out_file=ofile)
-    proc = subprocess.run(cmd, input=full_prompt, text=True, env=env)
-    return int(proc.returncode)
+    env = build_codex_env(codex_home=chome, extra={"GX_STEER_INBOX": str(wdir / ".gx_steer.inbox")})
+    grace_s = float(os.environ.get("GX_STEER_GRACE_SECONDS") or "1.5")
+    thread_id_box: list[str | None] = [None]
+    next_prompt: str | None = full_prompt
+    pending_ack_msgs: list[dict[str, Any]] = []
+    session_mode: str | None = None
+    last_rc = 0
+    st_watch = open_store(ws / "project.db")
+    try:
+        while next_prompt is not None:
+            cmd, _ = build_codex_exec_cmd(
+                codex_bin=codex_bin, workspace=ws, run_id=rid, seat_id="lead", cwd=wdir,
+                model=model, effort=effort, codex_home=chome, blind=False, out_file=ofile,
+                session_mode=session_mode, target_session_id=thread_id_box[0],
+            )
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+            assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+            stdin_ok = True
+            try:
+                proc.stdin.write(next_prompt)
+                proc.stdin.close()
+            except OSError:
+                stdin_ok = False
+            next_prompt = None
+            cur_turn_acks = list(pending_ack_msgs)
+            pending_ack_msgs = []
+
+            def _pump_stream(src: Any, dst: Any) -> None:
+                for line in src:
+                    dst.write(line)
+                    dst.flush()
+                    if thread_id_box[0] is None:
+                        tid = _parse_codex_session_id(line, "")
+                        if tid:
+                            thread_id_box[0] = tid
+
+            t_out = threading.Thread(target=_pump_stream, args=(proc.stdout, sys.stdout), daemon=True)
+            t_err = threading.Thread(target=_pump_stream, args=(proc.stderr, sys.stderr), daemon=True)
+            t_out.start()
+            t_err.start()
+            first_seen: dict[int, float] = {}
+            in_flight_eids = {int(m["event_id"]) for m in cur_turn_acks}
+            interrupted_for_steer = False
+            while proc.poll() is None:
+                time.sleep(0.25)
+                pi_msgs = sync_steer_inbox(wdir, st_watch, rid, target_seat="lead")
+                now_m = time.monotonic()
+                new_msgs = [m for m in pi_msgs if int(m["event_id"]) not in in_flight_eids]
+                for m in new_msgs:
+                    first_seen.setdefault(m["event_id"], now_m)
+                stale_msgs = [m for m in new_msgs if (now_m - first_seen.get(m["event_id"], now_m)) >= grace_s]
+                if stale_msgs and thread_id_box[0]:
+                    # Stop ONLY Codex CLI (never detached GPU jobs!) and WAIT until exited so zero dual-Lead or MCP race!
+                    try:
+                        proc.send_signal(signal.SIGTERM)
+                        proc.wait(timeout=3.0)
+                    except Exception:
+                        pass
+                    if proc.poll() is None:
+                        try:
+                            proc.kill()
+                            proc.wait(timeout=5.0)
+                        except Exception:
+                            pass
+                    interrupted_for_steer = (proc.poll() is not None)
+                    break
+            t_out.join(timeout=2.0)
+            t_err.join(timeout=2.0)
+            for strm in (proc.stdout, proc.stderr):
+                try:
+                    strm.close()
+                except Exception:
+                    pass
+            exited = proc.returncode is not None
+            last_rc = int(proc.returncode) if exited else -1
+            # Commit acks for a resumed steer turn ONLY AFTER stdin write succeeded and resumed process exited cleanly!
+            if cur_turn_acks and stdin_ok and exited and last_rc == 0 and not interrupted_for_steer:
+                for m in cur_turn_acks:
+                    st_watch.ack(m["idempotency_key"])
+                sync_steer_inbox(wdir, st_watch, rid, target_seat="lead")
+            # Re-read SQLite AFTER old Codex/MCP has completely exited (eliminates MCP/CLI double-delivery race!)
+            if exited and thread_id_box[0]:
+                rem_msgs = sync_steer_inbox(wdir, st_watch, rid, target_seat="lead")
+                if rem_msgs and (interrupted_for_steer or last_rc == 0):
+                    lines_st = [
+                        f"- [#{m['event_id']} to={m['to']}] {m['text']}"
+                        + (f" (refs={m['refs']})" if m.get("refs") else "")
+                        for m in rem_msgs
+                    ]
+                    next_prompt = (
+                        "[PI Live Steering]:\n" + "\n".join(lines_st)
+                        + "\n\nAcknowledge and adapt your ongoing research accordingly (any detached GPU jobs remain intact)."
+                    )
+                    pending_ack_msgs = rem_msgs
+                    session_mode = "resume"
+    finally:
+        st_watch.close()
+    return last_rc
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -543,13 +675,15 @@ def main(argv: list[str] | None = None) -> int:
     p_cont = sub.add_parser("continue", help="Continue an active Run or start a linked follow-up Run with new data")
     p_st = sub.add_parser("status", help="Inspect current run status, jobs, and Hypothesis Board")
     p_steer = sub.add_parser("steer", help="Send a live steering message from PI into the run")
-    for p_sub in (p_run, p_crun, p_cont, p_st, p_steer):
+    p_rcmd = sub.add_parser("run-cmd", help="Run a native shell/Python command via detached crash-survivable engine")
+    p_watch = sub.add_parser("watch", help="Read-only live observer for Run, GPU slots, jobs, and events")
+    for p_sub in (p_run, p_crun, p_cont, p_st, p_steer, p_rcmd, p_watch):
         p_sub.add_argument("--workspace", required=True)
     for p_sub in (p_run, p_crun, p_cont):
         p_sub.add_argument("--prompt")
         p_sub.add_argument("--prompt-file")
         p_sub.add_argument("--data", action="append", default=[])
-    for p_sub in (p_run, p_crun, p_st, p_steer):
+    for p_sub in (p_run, p_crun, p_st, p_steer, p_rcmd, p_watch):
         p_sub.add_argument("--run-id")
     for p_sub in (p_crun, p_cont):
         p_sub.add_argument("--model", default="gpt-6.3-astra")
@@ -564,8 +698,27 @@ def main(argv: list[str] | None = None) -> int:
     p_cont.add_argument("--base-url")
     p_cont.add_argument("--init-only", action="store_true")
     p_steer.add_argument("--text", required=True)
+    p_steer.add_argument("--cancel-jobs", action="store_true", help="Explicitly cancel active GPU/CPU jobs on urgent abort")
+    p_rcmd.add_argument("--gpus", type=int, default=0)
+    p_rcmd.add_argument("--bg", action="store_true")
+    p_rcmd.add_argument("--cwd")
+    p_rcmd.add_argument("--timeout", type=float, default=None)
+    p_rcmd.add_argument("cmd_argv", nargs=argparse.REMAINDER)
+    p_watch.add_argument("--interval", type=float, default=1.0)
+    p_watch.add_argument("--once", action="store_true")
 
     args = parser.parse_args(argv)
+    if args.cmd == "watch":
+        last_sig = None
+        while True:
+            snap = _read_only_watch_snapshot(Path(args.workspace), run_id=args.run_id)
+            sig = json.dumps(snap, ensure_ascii=False, sort_keys=True)
+            if sig != last_sig or args.once:
+                print(json.dumps(snap, ensure_ascii=False), flush=True)
+                last_sig = sig
+            if args.once or snap.get("status") in ("COMPLETED", "FAILED", "CANCELLED") or "error" in snap:
+                return 0
+            time.sleep(max(0.2, float(args.interval)))
     if args.cmd == "continue":
         prompt_body = ""
         if not args.init_only:
@@ -620,9 +773,28 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"run": run_row, "in_flight_jobs": board["in_flight_jobs"], "terminal_jobs": list(board["terminal_jobs"].keys()), "issues": board["issues"], "milestones": board["sealed_milestones"]}, ensure_ascii=False, indent=2))
             return 0
         if args.cmd == "steer":
-            eid = ResearchAgentLoop(sess, llm=lambda *a, **kw: {}).send_pi_message(args.text)
-            print(json.dumps({"delivered": True, "run_id": rid, "event_id": eid}))
-            return 0
+            loop_st = ResearchAgentLoop(sess, llm=lambda *a, **kw: {})
+            eid = loop_st.send_pi_message(args.text, cancel_jobs=False)
+            cancel_rep = loop_st.cancel_active_jobs(reason="pi_urgent_cancel") if args.cancel_jobs else None
+            print(json.dumps({
+                "queued": True, "delivered": True, "run_id": rid, "event_id": eid,
+                "cancel_jobs": bool(args.cancel_jobs), **(cancel_rep or {}),
+            }))
+            return 0 if not (cancel_rep and cancel_rep["failed_cancels"]) else 1
+        if args.cmd == "run-cmd":
+            raw_argv = list(args.cmd_argv or ())
+            if raw_argv and raw_argv[0] == "--":
+                raw_argv = raw_argv[1:]
+            if not raw_argv:
+                raise SystemExit("run-cmd requires a command after --")
+            cmd_str = raw_argv[0] if len(raw_argv) == 1 else shlex.join(raw_argv)
+            pi_pending = sync_steer_inbox(sess.work_dir, sess.store, rid)
+            if pi_pending:
+                for m in pi_pending:
+                    print(f"[GX PI STEER #{m['event_id']}]: {m['text']}", file=sys.stderr)
+            out_rc = sess.gx_exec(cmd_str, cwd=args.cwd, timeout_seconds=args.timeout, gpus=(int(args.gpus) if args.gpus > 0 else None), bg=bool(args.bg or args.gpus > 0))
+            print(json.dumps(out_rc, ensure_ascii=False, indent=2))
+            return 0 if out_rc.get("status") in ("SUCCEEDED", "RUNNING", "QUEUED") or out_rc.get("returncode") == 0 else 1
         if args.cmd == "codex-run":
             ing = _ingest_data_files(sess, init_data_paths)
             extra_hdr = f"Sealed Initial Data: {json.dumps(ing, ensure_ascii=False)}\n" if ing else ""

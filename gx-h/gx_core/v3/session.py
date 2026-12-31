@@ -71,14 +71,45 @@ def _obj(props: dict[str, Any], required: list[str] | None = None) -> dict[str, 
 
 
 RESIDENT_TOOLS: tuple[dict[str, Any], ...] = (
-    {"type": "function", "name": "gx_exec", "description": "Shell/Python（out/ 自动封存；inputs 声明血缘）", "inputSchema": _obj({"command": {"type": "string"}, "cwd": {"type": "string"}, "timeout_seconds": {"type": "number"}, "inputs": {"type": "object"}}, ["command"])},
-    {"type": "function", "name": "gx_fetch", "description": "经 Clash 抓取文献/数据原件并封存返回 ref", "inputSchema": _obj({"url": {"type": "string"}, "output": {"type": "string"}}, ["url"])},
-    {"type": "function", "name": "gx_find", "description": "检索方法/脚本/历史；看图/PDF页(render=page:N)/表/看板", "inputSchema": _obj({"query": {"type": "string"}, "kind": {"type": "string"}, "ref": {"type": "string"}})},
-    {"type": "function", "name": "gx_run", "description": "运行脚本/工具/方法（wait/cancel）", "inputSchema": _obj({"method": {"type": "string"}, "inputs": {"type": "array", "items": _EDGE_SCHEMA}, "params": {"type": "object"}, "ops": {"type": "object"}, "op_id": {"type": "string"}, "wait": {"type": "boolean", "default": True}}, ["method"])},
-    {"type": "function", "name": "gx_delegate", "description": "委派子代理或盲审（blind/background）", "inputSchema": _obj({"question": {"type": "string"}, "kind": {"type": "string", "enum": ["module", "subagent"], "default": "subagent"}, "module_id": {"type": "string"}, "refs": {"type": "array", "items": {"type": "string"}}, "blind": {"type": "boolean", "default": False}, "background": {"type": "boolean", "default": False}, "base": {"type": "string"}, "session": {"type": "string"}}, ["question"])},
-    {"type": "function", "name": "gx_send", "description": "发消息/记假设/记观测/撤回信源(retract_ref)", "inputSchema": _obj({"to": {"type": "string"}, "text": {"type": "string"}, "refs": {"type": "array", "items": {"type": "string"}}, "relation": {"type": "string"}, "hypothesis_id": {"type": "string"}, "prediction": {"type": "object"}, "observation": {"type": "object"}, "retract_ref": {"type": "string"}, "retract_reason": {"type": "string"}}, ["to", "text"])},
-    {"type": "function", "name": "gx_publish", "description": "发布里程碑或终稿（附证据/反证/撤回摘要）", "inputSchema": _obj({"report": {"type": "string"}, "refs": {"type": "array", "items": {"type": "string"}}, "final": {"type": "boolean", "default": False}, "verdict": {"type": "string", "enum": ["SUPPORTED", "REFUTED", "INCONCLUSIVE", "NEGATIVE", "EXPLORATORY"]}, "claims": {"type": "array"}, "retractions": {"type": "array"}, "require_verified": {"type": "boolean", "default": False}}, ["report"])},
+    {"type": "function", "name": "gx_exec", "description": "Shell/Python(out/封存;gpus/bg;apply:)", "inputSchema": _obj({"command": {"type": "string"}, "cwd": {"type": "string"}, "timeout_seconds": {"type": "number"}, "inputs": {"type": "object"}, "gpus": {"type": "integer"}, "bg": {"type": "boolean"}}, ["command"])},
+    {"type": "function", "name": "gx_fetch", "description": "经Clash抓原件返ref", "inputSchema": _obj({"url": {"type": "string"}, "output": {"type": "string"}}, ["url"])},
+    {"type": "function", "name": "gx_find", "description": "查方法/分支/看板;PDF(render=page:N)", "inputSchema": _obj({"query": {"type": "string"}, "kind": {"type": "string"}, "ref": {"type": "string"}})},
+    {"type": "function", "name": "gx_run", "description": "运行方法/脚本(wait/cancel)", "inputSchema": _obj({"method": {"type": "string"}, "inputs": {"type": "array", "items": _EDGE_SCHEMA}, "params": {"type": "object"}, "ops": {"type": "object"}, "op_id": {"type": "string"}, "wait": {"type": "boolean", "default": True}}, ["method"])},
+    {"type": "function", "name": "gx_delegate", "description": "委派子代理/盲审(model/effort/gpus/base/session)", "inputSchema": _obj({"question": {"type": "string"}, "kind": {"type": "string", "enum": ["module", "subagent"], "default": "subagent"}, "module_id": {"type": "string"}, "refs": {"type": "array", "items": {"type": "string"}}, "blind": {"type": "boolean", "default": False}, "background": {"type": "boolean", "default": False}, "base": {"type": "string"}, "session": {"type": "string"}, "model": {"type": "string"}, "effort": {"type": "string"}, "gpus": {"type": "integer"}}, ["question"])},
+    {"type": "function", "name": "gx_send", "description": "消息/假设观测/撤回(retract_ref)", "inputSchema": _obj({"to": {"type": "string"}, "text": {"type": "string"}, "refs": {"type": "array", "items": {"type": "string"}}, "relation": {"type": "string"}, "hypothesis_id": {"type": "string"}, "prediction": {"type": "object"}, "observation": {"type": "object"}, "retract_ref": {"type": "string"}, "retract_reason": {"type": "string"}}, ["to", "text"])},
+    {"type": "function", "name": "gx_publish", "description": "发布里程碑/终稿(证据/撤回)", "inputSchema": _obj({"report": {"type": "string"}, "refs": {"type": "array", "items": {"type": "string"}}, "final": {"type": "boolean", "default": False}, "verdict": {"type": "string", "enum": ["SUPPORTED", "REFUTED", "INCONCLUSIVE", "NEGATIVE", "EXPLORATORY"]}, "claims": {"type": "array"}, "retractions": {"type": "array"}, "require_verified": {"type": "boolean", "default": False}}, ["report"])},
 )
+
+
+def sync_steer_inbox(work_dir: Path, store: Store, run_id: str, *, target_seat: str = "lead") -> list[dict[str, Any]]:
+    """Rebuildable projection of unacked PI steering messages targeting `target_seat` (or 'all') from SQLite outbox."""
+    pending: list[dict[str, Any]] = []
+    for ob in store.pending_outbox(run_id):
+        if ob.get("kind") == "message.sent":
+            p = ob.get("payload") or {}
+            to_s = str(p.get("to") or "lead")
+            if str(p.get("from") or "").lower() == "pi" and to_s in (target_seat, "all"):
+                pending.append({
+                    "event_id": int(ob["event_id"]), "idempotency_key": str(ob["idempotency_key"]),
+                    "to": to_s, "text": str(p.get("text") or ""),
+                    "refs": list(p.get("refs") or ()), "cancel_jobs": bool(p.get("cancel_jobs", False)),
+                })
+    inbox_p = Path(work_dir) / ".gx_steer.inbox"
+    if not pending:
+        inbox_p.unlink(missing_ok=True)
+        return []
+    body = "\n".join(json.dumps(item, ensure_ascii=False) for item in pending) + "\n"
+    if inbox_p.is_file():
+        try:
+            if inbox_p.read_text(encoding="utf-8") == body:
+                return pending
+        except OSError:
+            pass
+    inbox_p.parent.mkdir(parents=True, exist_ok=True)
+    tmp_p = inbox_p.parent / f".gx_steer_{uuid.uuid4().hex[:8]}.tmp"
+    tmp_p.write_text(body, encoding="utf-8")
+    os.replace(tmp_p, inbox_p)
+    return pending
 
 
 def resident_tool_schemas(*, blind: bool = False) -> list[dict[str, Any]]:
@@ -276,7 +307,11 @@ class ResearchSession:
     def dispatch(self, tool_name: str, args: Mapping[str, Any], *, seat_id: str = "lead", issue: str = "default", opened_event_id: int | None = None) -> dict[str, Any]:
         a = dict(args or {})
         if tool_name == "gx_exec":
-            return self.gx_exec(str(a["command"]), cwd=a.get("cwd"), timeout_seconds=(float(a["timeout_seconds"]) if a.get("timeout_seconds") is not None else None), inputs=a.get("inputs"), seat_id=seat_id)
+            return self.gx_exec(
+                str(a["command"]), cwd=a.get("cwd"),
+                timeout_seconds=(float(a["timeout_seconds"]) if a.get("timeout_seconds") is not None else None),
+                inputs=a.get("inputs"), gpus=a.get("gpus"), bg=bool(a.get("bg", False)), seat_id=seat_id,
+            )
         if tool_name == "gx_fetch":
             return self.gx_fetch(str(a["url"]), output=a.get("output"), seat_id=seat_id)
         if tool_name == "gx_find":
@@ -287,7 +322,8 @@ class ResearchSession:
             return self.gx_delegate(
                 str(a["question"]), kind=str(a.get("kind") or "subagent"), module_id=a.get("module_id"),
                 refs=a.get("refs"), blind=bool(a.get("blind", False)), background=bool(a.get("background", False)),
-                base=a.get("base"), session=a.get("session"), seat_id=seat_id, issue=issue,
+                base=a.get("base"), session=a.get("session"), model=a.get("model"), effort=a.get("effort"),
+                gpus=a.get("gpus"), seat_id=seat_id, issue=issue,
             )
         if tool_name == "gx_send":
             return self.gx_send(
@@ -705,6 +741,10 @@ class ResearchSession:
                 out_res["stderr_log_path"] = stderr_log_path
         if lineage_warnings:
             out_res["lineage_warnings"] = lineage_warnings
+        if seat_id == "lead":
+            pi_pending = sync_steer_inbox(self.work_dir, self.store, self.run_id, target_seat="lead")
+            if pi_pending:
+                out_res["pi_steer"] = [{"event_id": m["event_id"], "text": m["text"], "refs": m["refs"]} for m in pi_pending]
         return out_res
 
     def _reap_exec_handle(self, h: Mapping[str, Any], *, rc: int, timed_out: bool = False, cancelled: bool = False, lock: bool = False) -> dict[str, Any]:
@@ -766,9 +806,152 @@ class ResearchSession:
             "hint": f"Command continues running (MCP slice {int(wait_s)}s; zero default kill); call gx_exec('wait:{eid_key}') or gx_exec('cancel:{eid_key}').",
         }
 
+    def _build_exec_env(self, *, out_dir: Path | None = None, extra: Mapping[str, str] | None = None) -> dict[str, str]:
+        sci_py = resolve_default_science_python()
+        shim_dir = _ensure_py_shim_dir(self.work_dir, sci_py)
+        sci_bins = ([shim_dir] if shim_dir else []) + [str(Path(sci_py).parent)]
+        py_parts = [str(self.work_dir), *bio_library_paths(), *([os.environ["PYTHONPATH"]] if os.environ.get("PYTHONPATH") else ())]
+        env = {
+            "PATH": os.pathsep.join(dict.fromkeys([*sci_bins, *(p for p in os.environ.get("PATH", "").split(os.pathsep) if p)])),
+            "GX_WORK_DIR": str(self.work_dir),
+            "PYTHONPATH": os.pathsep.join(dict.fromkeys(py_parts)),
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "HTTP_PROXY": os.environ.get("HTTP_PROXY") or CLASH_HTTP_PROXY,
+            "HTTPS_PROXY": os.environ.get("HTTPS_PROXY") or CLASH_HTTP_PROXY,
+            "ALL_PROXY": os.environ.get("ALL_PROXY") or CLASH_SOCKS_PROXY,
+            "NO_PROXY": "localhost,127.0.0.1,::1",
+        }
+        if out_dir is not None:
+            env["GX_OUT_DIR"] = str(out_dir)
+        if extra:
+            env.update(extra)
+        return env
+
+    def _exec_via_compute(
+        self, command: str, *, run_cwd: Path, timeout_seconds: float | None,
+        inputs: Mapping[str, Any] | Sequence[str] | None, gpus: int, bg: bool, seat_id: str,
+    ) -> dict[str, Any]:
+        """Run an arbitrary shell/Python command via unified detached v2 ComputeEngine (zero plugin ceremony)."""
+        from ..v2.compute import BoundCall, NamedInputEdge
+        from ..v2.ops_policy import compute_science_key, resolve_policy
+        from .catalog import v3_limits_provider
+
+        raw_refs: list[str] = []
+        if isinstance(inputs, Mapping):
+            for vals in inputs.values():
+                raw_refs.extend([str(vals)] if isinstance(vals, str) else [str(v) for v in (vals or ())])
+        elif isinstance(inputs, str):
+            raw_refs.append(inputs)
+        elif isinstance(inputs, Sequence):
+            raw_refs.extend(str(v) for v in inputs)
+        edges: list[NamedInputEdge] = []
+        for idx, item in enumerate(raw_refs):
+            ed, _w = self._resolve_exec_input_edge(item, base_dir=run_cwd, auto_seal_local=True, seat_id=seat_id)
+            if ed and ed.get("ref"):
+                edges.append(NamedInputEdge(role=f"in_{idx}", artifact_ref=str(ed["ref"]), seq=idx))
+        launch_env = self._build_exec_env(extra={"GX_EXEC_CMD": command})
+        wall_s = max(1, int(round(timeout_seconds))) if timeout_seconds is not None else 300
+        base_res: dict[str, Any] = {"cpu_threads": 1, "wall_seconds": wall_s, "memory_mib": None}
+        if gpus >= 1:
+            g_spec: dict[str, Any] = {"memory_mib": 8192, "scope": "script_gpu"}
+            if gpus > 1:
+                g_spec["count"] = int(gpus)
+            base_res["gpu"] = g_spec
+        resolved = resolve_policy(
+            "exec.shell@1", base_resources=base_res, limits=v3_limits_provider(),
+            enforce_time_limits=(timeout_seconds is not None),
+        )
+        cmd_sha = hashlib.sha256(command.encode("utf-8")).hexdigest()
+        skey = compute_science_key("exec.shell@1", code_closure=cmd_sha, inputs=[{"role": e.role, "seq": e.seq, "sha256": self.artifacts.describe(e.artifact_ref, run_id=self.run_id).sha256} for e in edges], params={"cwd": str(run_cwd)})
+        call_op = f"exec:{uuid.uuid4().hex[:12]}"
+        call = BoundCall(
+            run_id=self.run_id, op_id=call_op, capability_version="exec.shell@1", science_key=skey,
+            resolved=resolved, inputs=tuple(edges), params={},
+            argv_template=("/bin/sh", "-c", 'exec /bin/sh -c "$GX_EXEC_CMD"'),
+            budget_ref=self.budget_ref, cwd=str(run_cwd), launch_env=launch_env,
+        )
+        if gpus >= 1 and self._has_waiting_gpu_gang_job():
+            job = self.engine.submit(call)
+            self._reconcile_and_pump()
+            job = self.engine.get_job(job["job_id"])
+            queued_rule = "gpu_gang_reserved" if job["status"] == "CREATED" else None
+        else:
+            self._reconcile_and_pump()
+            job = self.engine.submit(call)
+            queued_rule = None
+            try:
+                job = self._launch_with_cpu_spread(job["job_id"], 1)
+            except ResourceDenied as exc:
+                rule = str((exc.details or {}).get("rule") or "")
+                if self._is_transient_gpu_denial(rule):
+                    self._requeue_if_unlaunched(job["job_id"])
+                    queued_rule = rule
+                else:
+                    raise
+        out: dict[str, Any] = {
+            "kind": "job", "job_id": job["job_id"], "exec_id": job["job_id"], "detached": True,
+            "gpus": gpus, "status": "QUEUED" if queued_rule else job["status"],
+            **({"queued_reason": queued_rule} if queued_rule else {}),
+        }
+        if bg:
+            return out
+        wait_cap = min(float(wall_s) + 15.0, self._mcp_wait_slice()) if timeout_seconds is not None else self._mcp_wait_slice()
+        if queued_rule:
+            self._wait_for_targets(job_ids=[job["job_id"]], seat_ids=(), mode="all", timeout_seconds=wait_cap)
+            done = self.engine.get_job(job["job_id"])
+        else:
+            done = self.engine.wait(job["job_id"], timeout_seconds=wait_cap)
+        self._reconcile_and_pump()
+        out.update(self.format_job_summary(job["job_id"], materialize=True))
+        if out["status"] not in ("SUCCEEDED", "FAILED", "CANCELLED", "OUTCOME_UNKNOWN"):
+            out["still_running"] = True
+            return out
+        jdir = Path((done.get("exec") or {}).get("job_dir") or "")
+        for lf, key in (("stdout.log", "stdout"), ("stderr.log", "stderr")):
+            if jdir.is_dir() and (lp := jdir / lf).is_file():
+                out[key] = lp.read_text(encoding="utf-8", errors="replace")[-4000:]
+        return out
+
+    def apply_branch(self, target: str, *, seat_id: str = "lead") -> dict[str, Any]:
+        """Conflict-checked, rollback-safe apply of a completed branch checkpoint back into main work_dir."""
+        if seat_id != "lead" or self._seat(seat_id)["blind"]:
+            raise ScopeDenied("only lead seat can apply workspace branches into main work_dir")
+        from .workspaces import apply_workspace
+        self._sync_seats()
+        tgt = str(target or "").strip()
+        cp_map = self._checkpoint_dirs()
+        base_cp_path: Path | None = None
+        src_dir: Path | None = None
+        if tgt in self._seats and not self._seats[tgt].get("blind"):
+            s_info = self._seats[tgt]
+            if s_info.get("completed_event_id") is None:
+                raise SchemaInvalid(f"branch seat {tgt!r} is still running; wait for completion before apply")
+            bcp = s_info.get("base_checkpoint")
+            if bcp and str(bcp) in cp_map and cp_map[str(bcp)].is_dir():
+                base_cp_path = cp_map[str(bcp)]
+            ecp = s_info.get("exit_checkpoint")
+            if ecp and str(ecp) in cp_map and cp_map[str(ecp)].is_dir():
+                src_dir = cp_map[str(ecp)]
+            elif s_info.get("work_dir") and Path(str(s_info["work_dir"])).is_dir():
+                src_dir = Path(str(s_info["work_dir"]))
+        elif tgt in cp_map and cp_map[tgt].is_dir():
+            src_dir = cp_map[tgt]
+            for s_info in self._seats.values():
+                if s_info.get("exit_checkpoint") == tgt and s_info.get("base_checkpoint") in cp_map:
+                    base_cp_path = cp_map[str(s_info["base_checkpoint"])]
+                    break
+        if src_dir is None or base_cp_path is None:
+            raise SchemaInvalid(f"cannot apply branch/checkpoint {tgt!r}: missing base snapshot or immutable exit checkpoint")
+        res = apply_workspace(base_cp_path, src_dir, self.work_dir)
+        if res.get("applied"):
+            with self.store.tx():
+                self.store.append(self.run_id, "workspace.applied", seat_id, {"target": tgt, "base_checkpoint_path": str(base_cp_path), "source_dir": str(src_dir), **res}, subject_id=tgt)
+        return {"kind": "apply", "target": tgt, **res}
+
     def gx_exec(
         self, command: str, *, cwd: str | None = None, timeout_seconds: float | None = None,
-        inputs: Mapping[str, Any] | Sequence[str] | None = None, seat_id: str = "lead",
+        inputs: Mapping[str, Any] | Sequence[str] | None = None, gpus: int | None = None,
+        bg: bool = False, seat_id: str = "lead",
     ) -> dict[str, Any]:
         if timeout_seconds is not None:
             try:
@@ -778,11 +961,13 @@ class ResearchSession:
             if not (0 < tv < float("inf")):
                 raise SchemaInvalid(f"timeout_seconds must be a finite positive number, got {timeout_seconds!r}")
             timeout_seconds = tv
+        if gpus is not None and (isinstance(gpus, bool) or not isinstance(gpus, int) or gpus < 0):
+            raise SchemaInvalid(f"gpus must be a non-negative integer, got {gpus!r}")
 
         seat = self._seat(seat_id)
         if seat["blind"]:
-            if inputs:
-                raise ScopeDenied("blind=True seat cannot attach project-scoped inputs")
+            if inputs or gpus or bg:
+                raise ScopeDenied("blind=True seat cannot attach project inputs, GPUs, or detached bg jobs")
             self._ensure_blind_seat(seat)
             res = self._get_blind_sandbox().exec_command(seat_id, command, timeout_seconds=timeout_seconds)
             with self.store.tx():
@@ -790,6 +975,13 @@ class ResearchSession:
             return res
 
         cmd_s = str(command or "").strip()
+        if cmd_s.startswith("apply:"):
+            return self.apply_branch(cmd_s.split(":", 1)[1].strip(), seat_id=seat_id)
+        if cmd_s.startswith(("wait:gxj_", "cancel:gxj_")):
+            op_k, jid = cmd_s.split(":", 1)
+            if op_k == "cancel":
+                return self.gx_run("cancel", params={"job_id": jid}, seat_id=seat_id)
+            return self.gx_run("wait", params={"job_ids": [jid], "timeout_seconds": timeout_seconds or 120.0}, seat_id=seat_id)
         if cmd_s.startswith(("wait:exec_", "cancel:exec_")):
             op_kind, eid_key = cmd_s.split(":", 1)
             h = self._bg_execs.get(eid_key)
@@ -821,6 +1013,8 @@ class ResearchSession:
             return self._reap_exec_handle(h, rc=rc, lock=True)
 
         run_cwd = (self.work_dir / cwd).resolve() if cwd else self.work_dir
+        if bg or (gpus is not None and gpus >= 1):
+            return self._exec_via_compute(command, run_cwd=run_cwd, timeout_seconds=timeout_seconds, inputs=inputs, gpus=int(gpus or 0), bg=bool(bg), seat_id=seat_id)
         raw_map: dict[str, list[str]] = {}
         if inputs is not None:
             if isinstance(inputs, Mapping):
@@ -856,18 +1050,7 @@ class ResearchSession:
                                 lineage_warnings.append(warn)
                     input_rules.append((pat, edges, unres))
                 before = _snap_out()
-                sci_py = resolve_default_science_python()
-                shim_dir = _ensure_py_shim_dir(self.work_dir, sci_py)
-                sci_bins = ([shim_dir] if shim_dir else []) + [str(Path(sci_py).parent)]
-                py_parts = [str(self.work_dir), *bio_library_paths(), *([os.environ["PYTHONPATH"]] if os.environ.get("PYTHONPATH") else ())]
-                env = {
-                    **os.environ,
-                    "PATH": os.pathsep.join(dict.fromkeys([*sci_bins, *(p for p in os.environ.get("PATH", "").split(os.pathsep) if p)])),
-                    "GX_WORK_DIR": str(self.work_dir), "GX_OUT_DIR": str(out_dir),
-                    "PYTHONPATH": os.pathsep.join(dict.fromkeys(py_parts)), "PYTHONDONTWRITEBYTECODE": "1",
-                }
-                for k, v in (("HTTP_PROXY", CLASH_HTTP_PROXY), ("HTTPS_PROXY", CLASH_HTTP_PROXY), ("ALL_PROXY", CLASH_SOCKS_PROXY), ("NO_PROXY", "localhost,127.0.0.1,::1")):
-                    env.setdefault(k, v)
+                env = {**os.environ, **self._build_exec_env(out_dir=out_dir)}
                 exec_id = f"exec_{uuid.uuid4().hex[:10]}"
                 bg_dir = self.work_dir / ".gx_exec_runs"
                 bg_dir.mkdir(exist_ok=True)
@@ -1293,22 +1476,22 @@ class ResearchSession:
             out.append(e)
         return out
 
-    def _launch_with_cpu_spread(self, job_id: str, cpu_threads: int) -> dict[str, Any]:
+    def _launch_with_cpu_spread(self, job_id: str, cpu_threads: int, *, gpu_opts: Mapping[str, Any] | None = None) -> dict[str, Any]:
         """Spread concurrent jobs across least-loaded CPU cores at launch boundary (multi-process safe, STAGE0_DIFF=0)."""
         cur_job = self.engine.get_job(job_id)
         if cur_job["status"] != "CREATED":
-            return self.engine.launch(job_id, owner="host")
+            return self.engine.launch(job_id, owner="host", gpu_opts=gpu_opts)
         if not (hasattr(os, "sched_getaffinity") and hasattr(os, "sched_setaffinity")):
-            return self.engine.launch(job_id, owner="host")
+            return self.engine.launch(job_id, owner="host", gpu_opts=gpu_opts)
         with _CPU_LAUNCH_LOCK:
             try:
                 orig_aff = set(os.sched_getaffinity(0))
             except OSError:
-                return self.engine.launch(job_id, owner="host")
+                return self.engine.launch(job_id, owner="host", gpu_opts=gpu_opts)
             avail = sorted(orig_aff)
             needed = max(1, int(cpu_threads))
             if len(avail) < needed:
-                return self.engine.launch(job_id, owner="host")
+                return self.engine.launch(job_id, owner="host", gpu_opts=gpu_opts)
             now_s = time.time()
             # Serialize core reservation across BOTH threads AND separate OS processes via SQLite BEGIN IMMEDIATE!
             chosen: list[int] | None = None
@@ -1350,11 +1533,11 @@ class ResearchSession:
                     cur_ex["cpu_cores_ts"] = now_s
                     self.store.conn.execute("UPDATE jobs SET exec_json=? WHERE job_id=?", (strict_json_dumps(cur_ex), job_id))
             if chosen is None:
-                return self.engine.launch(job_id, owner="host")
+                return self.engine.launch(job_id, owner="host", gpu_opts=gpu_opts)
             try:
                 if len(chosen) < len(avail):
                     os.sched_setaffinity(0, set(chosen))
-                return self.engine.launch(job_id, owner="host")
+                return self.engine.launch(job_id, owner="host", gpu_opts=gpu_opts)
             except BaseException:
                 # Release reserved cpu_cores AND cancel unstarted CREATED job so budget reservation is never stranded!
                 try:
@@ -1833,6 +2016,16 @@ class ResearchSession:
                 if oref_p and not self.store.conn.execute("SELECT 1 FROM events WHERE run_id=? AND kind='job.reused' AND subject_id=? LIMIT 1", (self.run_id, oref_p)).fetchone():
                     self.store.append(self.run_id, "job.reused", "engine", {"reused_from_global_cache": True, "promoted_method": ex.get("promoted_method"), "output_name": oname_p, "ref": oref_p, "origin_meta": dict(prom_origin)}, subject_id=oref_p)
 
+    def _has_waiting_gpu_gang_job(self, *, exclude_job_id: str | None = None) -> bool:
+        for r in self.store.conn.execute("SELECT job_id, resources_json FROM jobs WHERE run_id=? AND status='CREATED'", (self.run_id,)).fetchall():
+            if exclude_job_id and str(r["job_id"]) == exclude_job_id:
+                continue
+            res = strict_json_loads(r["resources_json"], require_object=True) if r["resources_json"] else {}
+            gres = res.get("gpu")
+            if isinstance(gres, Mapping) and int(gres.get("count") or 1) > 1:
+                return True
+        return False
+
     def _reconcile_and_pump(self) -> list[str]:
         """Reconcile finished jobs, attach promoted lineage, write-through global cache, and launch queued CREATED jobs."""
         try:
@@ -1845,12 +2038,45 @@ class ResearchSession:
             if self._global_cache_dir() is not None:
                 self._publish_job_cache_from_db(jid_s)
         launched: list[str] = []
-        for r in self.store.conn.execute("SELECT job_id, resources_json FROM jobs WHERE run_id=? AND status='CREATED' ORDER BY rowid ASC", (self.run_id,)).fetchall():
+        queued_rows = self.store.conn.execute("SELECT job_id, resources_json FROM jobs WHERE run_id=? AND status='CREATED' ORDER BY rowid ASC", (self.run_id,)).fetchall()
+        free_uuids: set[str] | None = None
+        reserved_gang = 0
+        reserved_uuids: set[str] = set()
+        alloc = getattr(self.engine, "gpu_allocator", None)
+        if alloc is not None and any((strict_json_loads(r["resources_json"], require_object=True) if r["resources_json"] else {}).get("gpu") is not None for r in queued_rows):
+            try:
+                probe_fn = getattr(alloc, "_device_probe", None)
+                devs = list((probe_fn(1.5) if callable(probe_fn) else {}).get("devices") or ())
+                all_held = {s["uuid"] for s in alloc.list_slots()}
+                free_uuids = {str(d["uuid"]) for d in devs if d.get("uuid") and str(d["uuid"]) not in all_held}
+            except Exception:
+                free_uuids = None
+        for r in queued_rows:
             jid = str(r["job_id"])
             try:
                 res = strict_json_loads(r["resources_json"], require_object=True) if r["resources_json"] else {}
-                self._launch_with_cpu_spread(jid, int(res.get("cpu_threads") or 1))
+                g_res = res.get("gpu")
+                need_g = max(1, int(g_res.get("count") or 1)) if isinstance(g_res, Mapping) else 0
+                exp_gpu = (res.get("guard_policy") or {}).get("expected_gpu")
+                pinned_u = {u.strip() for u in str(exp_gpu.get("uuid") or "").split(",") if u.strip()} if isinstance(exp_gpu, Mapping) else set()
+                if need_g > 0 and free_uuids is not None:
+                    avail_unreserved = free_uuids - reserved_uuids
+                    if pinned_u:
+                        if (pinned_u & reserved_uuids) or (reserved_gang > 0 and len(avail_unreserved - pinned_u) < reserved_gang):
+                            continue
+                    elif reserved_gang > 0 and (len(avail_unreserved) - reserved_gang) < need_g:
+                        continue
+                    elif reserved_uuids and len(avail_unreserved) < need_g:
+                        continue
+                launch_gopts = {"exclude_uuids": sorted(reserved_uuids)} if (need_g > 0 and reserved_uuids and not pinned_u) else None
+                if launch_gopts:
+                    self._launch_with_cpu_spread(jid, int(res.get("cpu_threads") or 1), gpu_opts=launch_gopts)
+                else:
+                    self._launch_with_cpu_spread(jid, int(res.get("cpu_threads") or 1))
                 launched.append(jid)
+                if need_g > 0 and free_uuids is not None and alloc is not None:
+                    for sl in alloc.slots_for_job(jid):
+                        free_uuids.discard(str(sl["uuid"]))
             except ResourceDenied as exc:
                 rule = str((exc.details or {}).get("rule") or "")
                 self._requeue_if_unlaunched(jid)
@@ -1859,6 +2085,10 @@ class ResearchSession:
                         self.engine.cancel(jid, reason=f"resource_denied:{rule or 'permanent'}")
                     except Exception:
                         pass
+                elif pinned_u:
+                    reserved_uuids.update(pinned_u)
+                elif need_g > 1:
+                    reserved_gang += need_g
             except Exception:
                 continue
         return launched
@@ -2222,15 +2452,21 @@ class ResearchSession:
                     if cur_ex_w != orig_ex:
                         self.store.conn.execute("UPDATE jobs SET exec_json=? WHERE job_id=?", (strict_json_dumps(cur_ex_w), job["job_id"]))
         queued_rule: str | None = None
-        try:
-            job = self._launch_with_cpu_spread(job["job_id"], int(call.resolved.cpu_threads))
-        except ResourceDenied as exc:
-            rule = str((exc.details or {}).get("rule") or "")
-            if self._is_transient_gpu_denial(rule):
-                self._requeue_if_unlaunched(job["job_id"])
-                queued_rule = rule
-            else:
-                raise
+        if call.resolved.gpu is not None and self._has_waiting_gpu_gang_job(exclude_job_id=job["job_id"]):
+            self._reconcile_and_pump()
+            job = self.engine.get_job(job["job_id"])
+            if job["status"] == "CREATED":
+                queued_rule = "gpu_gang_reserved"
+        else:
+            try:
+                job = self._launch_with_cpu_spread(job["job_id"], int(call.resolved.cpu_threads))
+            except ResourceDenied as exc:
+                rule = str((exc.details or {}).get("rule") or "")
+                if self._is_transient_gpu_denial(rule):
+                    self._requeue_if_unlaunched(job["job_id"])
+                    queued_rule = rule
+                else:
+                    raise
         if "heldout_seeds" in p_dict:
             with self.store.tx():
                 self.store.append(self.run_id, "refold.scheduled", seat_id, {"issue": issue, "job_id": job["job_id"], "search_seeds": parse_seeds(p_dict.get("search_seeds")), "heldout_seeds": effective_seeds}, subject_id=job["job_id"])
@@ -2292,12 +2528,15 @@ class ResearchSession:
     def gx_delegate(
         self, question: str, *, kind: str = "subagent", module_id: str | None = None, refs: Sequence[str] | None = None,
         blind: bool = False, background: bool = False, base: str | None = None, session: str | None = None,
+        model: str | None = None, effort: str | None = None, gpus: int | None = None,
         seat_id: str = "lead", issue: str = "default",
     ) -> dict[str, Any]:
         parent = self._seat(seat_id)
         eff_blind = bool(blind or parent["blind"])
-        if eff_blind and (base or session):
-            raise ScopeDenied("blind=True seat cannot use workspace base or warm session resume/fork")
+        if gpus is not None and (isinstance(gpus, bool) or not isinstance(gpus, int) or gpus < 0):
+            raise SchemaInvalid(f"gpus must be a non-negative integer, got {gpus!r}")
+        if eff_blind and (base or session or (gpus and gpus > 0)):
+            raise ScopeDenied("blind=True seat cannot use workspace base, warm session resume/fork, or GPUs")
         ref_list = list(refs or ())
         if parent["blind"]:
             allowed = set(parent.get("allowed_refs") or ())
@@ -2376,6 +2615,39 @@ class ResearchSession:
                 session_mode = "fork"
 
         ev_kind = "module.opened" if kind == "module" else "subagent.spawned"
+        eff_model = str(model).strip() if model else None
+        eff_effort = str(effort).strip() if effort else None
+        eff_gpus = int(gpus) if (gpus is not None and gpus > 0) else 0
+        seat_gpu_lease: dict[str, Any] | None = None
+        if eff_gpus > 0 and not eff_blind:
+            if self.engine.gpu_allocator is None:
+                raise ResourceDenied("gx_delegate(gpus>0) requires a configured GpuAllocator", details={"rule": "gpu_allocator_missing"})
+            from ..capabilities import procs as _gx_procs
+            seat_lease_id = f"seat:{child_id}:{uuid.uuid4().hex[:8]}"
+            acq = self.engine.gpu_allocator.acquire(
+                seat_lease_id, 8192, count=eff_gpus,
+                owner_meta={
+                    "run_id": self.run_id, "seat_id": child_id, "kind": "seat_lease",
+                    "creator_pid": os.getpid(), "creator_started": _gx_procs.process_start_ticks(os.getpid(), raise_unreadable=False),
+                },
+            )
+            seat_gpu_lease = {
+                "db_path": str(self.engine.gpu_allocator.path),
+                "job_id": seat_lease_id,
+                "uuids": list(acq.get("uuids") or (acq["uuid"],)),
+                "slots": [{"uuid": s["uuid"], "slot": s["slot"], "token": s["token"]} for s in (acq.get("slots") or (acq,))],
+            }
+
+        def _release_seat_gpu_lease(*, never_started: bool = False) -> None:
+            if not seat_gpu_lease or self.engine.gpu_allocator is None:
+                return
+            try:
+                self.engine.gpu_allocator.release_job_slots(
+                    str(seat_gpu_lease["job_id"]), list(seat_gpu_lease["slots"]), never_started=never_started,
+                )
+            except Exception:
+                pass
+
         payload = {
             "issue": issue, "seat_id": child_id, "module_id": module_id or (child_id if kind == "module" else None),
             "parent": seat_id, "question": question, "refs": ref_list, "blind": eff_blind,
@@ -2383,11 +2655,18 @@ class ResearchSession:
             **({"work_dir": str(branch_work_dir)} if branch_work_dir is not None else {}),
             **({"base_checkpoint": base_cp_id} if base_cp_id else {}),
             **({"session_mode": session_mode, "target_seat_id": target_seat_id} if session_mode else {}),
+            **({"model": eff_model} if eff_model else {}),
+            **({"effort": eff_effort} if eff_effort else {}),
+            **({"gpus": eff_gpus} if eff_gpus else {}),
         }
-        with self.store.tx():
-            eid = self.store.append(self.run_id, ev_kind, seat_id, payload, subject_id=child_id)
-            self.store.enqueue_outbox(f"wakeup:{self.run_id}:{child_id}:{eid}", eid)
-        self._sync_seats()
+        try:
+            with self.store.tx():
+                eid = self.store.append(self.run_id, ev_kind, seat_id, payload, subject_id=child_id)
+                self.store.enqueue_outbox(f"wakeup:{self.run_id}:{child_id}:{eid}", eid)
+            self._sync_seats()
+        except Exception:
+            _release_seat_gpu_lease(never_started=True)
+            raise
 
         def _capture_exit_cp() -> tuple[str | None, str | None, list[str], str | None]:
             if eff_blind or branch_work_dir is None or base_cp_path is None or not branch_work_dir.is_dir():
@@ -2426,15 +2705,25 @@ class ResearchSession:
             "seat_id": child_id, "kind": kind, "blind": eff_blind, "event_id": eid, "refs": ref_list, "sandbox": sandbox_info,
             **({"work_dir": str(branch_work_dir), "base_checkpoint": base_cp_id, "base_checkpoint_path": str(base_cp_path) if base_cp_path else None} if branch_work_dir is not None else {}),
             **({"session_mode": session_mode, "target_thread_id": target_thread_id, "target_seat_id": target_seat_id, **({"session_fallback": "local_or_cold"} if not target_thread_id else {})} if session_mode else {}),
+            **({"model": eff_model} if eff_model else {}),
+            **({"effort": eff_effort} if eff_effort else {}),
+            **({"gpus": eff_gpus, "gpu_uuids": ",".join(seat_gpu_lease["uuids"]), "gpu_lease": seat_gpu_lease} if seat_gpu_lease else ({"gpus": eff_gpus} if eff_gpus else {})),
         }
         if self._child_runner is not None:
             if background:
                 db_path, run_id_local = self.store.path, self.run_id
                 res.update({"background": True, "parent": seat_id, "issue": issue})
-                def _persist_bg(cres: Any = None, err: Exception | None = None) -> None:
-                    persist_subagent_completion(db_path, run_id_local, seat_id=child_id, parent=seat_id, issue=issue, blind=eff_blind, opened_event_id=eid, **_subagent_done_args(cres, err))
+                def _persist_bg(cres: Any = None, err: Exception | None = None, *, never_started: bool = False) -> None:
+                    try:
+                        persist_subagent_completion(db_path, run_id_local, seat_id=child_id, parent=seat_id, issue=issue, blind=eff_blind, opened_event_id=eid, **_subagent_done_args(cres, err))
+                    finally:
+                        _release_seat_gpu_lease(never_started=never_started)
                 if getattr(self._child_runner, "_supports_detached_bg", False):
-                    det = self._child_runner(child_id, question, res)
+                    try:
+                        det = self._child_runner(child_id, question, res)
+                    except Exception as exc:
+                        _persist_bg(err=exc, never_started=True)
+                        raise
                     if isinstance(det, Mapping) and det.get("detached"):
                         if eff_blind:
                             self._has_detached_blind = True
@@ -2472,13 +2761,19 @@ class ResearchSession:
                         res["changed_files"] = info_d["changed_files"]
                     if info_d.get("codex_thread_id"):
                         res["codex_thread_id"] = info_d["codex_thread_id"]
+                child_ran = False
                 try:
                     cres = self._child_runner(child_id, question, res)
+                    child_ran = True
                 except Exception as exc:
                     _append_child_done(err=exc)
                     raise
+                finally:
+                    _release_seat_gpu_lease(never_started=not child_ran or not getattr(self._child_runner, "_binds_gpu_lease", False))
                 res["child_result"] = cres
                 _append_child_done(cres=cres)
+        else:
+            _release_seat_gpu_lease(never_started=True)
         return res
 
     def active_background_children(self) -> list[str]:

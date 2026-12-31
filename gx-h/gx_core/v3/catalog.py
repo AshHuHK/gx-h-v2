@@ -967,13 +967,16 @@ class MethodSpec:
             if isinstance(req_gpu_mib, bool) or not isinstance(req_gpu_mib, int) or req_gpu_mib <= 0:
                 raise SchemaInvalid(f"ops.gpu_mib must be a positive integer, got {req_gpu_mib!r}")
             eff_base_resources["gpu"] = {"memory_mib": int(req_gpu_mib), "scope": str(req_gpu_scope or "script_gpu")}
+        elif req_gpu_count is not None and eff_base_resources.get("gpu") is None:
+            eff_base_resources["gpu"] = {"memory_mib": 8192, "scope": str(req_gpu_scope or "script_gpu")}
         g_spec = dict(eff_base_resources["gpu"]) if isinstance(eff_base_resources.get("gpu"), Mapping) else None
-        raw_g_cnt = req_gpu_count if req_gpu_count is not None else (g_spec.pop("count", 1) if g_spec is not None else None)
+        default_g_cnt = g_spec.pop("count", 1) if g_spec is not None else None
+        raw_g_cnt = req_gpu_count if req_gpu_count is not None else default_g_cnt
         if raw_g_cnt is not None:
             if isinstance(raw_g_cnt, bool) or not isinstance(raw_g_cnt, int) or raw_g_cnt < 1:
                 raise SchemaInvalid(f"gpu.count must be an integer >= 1, got {raw_g_cnt!r}")
-            if raw_g_cnt > 1:
-                raise SchemaInvalid(f"single-job multi-GPU (count={raw_g_cnt}) requires Stage 0 multi-slot upgrade; launch {raw_g_cnt} concurrent 1-GPU jobs with wait=False instead")
+            if g_spec is not None and raw_g_cnt > 1:
+                g_spec["count"] = int(raw_g_cnt)
         if g_spec is not None:
             eff_base_resources["gpu"] = g_spec
         raw_timeout = eff_ops.pop("timeout_seconds", None)
@@ -1288,8 +1291,26 @@ class UnifiedCatalog:
             self._promoted_origins.pop(stale_id, None)
         self._promoted_ids = live_ids
 
-    def _ensure_installed(self) -> None:
+    def _ensure_library_methods(self) -> None:
+        """Load zero-ceremony gx_libs/methods/ and promoted methods without scanning 224 legacy plugins."""
         self._sync_promoted()
+        if getattr(self, "_libs_loaded", False) or not self._load_installed:
+            return
+        self._libs_loaded = True
+        mdir = harness_root() / "gx_libs" / "methods"
+        if mdir.is_dir():
+            for pyf in sorted(mdir.rglob("*.py")):
+                if any(part.startswith("_") for part in pyf.relative_to(mdir).parts):
+                    continue
+                try:
+                    sp = load_python_script_spec(pyf)
+                    if sp.method_id not in self._methods:
+                        self._methods[sp.method_id] = sp
+                except Exception:
+                    continue
+
+    def _ensure_installed(self) -> None:
+        self._ensure_library_methods()
         if self._installed_loaded or not self._load_installed:
             return
         self._installed_loaded = True
@@ -1320,18 +1341,6 @@ class UnifiedCatalog:
                         self._methods[cap_ver] = load_installed_method_spec(cat, key, cap_ver)
                     except Exception:
                         continue
-        # Also discover optional zero-ceremony library methods in gx_libs/methods/ (including domain subdirs like bio/, chem/, omics/)
-        mdir = harness_root() / "gx_libs" / "methods"
-        if mdir.is_dir():
-            for pyf in sorted(mdir.rglob("*.py")):
-                if any(part.startswith("_") for part in pyf.relative_to(mdir).parts):
-                    continue
-                try:
-                    sp = load_python_script_spec(pyf)
-                    if sp.method_id not in self._methods:
-                        self._methods[sp.method_id] = sp
-                except Exception:
-                    continue
 
     def add_tool(self, name: str, fn: Callable[..., Any], *, description: str = "", kind: str = "tool") -> dict[str, Any]:
         meta = {"id": name, "kind": kind, "description": description or (fn.__doc__ or "").strip().splitlines()[0] if (description or fn.__doc__) else ""}
@@ -1350,6 +1359,15 @@ class UnifiedCatalog:
     def get_callable(self, name: str) -> Callable[..., Any] | None:
         item = self._callables.get(name)
         return item[0] if item else None
+
+    def _lookup_loaded_method(self, name: str) -> MethodSpec | None:
+        if name in self._methods:
+            return self._methods[name]
+        matches = [m for mid, m in self._methods.items() if mid.split("@", 1)[0] == name]
+        if matches:
+            matches.sort(key=lambda m: (0 if m.source_mode == "installed" else 1, _version_sort_key(m.capability_version)))
+            return matches[-1]
+        return None
 
     def resolve_method(
         self,
@@ -1375,16 +1393,13 @@ class UnifiedCatalog:
             cand_py = wdir / f"{name}.py"
             if cand_py.is_file():
                 return load_python_script_spec(cand_py, input_roles=input_roles, param_names=param_names)
-        # 3. Installed GX capability or promoted Station Memory method
+        # 3. Zero-ceremony library methods first (avoids scanning 224 legacy plugins on common calls!)
+        self._ensure_library_methods()
+        if (found := self._lookup_loaded_method(name)) is not None:
+            return found
+        # 4. Installed legacy GX capability packages on demand
         self._ensure_installed()
-        if name in self._methods:
-            return self._methods[name]
-        # Match bare capability_id without @version (pick highest semantic version: @10 > @9!)
-        matches = [m for mid, m in self._methods.items() if mid.split("@", 1)[0] == name]
-        if matches:
-            matches.sort(key=lambda m: _version_sort_key(m.capability_version))
-            return matches[-1]
-        return None
+        return self._lookup_loaded_method(name)
 
     def describe_method(self, name: str, *, work_dir: Path | None = None) -> dict[str, Any] | None:
         if name in ("post_filter", "post_filter@builtin"):
@@ -1488,7 +1503,6 @@ class UnifiedCatalog:
         self, *, query: str | None = None, kind: str | None = None, limit: int = 30,
         extra_work_dirs: Sequence[Path] = (), compact: bool = False, include_legacy: bool | None = None,
     ) -> list[dict[str, Any]]:
-        self._ensure_installed()
         kn = {
             "skills": "skill", "methods": "method", "scripts": "script", "tools": "tool", "libraries": "library",
             "macro_modules": "macro_module", "sub_modules": "sub_module", "workflows": "workflow", "databases": "database",
@@ -1497,6 +1511,10 @@ class UnifiedCatalog:
         q_raw = (query or "").strip()
         q_low = q_raw.lower()
         want_legacy = (kn == "legacy") or ("legacy=true" in q_low) or (include_legacy is True)
+        if include_legacy is False and not want_legacy:
+            self._ensure_library_methods()
+        else:
+            self._ensure_installed()
         if "legacy=true" in q_low:
             q_low = re.sub(r"\blegacy\s*=\s*true\b", "", q_low).strip()
         if kn == "legacy":
@@ -1651,7 +1669,7 @@ def build_ambient_station_snapshot(
         except Exception as exc:
             gpu_line = f"Station GPU probe error: {type(exc).__name__} | {py_exe}"
 
-    catalog._ensure_installed()
+    catalog._ensure_library_methods()
     promoted_ids = set(getattr(catalog, "_promoted_ids", set()))
     cand_specs = [sp for sp, _ in catalog._dedup_methods() if sp.tier == "general" or sp.method_id in promoted_ids]
     cand_by_id = {sp.method_id: sp for sp in cand_specs}

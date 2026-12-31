@@ -25,9 +25,10 @@ _GPU_PRAGMAS = (
     "PRAGMA busy_timeout=15000;",
 )
 _GPU_DDL = (
-    "CREATE TABLE gpu_slots(uuid TEXT,slot INTEGER,job_id TEXT NOT NULL UNIQUE,token TEXT NOT NULL,\n"
+    "CREATE TABLE gpu_slots(uuid TEXT,slot INTEGER,job_id TEXT NOT NULL,token TEXT NOT NULL,\n"
     " mib INTEGER NOT NULL,state TEXT NOT NULL,owner_json TEXT NOT NULL,PRIMARY KEY(uuid,slot)) STRICT;\n"
 )
+_GPU_IDX_DDL = "CREATE INDEX IF NOT EXISTS idx_gpu_slots_job ON gpu_slots(job_id);"
 
 
 def try_fence_launch(job_dir: Path, reason: str) -> bool:
@@ -147,9 +148,24 @@ class GpuAllocator:
         self.conn.row_factory = sqlite3.Row
         for pragma in _GPU_PRAGMAS:
             self.conn.execute(pragma)
-        if self.conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='gpu_slots'").fetchone() is None:
+        tbl = self.conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='gpu_slots'").fetchone()
+        if tbl is None:
             with self._tx():
                 self.conn.execute(_GPU_DDL)
+                self.conn.execute(_GPU_IDX_DDL)
+        elif "job_id TEXT NOT NULL UNIQUE" in str(tbl["sql"] or ""):
+            with self._tx():
+                self.conn.execute("ALTER TABLE gpu_slots RENAME TO _gpu_slots_legacy")
+                self.conn.execute(_GPU_DDL)
+                self.conn.execute(
+                    "INSERT INTO gpu_slots(uuid,slot,job_id,token,mib,state,owner_json) "
+                    "SELECT uuid,slot,job_id,token,mib,state,owner_json FROM _gpu_slots_legacy"
+                )
+                self.conn.execute("DROP TABLE _gpu_slots_legacy")
+                self.conn.execute(_GPU_IDX_DDL)
+        else:
+            with self._tx():
+                self.conn.execute(_GPU_IDX_DDL)
         self._device_probe = device_probe or (lambda t: default_device_probe(timeout=t))
         self._apps_probe = compute_apps_probe or (lambda t: default_compute_apps_probe(timeout=t))
         self._group_probe = group_probe or (lambda pgid: resource_guard.group_sample(pgid))
@@ -189,9 +205,13 @@ class GpuAllocator:
         )
         return [self._row_dict(r) for r in rows]
 
+    def slots_for_job(self, job_id: str) -> list[dict[str, Any]]:
+        rows = self.conn.execute("SELECT * FROM gpu_slots WHERE job_id=? ORDER BY uuid, slot", (job_id,)).fetchall()
+        return [self._row_dict(r) for r in rows]
+
     def slot_for_job(self, job_id: str) -> dict[str, Any] | None:
-        row = self.conn.execute("SELECT * FROM gpu_slots WHERE job_id=?", (job_id,)).fetchone()
-        return None if row is None else self._row_dict(row)
+        slots = self.slots_for_job(job_id)
+        return slots[0] if slots else None
 
     def _probe_devices_with_retry(self, *, attempts: int, timeout_s: float, backoff_s: float) -> tuple[list[dict[str, Any]], float]:
         last_reason = "unknown"
@@ -207,32 +227,44 @@ class GpuAllocator:
 
     def acquire(
         self, job_id: str, need_mib: int, *, max_slots: int = 3, min_free_mib: int = 8192,
-        exclusive: bool = False, expected_uuid: str | None = None, owner_meta: Mapping[str, Any] | None = None,
-        max_probe_age_s: float = 5.0, probe_attempts: int = 3, probe_timeout_s: float = 5.0,
-        probe_backoff_s: float = 0.05, max_acquire_rounds: int = 3,
+        exclusive: bool = False, expected_uuid: str | None = None, exclude_uuids: Any = None,
+        owner_meta: Mapping[str, Any] | None = None, count: int = 1, max_probe_age_s: float = 5.0,
+        probe_attempts: int = 3, probe_timeout_s: float = 5.0, probe_backoff_s: float = 0.05, max_acquire_rounds: int = 3,
     ) -> dict[str, Any]:
-        """Lock-free GPU probe + atomic slot reservation before fork."""
+        """Lock-free GPU probe + atomic single- or multi-GPU gang reservation before fork."""
         if isinstance(need_mib, bool) or not isinstance(need_mib, int) or need_mib <= 0 or max_slots < 1:
             raise SchemaInvalid(f"invalid acquire parameters need_mib={need_mib!r} max_slots={max_slots!r}")
+        if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+            raise SchemaInvalid(f"invalid GPU count={count!r}")
+        excl_set = {str(u).strip() for u in (exclude_uuids or ()) if str(u).strip()}
         for _ in range(max(1, max_acquire_rounds)):
             devices, sampled_at = self._probe_devices_with_retry(attempts=probe_attempts, timeout_s=probe_timeout_s, backoff_s=probe_backoff_s)
             if expected_uuid is not None:
-                candidates = [d for d in devices if d["uuid"] == expected_uuid]
-                if not candidates:
+                want_uuids = [u.strip() for u in str(expected_uuid).split(",") if u.strip()]
+                if len(set(want_uuids)) != len(want_uuids):
+                    raise SchemaInvalid(f"duplicate GPU UUID in expected_uuid={expected_uuid!r}")
+                by_u = {d["uuid"]: d for d in devices}
+                missing_u = [u for u in want_uuids if u not in by_u]
+                if missing_u or len(want_uuids) < count:
                     raise ResourceDenied(f"expected GPU UUID {expected_uuid} not found", details={"rule": "gpu_uuid_mismatch"})
+                candidates = [by_u[u] for u in want_uuids]
             else:
                 candidates = sorted(devices, key=lambda d: d["memory_free_mib"], reverse=True)
             with self._tx():
                 if self._monotonic() - sampled_at > max_probe_age_s:
                     continue
-                if self.slot_for_job(job_id) is not None:
+                if self.slots_for_job(job_id):
                     raise ResourceDenied(f"job {job_id} already owns a GPU slot", details={"rule": "duplicate_gpu_slot"})
+                picked: list[tuple[dict[str, Any], int, bool, int]] = []
+                picked_uuids: set[str] = set()
                 last_err: ResourceDenied | None = None
                 for dev in candidates:
                     uuid = dev["uuid"]
+                    if uuid in picked_uuids or (expected_uuid is None and uuid in excl_set):
+                        continue
                     holders = self.list_slots(uuid)
                     used_slots = {h["slot"] for h in holders}
-                    is_excl = bool(exclusive) or (need_mib > int(dev["memory_total_mib"]) // 2)
+                    is_excl = bool(exclusive) or (count > 1) or (need_mib > int(dev["memory_total_mib"]) // 2)
                     if holders and (is_excl or any(h["owner"].get("exclusive") for h in holders)):
                         last_err = ResourceDenied(f"GPU {uuid} exclusive conflict", details={"rule": "gpu_exclusive_conflict"})
                         continue
@@ -247,21 +279,40 @@ class GpuAllocator:
                         last_err = ResourceDenied(f"GPU {uuid} free {eff_free} MiB insufficient", details={"rule": "gpu_free_vram_insufficient"})
                         continue
                     slot = next(s for s in range(max_slots) if s not in used_slots)
+                    picked.append((dev, slot, is_excl, eff_free))
+                    picked_uuids.add(uuid)
+                    if len(picked) == count:
+                        break
+                if len(picked) == count:
                     token = secrets.token_hex(16)
-                    owner = {
-                        **dict(owner_meta or {}), "boot_id": self._boot_id(), "exclusive": is_excl,
-                        "device_name": dev["name"], "device_total_mib": int(dev["memory_total_mib"]),
-                    }
-                    self.conn.execute(
-                        "INSERT INTO gpu_slots(uuid, slot, job_id, token, mib, state, owner_json) VALUES (?, ?, ?, ?, ?, 'RESERVED', ?)",
-                        (uuid, slot, job_id, token, need_mib, strict_json_dumps(owner)),
+                    entries: list[dict[str, Any]] = []
+                    for dev, slot, is_excl, eff_free in picked:
+                        uuid = dev["uuid"]
+                        owner = {
+                            **dict(owner_meta or {}), "boot_id": self._boot_id(), "exclusive": is_excl,
+                            "device_name": dev["name"], "device_total_mib": int(dev["memory_total_mib"]),
+                            "gpu_count": count,
+                        }
+                        self.conn.execute(
+                            "INSERT INTO gpu_slots(uuid, slot, job_id, token, mib, state, owner_json) VALUES (?, ?, ?, ?, ?, 'RESERVED', ?)",
+                            (uuid, slot, job_id, token, need_mib, strict_json_dumps(owner)),
+                        )
+                        entries.append({
+                            "uuid": uuid, "slot": slot, "job_id": job_id, "token": token, "mib": need_mib,
+                            "state": "RESERVED", "device": dev, "owner": owner, "headroom_mib": eff_free - need_mib,
+                        })
+                    return {**entries[0], "uuids": [e["uuid"] for e in entries], "slots": entries}
+                if count > len(devices):
+                    raise ResourceDenied(
+                        f"requested {count} GPUs but node only has {len(devices)}",
+                        details={"rule": "gpu_count_exceeds_node", "needed_gpus": count, "node_gpus": len(devices)},
                     )
-                    return {
-                        "uuid": uuid, "slot": slot, "job_id": job_id, "token": token, "mib": need_mib,
-                        "state": "RESERVED", "device": dev, "owner": owner, "headroom_mib": eff_free - need_mib,
-                    }
                 if last_err is not None:
                     raise last_err
+                raise ResourceDenied(
+                    f"need {count} eligible GPUs, only {len(picked)} available",
+                    details={"rule": "gpu_slots_full", "needed_gpus": count, "available_gpus": len(picked)},
+                )
         raise ResourceDenied("GPU probe remained stale across retries", details={"rule": "gpu_probe_stale"})
 
     def verify_slot_limits(
@@ -302,6 +353,91 @@ class GpuAllocator:
                 (new_state, strict_json_dumps(owner), uuid, slot, job_id, token),
             )
             return {"uuid": uuid, "slot": slot, "job_id": job_id, "token": token, "state": new_state, "owner": owner}
+
+    def bind_job_slots(
+        self, job_id: str, slots: list[Mapping[str, Any]], owner_patch: Mapping[str, Any], *, state: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Atomically update owner metadata & state across ALL GPU slots belonging to a multi-GPU job/seat."""
+        updated: list[dict[str, Any]] = []
+        with self._tx():
+            for sl in slots:
+                uuid, slot, token = str(sl["uuid"]), int(sl["slot"]), str(sl["token"])
+                row = self.conn.execute(
+                    "SELECT state, owner_json FROM gpu_slots WHERE uuid=? AND slot=? AND job_id=? AND token=?",
+                    (uuid, slot, job_id, token),
+                ).fetchone()
+                if row is None:
+                    raise StaleRevision(f"stale or unknown GPU slot token for {job_id}")
+                if row["state"] in ("DRAINING", "HELD_UNKNOWN"):
+                    raise StaleRevision(f"GPU slot for {job_id} is {row['state']}; launch blocked")
+                owner = strict_json_loads(row["owner_json"], require_object=True)
+                owner.update(dict(owner_patch))
+                new_state = state or row["state"]
+                self.conn.execute(
+                    "UPDATE gpu_slots SET state=?, owner_json=? WHERE uuid=? AND slot=? AND job_id=? AND token=?",
+                    (new_state, strict_json_dumps(owner), uuid, slot, job_id, token),
+                )
+                updated.append({"uuid": uuid, "slot": slot, "job_id": job_id, "token": token, "state": new_state, "owner": owner})
+        return updated
+
+    def commit_drained_slots(self, job_id: str, drain_pairs: list[tuple[Mapping[str, Any], Mapping[str, Any]]]) -> bool:
+        """Single-transaction exact-set atomic DELETE for all drained slots of a job/seat (zero partial release!)."""
+        if not drain_pairs:
+            return not self.slots_for_job(job_id)
+        if not all(
+            p.get("proven_gone") is True and p.get("context_clear") is True and p.get("ready_to_release") is True
+            and isinstance(p.get("proof_token"), str) and p["proof_token"]
+            and p.get("uuid") == sl["uuid"] and p.get("slot") == sl["slot"] and p.get("job_id") == job_id
+            for sl, p in drain_pairs
+        ):
+            return False
+        want_keys = {(str(sl["uuid"]), int(sl["slot"])) for sl, _p in drain_pairs}
+        with self._tx():
+            live_rows = self.slots_for_job(job_id)
+            if not live_rows:
+                return True
+            if {(s["uuid"], s["slot"]) for s in live_rows} != want_keys:
+                return False
+            for sl, p in drain_pairs:
+                uuid_s, slot_i, tok_s = str(sl["uuid"]), int(sl["slot"]), str(sl["token"])
+                row = self.conn.execute(
+                    "SELECT state, owner_json FROM gpu_slots WHERE uuid=? AND slot=? AND job_id=? AND token=?",
+                    (uuid_s, slot_i, job_id, tok_s),
+                ).fetchone()
+                if row is None or row["state"] != "DRAINING":
+                    return False
+                owner = strict_json_loads(row["owner_json"], require_object=True)
+                if owner.get("last_drain_token") != p["proof_token"]:
+                    return False
+            for sl, _p in drain_pairs:
+                self.conn.execute(
+                    "DELETE FROM gpu_slots WHERE uuid=? AND slot=? AND job_id=? AND token=?",
+                    (str(sl["uuid"]), int(sl["slot"]), job_id, str(sl["token"])),
+                )
+        return True
+
+    def release_job_slots(
+        self, job_id: str, slots: list[Mapping[str, Any]] | None = None, *,
+        never_started: bool = False, terminate: bool = False, owner_patch: Mapping[str, Any] | None = None,
+    ) -> bool:
+        """Single-transaction exact-set group-atomic drain & release for all slots of a job/seat."""
+        live_all = self.slots_for_job(job_id)
+        if not live_all:
+            return True
+        targets = list(slots) if slots is not None else live_all
+        if {(str(sl["uuid"]), int(sl["slot"])) for sl in targets} != {(s["uuid"], s["slot"]) for s in live_all}:
+            return False
+        proofs = [
+            (
+                sl,
+                self.drain(
+                    str(sl["uuid"]), int(sl["slot"]), job_id, str(sl["token"]),
+                    terminate=terminate, cleanup_timeout_s=0.5, never_started=never_started, owner_patch=owner_patch,
+                ),
+            )
+            for sl in targets
+        ]
+        return self.commit_drained_slots(job_id, proofs)
 
     def _check_context_clear(self, uuid: str, job_id: str, owner: Mapping[str, Any], timeout_s: float) -> tuple[bool, str]:
         reading = self._apps_probe(timeout_s)
@@ -346,7 +482,7 @@ class GpuAllocator:
                 owner.update(dict(owner_patch))
                 if existing_pids or new_pids:
                     owner["pids"] = sorted(existing_pids | new_pids)
-            if never_started:
+            if never_started and not (owner.get("kind") == "seat_lease" and owner.get("launching")):
                 owner["never_started"] = True
             # Increment drain_epoch and clear any older proof so out-of-order probes can NEVER clobber newer state.
             drain_epoch = int(owner.get("drain_epoch") or 0) + 1
@@ -456,24 +592,45 @@ class GpuAllocator:
         return True
 
     def reconcile(self, project_stores: Mapping[str, Store] | None = None) -> dict[str, Any]:
-        """Bidirectional audit across node `gpu_slots` and project DBs without releasing unproven slots."""
+        """Bidirectional group-atomic audit across node `gpu_slots` and project DBs without releasing unproven slots."""
         stores = dict(project_stores or {})
         released, held_unknown, active, missing_slots = [], [], [], []
+        by_job: dict[str, list[dict[str, Any]]] = {}
         for entry in self.list_slots():
-            job_id, owner = entry["job_id"], entry["owner"]
+            by_job.setdefault(entry["job_id"], []).append(entry)
+        for job_id, entries in by_job.items():
+            owner = entries[0]["owner"]
+            # Seat leases (heterogeneous child branches): verify real child or creator liveness; release crashed RESERVED!
+            if owner.get("kind") == "seat_lease":
+                r_pid, r_ticks = owner.get("runner_pid"), owner.get("runner_started")
+                if isinstance(r_pid, int) and r_ticks and self._pid_start(r_pid) == str(r_ticks):
+                    active.append(job_id)
+                    continue
+                if all(e["state"] == "RESERVED" for e in entries) and not r_pid:
+                    c_pid, c_ticks = owner.get("creator_pid"), owner.get("creator_started")
+                    if isinstance(c_pid, int) and c_ticks and self._pid_start(c_pid) == str(c_ticks):
+                        active.append(job_id)
+                        continue
+                    if self.release_job_slots(job_id, entries, never_started=True):
+                        released.append(job_id)
+                    else:
+                        held_unknown.append(job_id)
+                    continue
+                if self.release_job_slots(job_id, entries, terminate=False, never_started=False):
+                    released.append(job_id)
+                else:
+                    held_unknown.append(job_id)
+                continue
             st = stores.get(str(owner.get("project_db"))) if owner.get("project_db") is not None else None
             job_row = st.conn.execute("SELECT status FROM jobs WHERE job_id=?", (job_id,)).fetchone() if st else None
             jdir = Path(owner["job_dir"]) if owner.get("job_dir") else None
-            # Only treat RESERVED slot as never-started if atomic O_CREAT|O_EXCL fence succeeds!
-            if entry["state"] == "RESERVED" and (job_row is None or job_row["status"] in ("CREATED", "SUBMITTING", "FAILED", "CANCELLED")):
+            # Only treat RESERVED slots as never-started if atomic O_CREAT|O_EXCL fence succeeds!
+            if all(e["state"] == "RESERVED" for e in entries) and (job_row is None or job_row["status"] in ("CREATED", "SUBMITTING", "FAILED", "CANCELLED")):
                 fenced = True if jdir is None else try_fence_launch(jdir, "fenced-by-gpu-reconcile")
                 if fenced:
-                    # Confirm slot is still RESERVED before declaring never_started.
-                    live = self.slot_for_job(job_id)
-                    if live is not None and live["state"] == "RESERVED":
-                        proof = self.drain(entry["uuid"], entry["slot"], job_id, entry["token"], never_started=True)
-                        if proof["ready_to_release"]:
-                            self.release(entry["uuid"], entry["slot"], job_id, entry["token"], drain_proof=proof)
+                    live_all = self.slots_for_job(job_id)
+                    if live_all and all(s["state"] == "RESERVED" for s in live_all):
+                        if self.release_job_slots(job_id, entries, never_started=True):
                             released.append(job_id)
                             continue
             if job_row is not None and job_row["status"] == "RUNNING":
@@ -481,17 +638,20 @@ class GpuAllocator:
                 if isinstance(r_pid, int) and r_ticks and self._pid_start(r_pid) == str(r_ticks):
                     active.append(job_id)
                     continue
-            proof = self.drain(entry["uuid"], entry["slot"], job_id, entry["token"], terminate=False, cleanup_timeout_s=0.5)
-            if proof["ready_to_release"]:
-                self.release(entry["uuid"], entry["slot"], job_id, entry["token"], drain_proof=proof)
+            if self.release_job_slots(job_id, entries, terminate=False, never_started=False):
                 released.append(job_id)
             else:
                 held_unknown.append(job_id)
-        held_jobs = {e["job_id"] for e in self.list_slots()}
+        held_by_job: dict[str, set[str]] = {}
+        for e in self.list_slots():
+            held_by_job.setdefault(e["job_id"], set()).add(e["uuid"])
         for st in stores.values():
             for r in st.conn.execute("SELECT job_id, resources_json FROM jobs WHERE status='RUNNING'").fetchall():
-                if strict_json_loads(r["resources_json"], require_object=True).get("gpu") is not None and r["job_id"] not in held_jobs:
-                    missing_slots.append(r["job_id"])
+                gres = strict_json_loads(r["resources_json"], require_object=True).get("gpu")
+                if gres is not None:
+                    want_cnt = max(1, int(gres.get("count") or 1)) if isinstance(gres, Mapping) else 1
+                    if len(held_by_job.get(r["job_id"], ())) < want_cnt:
+                        missing_slots.append(r["job_id"])
         return {"released": released, "held_unknown": held_unknown, "active": active, "missing_slots": missing_slots}
 
 

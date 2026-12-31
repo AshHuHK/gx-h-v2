@@ -27,7 +27,7 @@ from ..v2.gpu_allocator import GpuAllocator
 from ..v2.store import open_store, strict_json_dumps, strict_json_loads
 from .catalog import build_ambient_station_snapshot, v3_limits_provider
 from .evidence import compact_publish_receipt, fold_with_provenance, scan_all_events
-from .session import CLASH_HTTP_PROXY, ResearchSession
+from .session import CLASH_HTTP_PROXY, ResearchSession, sync_steer_inbox
 
 SYSTEM_PROMPT_LEAD = (
     "You are an autonomous Principal Investigator / Scientific Lead working with GX v3. "
@@ -305,12 +305,20 @@ class ResearchAgentLoop:
         """Ack outbox entries ONLY AFTER the corresponding event has been persisted into the target seat's dialogue."""
         if not delivered_eids:
             return
+        acked_any = False
         for ob in self.session.store.pending_outbox(self.session.run_id):
             oeid = int(ob["event_id"])
             if oeid in delivered_eids:
                 self.session.store.ack(str(ob["idempotency_key"]))
+                acked_any = True
             elif ob["kind"] in ("subagent.spawned", "module.opened") and (ob.get("payload") or {}).get("seat_id") == seat_id:
                 self.session.store.ack(str(ob["idempotency_key"]))
+                acked_any = True
+        if acked_any and seat_id == "lead":
+            try:
+                sync_steer_inbox(self.session.work_dir, self.session.store, self.session.run_id)
+            except Exception:
+                pass
 
     def _has_in_flight_work(self) -> bool:
         row = self.session.store.conn.execute(
@@ -328,6 +336,13 @@ class ResearchAgentLoop:
             prompt = f"Delegated task: {question}\nAttached artifact refs: {refs}"
         else:
             prompt = question
+        child_llm = self.llm
+        req_model = info.get("model")
+        if req_model and isinstance(self.llm, OpenAICompatibleLLM) and str(req_model) != self.llm.model:
+            from .mcp_server import resolve_child_route
+            rt = resolve_child_route(str(req_model), info.get("effort"), default_model=self.llm.model, default_effort="high")
+            api_k = os.environ.get(str(rt.get("api_key_env") or "")) if rt.get("api_key_env") else self.llm.api_key
+            child_llm = OpenAICompatibleLLM(model=str(rt["model"]), api_key=api_k, base_url=rt.get("base_url") or self.llm.base_url)
         target_wd = Path(str(info["work_dir"])) if (not blind and info.get("work_dir")) else self.session.work_dir
         if (info.get("background") and threading.current_thread() is not threading.main_thread()) or (target_wd != self.session.work_dir):
             bg_store = open_store(self.session.store.path)
@@ -338,22 +353,45 @@ class ResearchAgentLoop:
                 bg_eng = ComputeEngine(bg_store, bg_arts, bg_bud, self.session.engine.jobs_root, verifier_registry=self.session.engine.verifier_registry, gpu_allocator=bg_gpu, limits_provider=v3_limits_provider)
                 bg_sess = ResearchSession(bg_store, bg_arts, bg_bud, bg_eng, run_id=self.session.run_id, work_dir=target_wd, budget_ref=self.session.budget_ref, catalog=None, blind_root=self.session._blind_root, fetch_transport=self.session._fetch_transport, unshare_bin=self.session._unshare_bin)
                 try:
-                    bg_loop = ResearchAgentLoop(bg_sess, self.llm, issue=self.issue, system_prompt=self.system_prompt)
+                    bg_loop = ResearchAgentLoop(bg_sess, child_llm, issue=self.issue, system_prompt=self.system_prompt)
                     return bg_loop.run(prompt, seat_id=child_seat_id, max_turns=None, wait_for_jobs=False)
                 finally:
                     bg_sess.close()
             finally:
                 bg_store.close()
+        if child_llm is not self.llm:
+            return ResearchAgentLoop(self.session, child_llm, issue=self.issue, system_prompt=self.system_prompt).run(prompt, seat_id=child_seat_id, max_turns=None, wait_for_jobs=False)
         return self.run(prompt, seat_id=child_seat_id, max_turns=None, wait_for_jobs=False)
 
-    def send_pi_message(self, text: str, *, to: str = "lead", refs: Sequence[str] = ()) -> int:
-        """Allow PI to steer or inject new data mid-run at any time."""
+    def cancel_active_jobs(self, *, reason: str = "pi_urgent_cancel") -> dict[str, Any]:
+        """Explicitly cancel active jobs and report exact cancelled/failed IDs without hiding errors."""
+        cancelled, failed = [], []
+        for r in self.session.store.conn.execute(
+            "SELECT job_id FROM jobs WHERE run_id=? AND status IN ('CREATED','SUBMITTING','RUNNING')",
+            (self.session.run_id,),
+        ).fetchall():
+            jid = str(r["job_id"])
+            try:
+                done = self.session.engine.cancel(jid, owner="host", reason=reason)
+                cancelled.append({"job_id": jid, "status": done["status"]})
+            except Exception as exc:
+                failed.append({"job_id": jid, "error": f"{type(exc).__name__}: {exc}"})
+        return {"cancelled_jobs": cancelled, "failed_cancels": failed}
+
+    def send_pi_message(self, text: str, *, to: str = "lead", refs: Sequence[str] = (), cancel_jobs: bool = False) -> int:
+        """Allow PI to steer mid-run (SQLite source of truth + .gx_steer.inbox; never kills GPU jobs unless cancel_jobs=True)."""
         with self.session.store.tx():
             eid = self.session.store.append(
                 self.session.run_id, "message.sent", "pi",
-                {"issue": self.issue, "from": "pi", "to": to, "text": text, "refs": list(refs)},
+                {"issue": self.issue, "from": "pi", "to": to, "text": text, "refs": list(refs), **({"cancel_jobs": True} if cancel_jobs else {})},
             )
             self.session.store.enqueue_outbox(f"pi:{self.session.run_id}:{to}:{eid}", eid)
+        try:
+            sync_steer_inbox(self.session.work_dir, self.session.store, self.session.run_id, target_seat="lead")
+        except Exception:
+            pass
+        if cancel_jobs:
+            self.cancel_active_jobs(reason="pi_urgent_cancel")
         return eid
 
     def run(

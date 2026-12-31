@@ -1,31 +1,43 @@
 """Zero-boilerplate universal all-atom complex & ligand co-folding (+ Boltz-2 binding affinity) on H800 GPU.
 
-Accepts raw PDB/mmCIF, FASTA, inline ligand SMILES, mutation strings, or a simple JSON spec — ZERO `target_spec`!
-Backends: `boltz2` (default, with `boltz2_aff.ckpt` affinity head & offline `mols/`), `protenix`, `colabfold`, `af3`.
+Accepts raw PDB/mmCIF, FASTA, inline ligand SMILES, mutation strings, a JSON spec, OR a `gx.batch/1` / JSONL
+batch manifest (`--batch`) — ZERO `target_spec`!
+Single-process Boltz-2 adapter:
+  - Loads `boltz2_conf.ckpt` ONCE per batch (and `boltz2_aff.ckpt` ONCE if affinity items exist).
+  - Overrides Boltz 2.2.1 `PredictionDataset.__getitem__` to eliminate upstream silent fallback to `self.__getitem__(0)`
+    (no silent sample substitution on malformed inputs!).
+  - Derives order-invariant deterministic per-item seeds (`gx.item_seed/1`) and isolates per-item failures into
+    `results.jsonl` + `summary.json` (`status = SUCCEEDED | PARTIAL | FAILED`) + `items/000000/...`.
 """
 from __future__ import annotations
 
 import argparse
+from dataclasses import asdict
 import json
+import math
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any
+
+from _batch_utils import derive_item_seed, item_out_dir, parse_batch_manifest, write_batch_outputs
 
 GX_METHOD_SPEC = {
     "id": "bio-fold@1",
     "tier": "general",
-    "description": "General all-atom protein/complex/ligand co-folding & binding affinity on GPU (Boltz-2 w/ affinity, Protenix) from raw PDB/FASTA/SMILES + mutations.",
+    "description": "General all-atom protein/complex/ligand co-folding & binding affinity on GPU (Boltz-2 single-load batch-warm w/ affinity, Protenix) from raw PDB/FASTA/SMILES + mutations or gx.batch/1.",
     "env_id": "boltz2_latest",
     "inputs": [
         {"role": "structure", "required": False},
         {"role": "fasta", "required": False},
         {"role": "spec", "required": False},
         {"role": "msa", "required": False},
+        {"role": "batch", "required": False},
     ],
     "outputs": [
         {"name": "rank_0.cif", "object_type": "bio.structure/1"},
@@ -50,12 +62,19 @@ GX_METHOD_SPEC = {
     "method_card": {
         "family": "structure_prediction",
         "mechanism": "general_all_atom_cofold_and_affinity",
-        "applicable_domain": {"inputs": ["pdb", "mmcif", "fasta", "smiles", "complex", "ligand", "affinity", "ppi"]},
+        "applicable_domain": {"inputs": ["pdb", "mmcif", "fasta", "smiles", "batch", "complex", "ligand", "affinity", "ppi"]},
+        "batch": {
+            "input_role": "batch",
+            "schema": "gx.batch/1",
+            "warm_state": "warm_verified",
+            "reused_assets": ["boltz2_conf.ckpt", "boltz2_aff.ckpt"],
+        },
     },
     "input_slots": {
         "structure": {"object_type": "bio.structure/1"},
         "fasta": {"object_type": "bio.sequence_fasta/1"},
         "msa": {"object_type": "bio.msa_a3m/1"},
+        "batch": {"object_type": "gx.batch/1"},
     },
     "reusable": True,
 }
@@ -65,6 +84,7 @@ _AA3_TO_1 = {
     "LYS": "K", "LEU": "L", "MET": "M", "ASN": "N", "PRO": "P", "GLN": "Q", "ARG": "R", "SER": "S",
     "THR": "T", "VAL": "V", "TRP": "W", "TYR": "Y", "MSE": "M", "HID": "H", "HIE": "H", "HIP": "H",
 }
+_VALID_AA = set("ACDEFGHIKLMNPQRSTVWYX")
 
 
 def _harness_root() -> Path:
@@ -80,10 +100,10 @@ def _science_root(hroot: Path) -> Path:
     return hroot.parent / "science-root"
 
 
-def _parse_fasta(path: Path) -> list[dict[str, Any]]:
+def _parse_fasta_text(raw_text: str) -> list[dict[str, Any]]:
     chains: list[dict[str, Any]] = []
     cur_id, cur_seq = None, []
-    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for raw in raw_text.splitlines():
         ln = raw.strip()
         if not ln:
             continue
@@ -97,7 +117,6 @@ def _parse_fasta(path: Path) -> list[dict[str, Any]]:
             cur_seq.append(re.sub(r"[^A-Za-z]", "", ln).upper())
     if cur_id is not None and cur_seq:
         chains.append({"id": cur_id, "seq": "".join(cur_seq), "type": "protein"})
-    # Ensure distinct clean single/short chain IDs
     used: set[str] = set()
     for idx, ch in enumerate(chains):
         cid = ch["id"] if len(ch["id"]) == 1 and ch["id"].isalpha() and ch["id"] not in used else chr(65 + idx)
@@ -108,8 +127,11 @@ def _parse_fasta(path: Path) -> list[dict[str, Any]]:
     return chains
 
 
+def _parse_fasta(path: Path) -> list[dict[str, Any]]:
+    return _parse_fasta_text(path.read_text(encoding="utf-8", errors="replace"))
+
+
 def _extract_chains_from_structure(path: Path) -> list[dict[str, Any]]:
-    """Extract polymer sequences and residue number maps from PDB/mmCIF cleanly (Gemmi if available, else PDB fallback)."""
     try:
         import gemmi
         st = gemmi.read_structure(str(path))
@@ -130,7 +152,6 @@ def _extract_chains_from_structure(path: Path) -> list[dict[str, Any]]:
         return chains
     except Exception:
         pass
-    # Pure-Python PDB fallback
     by_ch: dict[str, list[tuple[str, str]]] = {}
     seen: set[tuple[str, str]] = set()
     for ln in path.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -168,10 +189,7 @@ def _apply_mutations(chains: list[dict[str, Any]], mut_str: str) -> list[str]:
         seq = list(ch["seq"])
         nmap = ch.get("_num_to_idx") or {}
         pos_s = m.group("pos")
-        if pos_s in nmap:
-            idx = nmap[pos_s]
-        else:
-            idx = int(re.match(r"-?\d+", pos_s).group(0)) - 1
+        idx = nmap[pos_s] if pos_s in nmap else (int(re.match(r"-?\d+", pos_s).group(0)) - 1)
         if not (0 <= idx < len(seq)):
             raise ValueError(f"Mutation {tok!r} out of range for chain {cid} (len={len(seq)})")
         if seq[idx] != m.group("wt"):
@@ -182,27 +200,35 @@ def _apply_mutations(chains: list[dict[str, Any]], mut_str: str) -> list[str]:
     return applied
 
 
-def _run_boltz2(
+def _validate_item_inputs(chains: list[dict[str, Any]], ligands: list[dict[str, Any]]) -> None:
+    if not chains:
+        raise ValueError("Item has no protein chains")
+    for ch in chains:
+        sq = str(ch.get("seq") or "").strip().upper()
+        if not sq:
+            raise ValueError(f"Empty sequence for chain {ch.get('id')!r}")
+        bad = sorted(set(sq) - _VALID_AA)
+        if bad:
+            raise ValueError(f"Invalid amino-acid characters {bad} in chain {ch.get('id')!r}")
+    if ligands:
+        from rdkit import Chem
+        for lig in ligands:
+            if lig.get("smiles") is not None:
+                smi = str(lig["smiles"]).strip()
+                if not smi or Chem.MolFromSmiles(smi) is None:
+                    raise ValueError(f"Invalid ligand SMILES: {smi!r}")
+            elif not lig.get("ccd"):
+                raise ValueError(f"Ligand missing both smiles and ccd: {lig!r}")
+
+
+def _write_boltz_yaml(
+    yaml_p: Path,
     *,
     chains: list[dict[str, Any]],
     ligands: list[dict[str, Any]],
     msa_path: Path | None,
     predict_affinity: bool,
-    seed: int,
-    samples: int,
-    recycling_steps: int,
-    sampling_steps: int,
-    hroot: Path,
-    sroot: Path,
-    work_dir: Path,
-    out_dir: Path,
-) -> dict[str, Any]:
-    import tempfile
-    boltz_bin = sroot / "conda/envs/boltz2_latest/bin/boltz"
-    # Prefer {harness}/var/science-data/boltz-cache (official boltz2_conf.ckpt + boltz2_aff.ckpt + mols/)
-    cache_dir = hroot / "var/science-data/boltz-cache"
-    if not (cache_dir / "boltz2_conf.ckpt").is_file():
-        cache_dir = sroot / "data/boltz-cache"
+) -> None:
     msa_map: dict[str, Path] = {}
     if msa_path:
         if msa_path.is_dir():
@@ -212,100 +238,405 @@ def _run_boltz2(
             msa_map[chains[0]["id"]] = msa_path.resolve()
     lines = ["version: 1", "sequences:"]
     for c_idx, ch in enumerate(chains):
-        lines.append("  - protein:")
-        lines.append(f"      id: {ch['id']}")
-        lines.append(f"      sequence: {ch['seq']}")
+        lines.extend(["  - protein:", f"      id: {ch['id']}", f"      sequence: {ch['seq']}"])
         m_hit = msa_map.get(ch["id"]) or (msa_path.resolve() if (msa_path and msa_path.is_file() and c_idx == 0) else None)
-        if m_hit:
-            lines.append(f"      msa: {m_hit}")
-        else:
-            lines.append("      msa: empty")
+        lines.append(f"      msa: {m_hit}" if m_hit else "      msa: empty")
     aff_binder = None
     for idx, lig in enumerate(ligands):
         lid = lig.get("id") or f"L{idx + 1}"
         if aff_binder is None:
             aff_binder = lid
-        lines.append("  - ligand:")
-        lines.append(f"      id: {lid}")
+        lines.extend(["  - ligand:", f"      id: {lid}"])
         if lig.get("smiles"):
             lines.append(f"      smiles: {json.dumps(str(lig['smiles']))}")
         elif lig.get("ccd"):
             lines.append(f"      ccd: {lig['ccd']}")
     if predict_affinity and aff_binder:
-        lines.append("properties:")
-        lines.append("  - affinity:")
-        lines.append(f"      binder: {aff_binder}")
-    yaml_p = work_dir / "target.yaml"
+        lines.extend(["properties:", "  - affinity:", f"      binder: {aff_binder}"])
     yaml_p.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    b_out = work_dir / "boltz_out"
-    ipc_tmp = Path(tempfile.mkdtemp(prefix="gxbtz-", dir="/tmp"))
-    env = {
-        **os.environ,
-        "TMPDIR": str(ipc_tmp),
-        "BOLTZ_CACHE": str(cache_dir.resolve()),
-        "HF_HUB_OFFLINE": "1",
-        "TRANSFORMERS_OFFLINE": "1",
-        "WANDB_MODE": "disabled",
-        "PYTHONHASHSEED": str(int(seed)),
+
+def _build_strict_boltz_datamodule(
+    *,
+    manifest: Any,
+    target_dir: Path,
+    msa_dir: Path,
+    mol_dir: Path,
+    constraints_dir: Path | None,
+    template_dir: Path | None,
+    extra_mols_dir: Path | None,
+    override_method: str | None = None,
+    affinity: bool = False,
+) -> Any:
+    """Strict Boltz-2 DataModule closing upstream `inferencev2.py:236,247,259,299` silent `__getitem__(0)` fallback!"""
+    import numpy as np
+    from torch.utils.data import DataLoader
+    from boltz.data import const
+    from boltz.data.mol import load_molecules
+    from boltz.data.module.inferencev2 import Boltz2InferenceDataModule, PredictionDataset, collate, load_input
+
+    class _StrictPredictionDataset(PredictionDataset):
+        def __getitem__(self, idx: int) -> dict[str, Any]:
+            record = self.manifest.records[idx]
+            input_data = load_input(
+                record=record, target_dir=self.target_dir, msa_dir=self.msa_dir,
+                constraints_dir=self.constraints_dir, template_dir=self.template_dir,
+                extra_mols_dir=self.extra_mols_dir, affinity=self.affinity,
+            )
+            # Zero silent fallback to self.__getitem__(0): raise on ANY tokenization/cropping/mol/featurization error!
+            tokenized = self.tokenizer.tokenize(input_data)
+            if self.affinity:
+                tokenized = self.cropper.crop(tokenized, max_tokens=256, max_atoms=2048)
+            molecules = {}
+            molecules.update(self.canonicals)
+            molecules.update(input_data.extra_mols)
+            mol_names = set(tokenized.tokens["res_name"].tolist()) - set(molecules.keys())
+            molecules.update(load_molecules(self.mol_dir, mol_names))
+            options = record.inference_options
+            pocket_c = None if options is None else options.pocket_constraints
+            contact_c = None if options is None else options.contact_constraints
+            rng = np.random.default_rng(42)
+            features = self.featurizer.process(
+                tokenized, molecules=molecules, random=rng, training=False,
+                max_atoms=None, max_tokens=None, max_seqs=const.max_msa_seqs,
+                pad_to_max_seqs=False, single_sequence_prop=0.0, compute_frames=True,
+                inference_pocket_constraints=pocket_c, inference_contact_constraints=contact_c,
+                compute_constraint_features=True, override_method=self.override_method,
+                compute_affinity=self.affinity,
+            )
+            features["record"] = record
+            return features
+
+    class _StrictBoltz2DataModule(Boltz2InferenceDataModule):
+        def predict_dataloader(self) -> DataLoader:
+            ds = _StrictPredictionDataset(
+                manifest=self.manifest, target_dir=self.target_dir, msa_dir=self.msa_dir,
+                mol_dir=self.mol_dir, constraints_dir=self.constraints_dir, template_dir=self.template_dir,
+                extra_mols_dir=self.extra_mols_dir, override_method=self.override_method, affinity=self.affinity,
+            )
+            return DataLoader(ds, batch_size=1, num_workers=0, pin_memory=False, shuffle=False, collate_fn=collate)
+
+    return _StrictBoltz2DataModule(
+        manifest=manifest, target_dir=target_dir, msa_dir=msa_dir, mol_dir=mol_dir, num_workers=0,
+        constraints_dir=constraints_dir, template_dir=template_dir, extra_mols_dir=extra_mols_dir,
+        override_method=override_method, affinity=affinity,
+    )
+
+
+def _run_boltz2_inprocess_items(
+    *,
+    prepared_items: list[dict[str, Any]],
+    samples: int,
+    recycling_steps: int,
+    sampling_steps: int,
+    hroot: Path,
+    sroot: Path,
+    work_dir: Path,
+    out_dir: Path,
+    batch_mode: bool,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Single-process Boltz-2 batch/single runner: loads each checkpoint ONCE, strict per-item failure isolation."""
+    import warnings
+    import torch
+    from pytorch_lightning import Trainer, seed_everything
+    from rdkit import Chem
+    from boltz.data.types import Manifest
+    from boltz.data.write.writer import BoltzAffinityWriter, BoltzWriter
+    from boltz.main import (
+        Boltz2DiffusionParams,
+        BoltzProcessedInput,
+        BoltzSteeringParams,
+        MSAModuleArgs,
+        PairformerArgsV2,
+        check_inputs,
+        process_inputs,
+    )
+    from boltz.model.models.boltz2 import Boltz2
+
+    warnings.filterwarnings("ignore", ".*that has Tensor Cores.*")
+    torch.set_grad_enabled(False)
+    torch.set_float32_matmul_precision("highest")
+    Chem.SetDefaultPickleProperties(Chem.PropertyPickleOptions.AllProps)
+    for k_env in ("CUEQ_DEFAULT_CONFIG", "CUEQ_DISABLE_AOT_TUNING"):
+        os.environ.setdefault(k_env, "1")
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ["TRANSFORMERS_OFFLINE"] = "1"
+    os.environ["WANDB_MODE"] = "disabled"
+
+    cache_dir = hroot / "var/science-data/boltz-cache"
+    if not (cache_dir / "boltz2_conf.ckpt").is_file():
+        cache_dir = sroot / "data/boltz-cache"
+    ccd_path = cache_dir / "ccd.pkl"
+    mol_dir = cache_dir / "mols"
+    accel = "gpu" if torch.cuda.is_available() else "cpu"
+
+    # Stage 1: Validate & preprocess EACH item independently so malformed item B can NEVER touch item A or C!
+    item_states: list[dict[str, Any]] = []
+    for it in prepared_items:
+        idx, iid = int(it["index"]), str(it["item_id"])
+        st_rec: dict[str, Any] = {
+            "item_id": iid, "index": idx, "seed": int(it["seed"]),
+            "predict_affinity": bool(it.get("predict_affinity")),
+            "status": "PENDING", "error": None, "item_work": work_dir / f"item_{idx:06d}",
+            "dest_dir": item_out_dir(out_dir, idx) if batch_mode else out_dir,
+            "t_start": time.monotonic(), "meta": it,
+        }
+        if it.get("pre_error"):
+            st_rec["status"] = "FAILED"
+            st_rec["error"] = str(it["pre_error"])
+            item_states.append(st_rec)
+            continue
+        try:
+            _validate_item_inputs(it["chains"], it["ligands"])
+            import random as _py_random
+            import numpy as _np_pre
+            _py_random.seed(int(st_rec["seed"]))
+            _np_pre.random.seed(int(st_rec["seed"]) % (2**32 - 1))
+            seed_everything(int(st_rec["seed"]), workers=False)
+            iw = st_rec["item_work"]
+            iw.mkdir(parents=True, exist_ok=True)
+            yaml_p = iw / "target.yaml"
+            _write_boltz_yaml(
+                yaml_p, chains=it["chains"], ligands=it["ligands"],
+                msa_path=it.get("msa_path"), predict_affinity=bool(it.get("predict_affinity")),
+            )
+            b_res_dir = iw / "boltz_results_target"
+            b_res_dir.mkdir(parents=True, exist_ok=True)
+            checked = check_inputs(yaml_p)
+            # Bind per-item RDKit ETKDG conformer seed so ligand embedding is order-invariant (closes P0-19!)
+            from rdkit.Chem import AllChem as _rd_allchem
+            _orig_embed = _rd_allchem.EmbedMolecule
+            _rd_seed = int(st_rec["seed"]) & 0x7FFFFFFF
+            def _seeded_embed(mol: Any, *e_args: Any, **e_kw: Any) -> Any:
+                if e_args and hasattr(e_args[0], "randomSeed"):
+                    e_args[0].randomSeed = _rd_seed
+                elif "params" in e_kw and hasattr(e_kw["params"], "randomSeed"):
+                    e_kw["params"].randomSeed = _rd_seed
+                return _orig_embed(mol, *e_args, **e_kw)
+            _rd_allchem.EmbedMolecule = _seeded_embed
+            try:
+                process_inputs(
+                    data=checked, out_dir=b_res_dir, ccd_path=ccd_path, mol_dir=mol_dir,
+                    use_msa_server=False, msa_server_url="https://api.colabfold.com", msa_pairing_strategy="greedy",
+                    boltz2=True, preprocessing_threads=1, max_msa_seqs=8192,
+                )
+            finally:
+                _rd_allchem.EmbedMolecule = _orig_embed
+            manifest = Manifest.load(b_res_dir / "processed" / "manifest.json")
+            if len(manifest.records) != 1:
+                raise RuntimeError(f"Expected 1 processed record for {iid!r}, got {len(manifest.records)}")
+            pdir = b_res_dir / "processed"
+            processed = BoltzProcessedInput(
+                manifest=manifest, targets_dir=pdir / "structures", msa_dir=pdir / "msa",
+                constraints_dir=(pdir / "constraints") if (pdir / "constraints").exists() else None,
+                template_dir=(pdir / "templates") if (pdir / "templates").exists() else None,
+                extra_mols_dir=(pdir / "mols") if (pdir / "mols").exists() else None,
+            )
+            dm = _build_strict_boltz_datamodule(
+                manifest=processed.manifest, target_dir=processed.targets_dir, msa_dir=processed.msa_dir,
+                mol_dir=mol_dir, constraints_dir=processed.constraints_dir, template_dir=processed.template_dir,
+                extra_mols_dir=processed.extra_mols_dir, override_method=None, affinity=False,
+            )
+            # Pre-flight strict featurization check (catches malformed inputs BEFORE GPU forward pass!)
+            _ = next(iter(dm.predict_dataloader()))
+            st_rec["b_res_dir"] = b_res_dir
+            st_rec["processed"] = processed
+            st_rec["dm"] = dm
+        except Exception as exc:
+            st_rec["status"] = "FAILED"
+            st_rec["error"] = f"{type(exc).__name__}: {exc}"
+        item_states.append(st_rec)
+
+    valid_states = [s for s in item_states if s["status"] == "PENDING"]
+    diffusion_params = Boltz2DiffusionParams()
+    diffusion_params.step_scale = 1.5
+    pairformer_args = PairformerArgsV2()
+    msa_args = MSAModuleArgs(subsample_msa=True, num_subsampled_msa=1024, use_paired_feature=True)
+
+    conf_ckpt_loads = 0
+    aff_ckpt_loads = 0
+    ckpt_load_s = 0.0
+    t_inf_start = time.monotonic()
+
+    # Stage 2: Load `boltz2_conf.ckpt` ONCE for all valid items!
+    if valid_states:
+        t_ld = time.monotonic()
+        predict_args = {
+            "recycling_steps": int(recycling_steps), "sampling_steps": int(sampling_steps),
+            "diffusion_samples": int(samples), "max_parallel_samples": None,
+            "write_confidence_summary": True, "write_full_pae": False, "write_full_pde": False,
+        }
+        steering_args = BoltzSteeringParams()
+        steering_args.fk_steering = False
+        steering_args.physical_guidance_update = False
+        conf_model = Boltz2.load_from_checkpoint(
+            cache_dir / "boltz2_conf.ckpt", strict=True, predict_args=predict_args, map_location="cpu",
+            diffusion_process_args=asdict(diffusion_params), ema=False, use_kernels=False,
+            pairformer_args=asdict(pairformer_args), msa_args=asdict(msa_args),
+            steering_args=asdict(steering_args),
+        )
+        conf_model.eval()
+        conf_ckpt_loads = 1
+        ckpt_load_s += time.monotonic() - t_ld
+
+        for st_rec in valid_states:
+            t_item = time.monotonic()
+            try:
+                seed_everything(int(st_rec["seed"]), workers=False)
+                pred_dir_root = st_rec["b_res_dir"] / "predictions"
+                writer = BoltzWriter(
+                    data_dir=st_rec["processed"].targets_dir, output_dir=pred_dir_root,
+                    output_format="mmcif", boltz2=True, write_embeddings=False,
+                )
+                trainer = Trainer(
+                    default_root_dir=st_rec["b_res_dir"], strategy="auto", callbacks=[writer],
+                    accelerator=accel, devices=1, precision="bf16-mixed" if accel == "gpu" else 32,
+                    logger=False, enable_progress_bar=False, enable_model_summary=False,
+                )
+                trainer.predict(conf_model, datamodule=st_rec["dm"], return_predictions=False)
+                pred_dir = pred_dir_root / "target"
+                def _cif_rank(p: Path) -> tuple[int, str]:
+                    m_r = re.search(r"(\d+)$", p.stem)
+                    return (int(m_r.group(1)) if m_r else 10**9, p.name)
+                cifs = sorted(pred_dir.glob("target_model_*.cif"), key=_cif_rank) or sorted(pred_dir_root.rglob("*.cif"), key=_cif_rank)
+                if not cifs:
+                    raise RuntimeError("Boltz-2 produced no mmCIF output")
+                dest = st_rec["dest_dir"]
+                shutil.copy2(cifs[0], dest / "rank_0.cif")
+                for c_idx, cf in enumerate(cifs[1:], start=1):
+                    shutil.copy2(cf, dest / f"rank_{c_idx}.cif")
+                conf_doc: dict[str, Any] = {}
+                conf_files = sorted(pred_dir.glob("confidence_*.json"))
+                if conf_files:
+                    conf_doc = json.loads(conf_files[0].read_text(encoding="utf-8"))
+                    shutil.copy2(conf_files[0], dest / "confidence.json")
+                st_rec["conf_doc"] = conf_doc
+                st_rec["n_models"] = len(cifs)
+                st_rec["status"] = "SUCCEEDED"
+                st_rec["elapsed_s"] = round(time.monotonic() - t_item, 3)
+            except Exception as exc:
+                st_rec["status"] = "FAILED"
+                st_rec["error"] = f"{type(exc).__name__}: {exc}"
+                st_rec["elapsed_s"] = round(time.monotonic() - t_item, 3)
+                if accel == "gpu":
+                    torch.cuda.empty_cache()
+
+        del conf_model
+        if accel == "gpu":
+            torch.cuda.empty_cache()
+
+    # Stage 3: Load `boltz2_aff.ckpt` ONCE if >=1 succeeded items requested affinity!
+    # Fail closed if predict_affinity=True was requested on an item with no eligible affinity manifest record (closes P0-18!)
+    for st_rec in item_states:
+        if st_rec["status"] == "SUCCEEDED" and st_rec.get("predict_affinity") and not any(r.affinity for r in st_rec["processed"].manifest.records):
+            st_rec["status"] = "FAILED"
+            st_rec["error"] = "AffinityError: predict_affinity=True requested but no eligible ligand affinity record was produced in manifest"
+    aff_states = [s for s in item_states if s["status"] == "SUCCEEDED" and s.get("predict_affinity")]
+    if aff_states:
+        t_ld2 = time.monotonic()
+        predict_aff_args = {
+            "recycling_steps": 5, "sampling_steps": 200, "diffusion_samples": 3, "max_parallel_samples": 1,
+            "write_confidence_summary": False, "write_full_pae": False, "write_full_pde": False,
+        }
+        steering_aff = BoltzSteeringParams()
+        steering_aff.fk_steering = False
+        steering_aff.physical_guidance_update = False
+        steering_aff.contact_guidance_update = False
+        aff_model = Boltz2.load_from_checkpoint(
+            cache_dir / "boltz2_aff.ckpt", strict=True, predict_args=predict_aff_args, map_location="cpu",
+            diffusion_process_args=asdict(diffusion_params), ema=False,
+            pairformer_args=asdict(pairformer_args), msa_args=asdict(msa_args),
+            steering_args=asdict(steering_aff), affinity_mw_correction=False,
+        )
+        aff_model.eval()
+        aff_ckpt_loads = 1
+        ckpt_load_s += time.monotonic() - t_ld2
+
+        for st_rec in aff_states:
+            t_aff = time.monotonic()
+            try:
+                seed_everything(int(st_rec["seed"]), workers=False)
+                pred_dir_root = st_rec["b_res_dir"] / "predictions"
+                awriter = BoltzAffinityWriter(data_dir=st_rec["processed"].targets_dir, output_dir=pred_dir_root)
+                adm = _build_strict_boltz_datamodule(
+                    manifest=st_rec["processed"].manifest, target_dir=pred_dir_root, msa_dir=st_rec["processed"].msa_dir,
+                    mol_dir=mol_dir, constraints_dir=st_rec["processed"].constraints_dir,
+                    template_dir=st_rec["processed"].template_dir, extra_mols_dir=st_rec["processed"].extra_mols_dir,
+                    override_method="other", affinity=True,
+                )
+                atrainer = Trainer(
+                    default_root_dir=st_rec["b_res_dir"], strategy="auto", callbacks=[awriter],
+                    accelerator=accel, devices=1, precision="bf16-mixed" if accel == "gpu" else 32,
+                    logger=False, enable_progress_bar=False, enable_model_summary=False,
+                )
+                atrainer.predict(aff_model, datamodule=adm, return_predictions=False)
+                aff_files = sorted((pred_dir_root / "target").glob("affinity_*.json"))
+                if not aff_files:
+                    raise RuntimeError("Boltz-2 affinity head produced no affinity_*.json (possible OOM or internal Boltz skip)")
+                aff_doc = json.loads(aff_files[0].read_text(encoding="utf-8"))
+                av = aff_doc.get("affinity_pred_value")
+                ap = aff_doc.get("affinity_probability_binary")
+                if not isinstance(av, (int, float)) or isinstance(av, bool) or not math.isfinite(float(av)):
+                    raise RuntimeError(f"Boltz-2 affinity output missing finite affinity_pred_value: {aff_doc!r}")
+                if ap is not None and (not isinstance(ap, (int, float)) or isinstance(ap, bool) or not math.isfinite(float(ap))):
+                    raise RuntimeError(f"Boltz-2 affinity output has non-finite affinity_probability_binary: {aff_doc!r}")
+                shutil.copy2(aff_files[0], st_rec["dest_dir"] / "affinity.json")
+                st_rec["aff_doc"] = aff_doc
+                st_rec["elapsed_s"] = round(float(st_rec.get("elapsed_s") or 0.0) + (time.monotonic() - t_aff), 3)
+            except Exception as exc:
+                st_rec["status"] = "FAILED"
+                st_rec["error"] = f"AffinityError({type(exc).__name__}): {exc}"
+                if accel == "gpu":
+                    torch.cuda.empty_cache()
+
+        del aff_model
+        if accel == "gpu":
+            torch.cuda.empty_cache()
+
+    inference_s = round(time.monotonic() - t_inf_start, 2)
+    records: list[dict[str, Any]] = []
+    first_cif_item: str | None = None
+    for st_rec in item_states:
+        if st_rec["status"] == "SUCCEEDED":
+            conf_doc = st_rec.get("conf_doc") or {}
+            aff_doc = st_rec.get("aff_doc") or {}
+            metrics: dict[str, Any] = {}
+            for k in ("confidence_score", "ptm", "iptm", "complex_plddt", "complex_iplddt", "complex_pde"):
+                v_c = conf_doc.get(k)
+                if isinstance(v_c, (int, float)) and not isinstance(v_c, bool) and math.isfinite(float(v_c)):
+                    metrics[k] = round(float(v_c), 4)
+            v_av = aff_doc.get("affinity_pred_value")
+            if isinstance(v_av, (int, float)) and not isinstance(v_av, bool) and math.isfinite(float(v_av)):
+                metrics["affinity_log10_uM"] = round(float(v_av), 4)
+            v_ap = aff_doc.get("affinity_probability_binary")
+            if isinstance(v_ap, (int, float)) and not isinstance(v_ap, bool) and math.isfinite(float(v_ap)):
+                metrics["affinity_prob"] = round(float(v_ap), 4)
+            if batch_mode and first_cif_item is None and (st_rec["dest_dir"] / "rank_0.cif").is_file():
+                shutil.copy2(st_rec["dest_dir"] / "rank_0.cif", out_dir / "rank_0.cif")
+                first_cif_item = st_rec["item_id"]
+            records.append({
+                "item_id": st_rec["item_id"], "index": st_rec["index"], "status": "SUCCEEDED",
+                "seed": st_rec["seed"], "item_dir": f"items/{st_rec['index']:06d}" if batch_mode else ".",
+                "elapsed_s": st_rec.get("elapsed_s", 0.0), "n_models": st_rec.get("n_models", 1),
+                "metrics": metrics, "confidence": conf_doc, "affinity": aff_doc,
+            })
+        else:
+            records.append({
+                "item_id": st_rec["item_id"], "index": st_rec["index"], "status": "FAILED",
+                "seed": st_rec["seed"], "item_dir": f"items/{st_rec['index']:06d}" if batch_mode else ".",
+                "elapsed_s": st_rec.get("elapsed_s", 0.0), "error": st_rec.get("error") or "unknown error",
+            })
+
+    telemetry = {
+        "backend": "boltz2",
+        "warm_state": "warm_verified",
+        "conf_ckpt_loads": conf_ckpt_loads,
+        "aff_ckpt_loads": aff_ckpt_loads,
+        "ckpt_load_s": round(ckpt_load_s, 2),
+        "inference_s": inference_s,
+        **({"representative_rank0_item_id": first_cif_item} if first_cif_item else {}),
     }
-    cmd = [
-        str(boltz_bin), "predict", str(yaml_p),
-        "--out_dir", str(b_out),
-        "--cache", str(cache_dir.resolve()),
-        "--model", "boltz2",
-        "--accelerator", "gpu",
-        "--devices", "1",
-        "--no_kernels",
-        "--recycling_steps", str(int(recycling_steps)),
-        "--sampling_steps", str(int(sampling_steps)),
-        "--diffusion_samples", str(int(samples)),
-        "--seed", str(int(seed)),
-        "--output_format", "mmcif",
-        "--num_workers", "0",
-        "--preprocessing-threads", "1",
-        "--override",
-    ]
-    t0 = time.monotonic()
-    try:
-        proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
-    finally:
-        shutil.rmtree(ipc_tmp, ignore_errors=True)
-    elapsed = time.monotonic() - t0
-    if proc.returncode != 0:
-        raise RuntimeError(f"Boltz-2 failed (rc={proc.returncode}):\n{proc.stderr[-2000:]}\n{proc.stdout[-1000:]}")
-
-    pred_dir = b_out / "boltz_results_target" / "predictions" / "target"
-    cifs = sorted(pred_dir.glob("target_model_*.cif"))
-    if not cifs:
-        cifs = sorted(b_out.rglob("*.cif"))
-    if not cifs:
-        raise RuntimeError(f"Boltz-2 produced no mmCIF output under {b_out}")
-    shutil.copy2(cifs[0], out_dir / "rank_0.cif")
-    for idx, cf in enumerate(cifs[1:], start=1):
-        shutil.copy2(cf, out_dir / f"rank_{idx}.cif")
-
-    conf_doc: dict[str, Any] = {}
-    conf_files = sorted(pred_dir.glob("confidence_*.json"))
-    if conf_files:
-        conf_doc = json.loads(conf_files[0].read_text(encoding="utf-8"))
-        shutil.copy2(conf_files[0], out_dir / "confidence.json")
-    aff_doc: dict[str, Any] = {}
-    aff_files = sorted(pred_dir.glob("affinity_*.json"))
-    if aff_files:
-        aff_doc = json.loads(aff_files[0].read_text(encoding="utf-8"))
-        shutil.copy2(aff_files[0], out_dir / "affinity.json")
-
-    gx_metrics: dict[str, Any] = {}
-    for k in ("confidence_score", "ptm", "iptm", "complex_plddt", "complex_iplddt", "complex_pde"):
-        if isinstance(conf_doc.get(k), (int, float)):
-            gx_metrics[k] = round(float(conf_doc[k]), 4)
-    if isinstance(aff_doc.get("affinity_pred_value"), (int, float)):
-        gx_metrics["affinity_log10_uM"] = round(float(aff_doc["affinity_pred_value"]), 4)
-    if isinstance(aff_doc.get("affinity_probability_binary"), (int, float)):
-        gx_metrics["affinity_prob"] = round(float(aff_doc["affinity_probability_binary"]), 4)
-    gx_metrics["elapsed_s"] = round(elapsed, 2)
-    return {"backend": "boltz2", "elapsed_s": round(elapsed, 2), "confidence": conf_doc, "affinity": aff_doc, "gx_metrics": gx_metrics, "n_models": len(cifs)}
+    return records, telemetry
 
 
 def _run_protenix(
@@ -322,9 +653,7 @@ def _run_protenix(
 ) -> dict[str, Any]:
     px_bin = sroot / "conda/envs/gx-protenix/bin/protenix"
     px_root = sroot / "GX-harness/models/protenix"
-    seqs: list[dict[str, Any]] = []
-    for ch in chains:
-        seqs.append({"proteinChain": {"sequence": ch["seq"], "count": 1}})
+    seqs: list[dict[str, Any]] = [{"proteinChain": {"sequence": ch["seq"], "count": 1}} for ch in chains]
     for lig in ligands:
         if lig.get("smiles"):
             seqs.append({"ligand": {"ligand": str(lig["smiles"]), "count": 1}})
@@ -336,10 +665,8 @@ def _run_protenix(
     env = {**os.environ, "PROTENIX_DATA_ROOT_DIR": str(px_root), "LAYERNORM_TYPE": "torch"}
     cmd = [
         str(px_bin), "pred", "-i", str(in_json), "-o", str(px_out),
-        "-n", "protenix_base_20250630_v1.0.0",
-        "-s", str(int(seed)), "-e", str(int(samples)),
-        "-c", str(int(recycling_steps)), "-p", str(int(sampling_steps)),
-        "--use_msa", "false",
+        "-n", "protenix_base_20250630_v1.0.0", "-s", str(int(seed)), "-e", str(int(samples)),
+        "-c", str(int(recycling_steps)), "-p", str(int(sampling_steps)), "--use_msa", "false",
     ]
     t0 = time.monotonic()
     proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
@@ -362,12 +689,17 @@ def _run_protenix(
     return {"backend": "protenix", "elapsed_s": round(elapsed, 2), "confidence": conf_doc, "gx_metrics": gx_metrics, "n_models": len(cifs)}
 
 
+def _clone_chains(chains: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [{k: (dict(v) if isinstance(v, dict) else v) for k, v in c.items()} for c in chains]
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--structure", type=Path, default=None)
     ap.add_argument("--fasta", type=Path, default=None)
     ap.add_argument("--spec", type=Path, default=None)
     ap.add_argument("--msa", type=Path, default=None)
+    ap.add_argument("--batch", type=Path, default=None)
     ap.add_argument("--backend", default="boltz2", choices=("boltz2", "protenix"))
     ap.add_argument("--ligand-smiles", default="")
     ap.add_argument("--mutations", default="")
@@ -379,57 +711,130 @@ def main() -> None:
     ap.add_argument("--out", required=True, type=Path)
     args = ap.parse_args()
 
+    t0_all = time.monotonic()
     args.out.mkdir(parents=True, exist_ok=True)
-    work_dir = args.out / "_work"
-    work_dir.mkdir(exist_ok=True)
+    work_dir = Path(tempfile.mkdtemp(prefix="gxfold_", dir="/tmp"))
     hroot = _harness_root()
     sroot = _science_root(hroot)
 
-    chains: list[dict[str, Any]] = []
-    ligands: list[dict[str, Any]] = []
-    muts_str = str(args.mutations or "").strip()
-    if args.spec and args.spec.is_file():
-        sdoc = json.loads(args.spec.read_text(encoding="utf-8"))
-        for c in sdoc.get("chains") or ():
-            chains.append({"id": str(c.get("id") or chr(65 + len(chains))), "seq": str(c["seq"]).strip().upper(), "type": str(c.get("type") or "protein")})
-        for l in sdoc.get("ligands") or ():
-            ligands.append(dict(l))
-        if not muts_str and sdoc.get("mutations"):
-            mval = sdoc["mutations"]
-            muts_str = "+".join(mval) if isinstance(mval, list) else str(mval)
-    if not chains and args.fasta and args.fasta.is_file():
-        chains = _parse_fasta(args.fasta)
-    if not chains and args.structure and args.structure.is_file():
-        chains = _extract_chains_from_structure(args.structure)
-    if not chains:
-        raise ValueError("Provide at least one protein via --fasta, --structure, or --spec")
-    if args.ligand_smiles.strip():
-        ligands.append({"id": f"L{len(ligands) + 1}", "smiles": args.ligand_smiles.strip()})
+    try:
+        base_chains: list[dict[str, Any]] = []
+        base_ligands: list[dict[str, Any]] = []
+        base_muts = str(args.mutations or "").strip()
+        if args.spec and args.spec.is_file():
+            sdoc = json.loads(args.spec.read_text(encoding="utf-8"))
+            for c in sdoc.get("chains") or ():
+                base_chains.append({"id": str(c.get("id") or chr(65 + len(base_chains))), "seq": str(c["seq"]).strip().upper(), "type": str(c.get("type") or "protein")})
+            for l in sdoc.get("ligands") or ():
+                base_ligands.append(dict(l))
+            if not base_muts and sdoc.get("mutations"):
+                mval = sdoc["mutations"]
+                base_muts = "+".join(mval) if isinstance(mval, list) else str(mval)
+        if not base_chains and args.fasta and args.fasta.is_file():
+            base_chains = _parse_fasta(args.fasta)
+        if not base_chains and args.structure and args.structure.is_file():
+            base_chains = _extract_chains_from_structure(args.structure)
+        if args.ligand_smiles.strip():
+            base_ligands.append({"id": f"L{len(base_ligands) + 1}", "smiles": args.ligand_smiles.strip()})
 
-    applied_muts = _apply_mutations(chains, muts_str)
-    if args.backend == "boltz2":
-        res = _run_boltz2(
-            chains=chains, ligands=ligands, msa_path=args.msa, predict_affinity=bool(args.predict_affinity),
-            seed=args.seed, samples=args.samples, recycling_steps=args.recycling_steps, sampling_steps=args.sampling_steps,
-            hroot=hroot, sroot=sroot, work_dir=work_dir, out_dir=args.out,
-        )
-    else:
-        res = _run_protenix(
-            chains=chains, ligands=ligands, seed=args.seed, samples=args.samples,
-            recycling_steps=args.recycling_steps, sampling_steps=args.sampling_steps,
-            sroot=sroot, work_dir=work_dir, out_dir=args.out,
-        )
-    shutil.rmtree(work_dir, ignore_errors=True)
-    summary = {
-        "schema": "bio.fold_summary/1",
-        "method": "bio-fold@1",
-        "chains": [{"id": c["id"], "length": len(c["seq"])} for c in chains],
-        "ligands": ligands,
-        "applied_mutations": applied_muts,
-        "seed": args.seed,
-        **res,
-    }
-    (args.out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+        # Batch-warm mode (`--batch`)
+        if args.batch and args.batch.is_file():
+            if args.backend != "boltz2":
+                raise ValueError("Batch-warm mode currently supports backend='boltz2'")
+            raw_items = parse_batch_manifest(args.batch)
+            prepared: list[dict[str, Any]] = []
+            for it in raw_items:
+                idx, iid = int(it["_index"]), str(it["item_id"])
+                it_chains = _clone_chains(base_chains)
+                it_ligs = [dict(l) for l in base_ligands]
+                pre_err: str | None = None
+                applied_m: list[str] = []
+                try:
+                    if isinstance(it.get("chains"), list) and it["chains"]:
+                        it_chains = [{"id": str(c.get("id") or chr(65 + i)), "seq": str(c["seq"]).strip().upper(), "type": str(c.get("type") or "protein")} for i, c in enumerate(it["chains"])]
+                    elif isinstance(it.get("fasta"), str) and it["fasta"].strip():
+                        it_chains = _parse_fasta_text(it["fasta"])
+                    if isinstance(it.get("ligands"), list):
+                        it_ligs = [dict(l) for l in it["ligands"]]
+                    if it.get("ligand_smiles"):
+                        it_ligs.append({"id": f"L{len(it_ligs) + 1}", "smiles": str(it["ligand_smiles"]).strip()})
+                    mut_s = str(it.get("mutations") or base_muts or "").strip()
+                    if mut_s:
+                        applied_m = _apply_mutations(it_chains, mut_s)
+                except Exception as exc:
+                    pre_err = f"{type(exc).__name__}: {exc}"
+                pred_aff = bool(it.get("predict_affinity") if it.get("predict_affinity") is not None else args.predict_affinity)
+                canon_pay = {
+                    "chains": [{"id": c["id"], "seq": c["seq"]} for c in it_chains],
+                    "ligands": it_ligs, "predict_affinity": pred_aff,
+                    "samples": int(args.samples), "recycling_steps": int(args.recycling_steps), "sampling_steps": int(args.sampling_steps),
+                }
+                it_seed = derive_item_seed(args.seed, iid, canon_pay)
+                prepared.append({
+                    "item_id": iid, "index": idx, "seed": it_seed, "chains": it_chains, "ligands": it_ligs,
+                    "applied_mutations": applied_m, "msa_path": args.msa, "predict_affinity": pred_aff, "pre_error": pre_err,
+                })
+            recs, telem = _run_boltz2_inprocess_items(
+                prepared_items=prepared, samples=args.samples, recycling_steps=args.recycling_steps,
+                sampling_steps=args.sampling_steps, hroot=hroot, sroot=sroot, work_dir=work_dir,
+                out_dir=args.out, batch_mode=True,
+            )
+            compact_recs = [{k: v for k, v in r.items() if k not in ("confidence", "affinity")} for r in recs]
+            summary = write_batch_outputs(
+                args.out, method="bio-fold@1", protocol="boltz2_batch",
+                warm_state=telem["warm_state"], records=compact_recs,
+                extra_summary={
+                    **telem, "elapsed_s": round(time.monotonic() - t0_all, 2),
+                    "gx_metrics": {
+                        "conf_ckpt_loads": telem["conf_ckpt_loads"],
+                        "aff_ckpt_loads": telem["aff_ckpt_loads"],
+                        "ckpt_load_s": telem["ckpt_load_s"],
+                        "elapsed_s": round(time.monotonic() - t0_all, 2),
+                    },
+                },
+            )
+            if summary["n_succeeded"] == 0:
+                raise SystemExit(1)
+            return
+
+        # Single-item mode (100% backward compatible!)
+        if not base_chains:
+            raise ValueError("Provide at least one protein via --fasta, --structure, or --spec")
+        applied_muts = _apply_mutations(base_chains, base_muts)
+        if args.backend == "boltz2":
+            recs, telem = _run_boltz2_inprocess_items(
+                prepared_items=[{
+                    "item_id": "target", "index": 0, "seed": int(args.seed),
+                    "chains": base_chains, "ligands": base_ligands, "msa_path": args.msa,
+                    "predict_affinity": bool(args.predict_affinity), "pre_error": None,
+                }],
+                samples=args.samples, recycling_steps=args.recycling_steps, sampling_steps=args.sampling_steps,
+                hroot=hroot, sroot=sroot, work_dir=work_dir, out_dir=args.out, batch_mode=False,
+            )
+            r0 = recs[0]
+            if r0["status"] != "SUCCEEDED":
+                raise RuntimeError(f"Boltz-2 failed: {r0.get('error')}")
+            res = {
+                "backend": "boltz2", "elapsed_s": round(time.monotonic() - t0_all, 2),
+                "confidence": r0.get("confidence") or {}, "affinity": r0.get("affinity") or {},
+                "gx_metrics": {**(r0.get("metrics") or {}), "elapsed_s": round(time.monotonic() - t0_all, 2)},
+                "n_models": r0.get("n_models", 1), "conf_ckpt_loads": telem["conf_ckpt_loads"],
+                "aff_ckpt_loads": telem["aff_ckpt_loads"],
+            }
+        else:
+            res = _run_protenix(
+                chains=base_chains, ligands=base_ligands, seed=args.seed, samples=args.samples,
+                recycling_steps=args.recycling_steps, sampling_steps=args.sampling_steps,
+                sroot=sroot, work_dir=work_dir, out_dir=args.out,
+            )
+        summary = {
+            "schema": "bio.fold_summary/1", "method": "bio-fold@1",
+            "chains": [{"id": c["id"], "length": len(c["seq"])} for c in base_chains],
+            "ligands": base_ligands, "applied_mutations": applied_muts, "seed": args.seed, **res,
+        }
+        (args.out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

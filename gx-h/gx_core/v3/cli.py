@@ -1,12 +1,8 @@
 """Direct CLI entrypoint for GX v3 autonomous scientific research runs (zero p0)."""
 from __future__ import annotations
 
-import argparse
-import hashlib
-import json
-import os
+import argparse, hashlib, json, os, subprocess
 from pathlib import Path
-import subprocess
 from typing import Any, Sequence
 
 from ..domain import ids
@@ -16,29 +12,20 @@ from ..v2.compute import ComputeEngine
 from ..v2.gpu_allocator import GpuAllocator
 from ..v2.store import open_store, strict_json_loads
 from .agent_loop import OpenAICompatibleLLM, ResearchAgentLoop, SYSTEM_PROMPT_LEAD
-from .catalog import V3VerifierRegistry, v3_limits_provider
+from .catalog import V3VerifierRegistry, build_ambient_station_snapshot, v3_limits_provider
 from .evidence import fold_with_provenance, scan_all_events
 from .mcp_server import _find_codex_bin, build_codex_env, build_codex_exec_cmd
-from .session import ResearchSession
+from .session import ResearchSession, _guess_media_type
 
 DEFAULT_UNLIMITED_BUDGET: dict[str, int] = {
-    "job_submissions": 1_000_000,
-    "cpu_seconds": 100_000_000,
-    "gpu_jobs": 100_000,
-    "gpu_minutes": 10_000_000,
-    "gpu_seconds": 600_000_000,
-    "wall_seconds": 100_000_000,
-    "memory_mib": 100_000_000,
+    "job_submissions": 1_000_000, "cpu_seconds": 100_000_000, "gpu_jobs": 100_000,
+    "gpu_minutes": 10_000_000, "gpu_seconds": 600_000_000, "wall_seconds": 100_000_000, "memory_mib": 100_000_000,
 }
 
 
 def open_v3_workspace(
-    root_dir: Path,
-    *,
-    run_id: str | None = None,
-    project: str = "gx-v3-research",
-    create_new_if_completed: bool = False,
-    gpu_slots_db: Path | None = None,
+    root_dir: Path, *, run_id: str | None = None, project: str = "gx-v3-research",
+    create_new_if_completed: bool = False, gpu_slots_db: Path | None = None,
 ) -> tuple[ResearchSession, str]:
     root = Path(root_dir).resolve()
     root.mkdir(parents=True, exist_ok=True)
@@ -79,44 +66,28 @@ def open_v3_workspace(
 
 
 def _safe_file_matches_sha(path: Path, expected_sha: str) -> bool | None:
-    """Return True if readable regular file matches expected_sha, False if path does not exist, None if obstructed/unreadable/mismatch."""
     try:
         if not path.exists():
             return False
         if not path.is_file():
             return None
-        if not expected_sha:
-            return True
-        return True if hashlib.sha256(path.read_bytes()).hexdigest() == expected_sha else None
+        return True if (not expected_sha or hashlib.sha256(path.read_bytes()).hexdigest() == expected_sha) else None
     except OSError:
         return None
 
 
 def _atomic_write_bytes(dest: Path, data: bytes) -> None:
-    """Atomically write bytes via sibling temp file + os.replace so concurrent readers NEVER see a truncated file."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.parent / f".gx_tmp.{os.getpid()}.{hashlib.sha256(data).hexdigest()[:12]}.part"
     try:
         tmp.write_bytes(data)
         os.replace(tmp, dest)
     except Exception:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
+        tmp.unlink(missing_ok=True)
         raise
 
 
-_MEDIA_BY_SUFFIX: dict[str, str] = {
-    ".json": "application/json",
-    ".csv": "text/csv",
-    ".tsv": "text/tab-separated-values",
-    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-}
-
-
 def _safe_data_filename(orig_name: str) -> str:
-    """Clamp filename safely under Linux NAME_MAX (<=200 UTF-8 bytes) preserving extension."""
     p = Path(orig_name or "data.bin")
     name = p.name or "data.bin"
     if len(name.encode("utf-8")) <= 200:
@@ -131,37 +102,27 @@ def _reserved_rel_owners(events: list[dict[str, Any]]) -> dict[str, set[str]]:
     for ev in events:
         if ev.get("kind") in ("source.acquired", "source.materialized"):
             p = ev.get("payload") or {}
-            rp, rf = str(p.get("rel_path") or ""), str(p.get("ref") or "")
-            if rp and rf:
-                owners.setdefault(rp, set()).add(rf)
+            if p.get("rel_path") and p.get("ref"):
+                owners.setdefault(str(p["rel_path"]), set()).add(str(p["ref"]))
     return owners
 
 
 def _materialize_acquisition(
-    work_dir: Path,
-    *,
-    ref: str,
-    orig_name: str,
-    raw: bytes,
-    sha: str,
-    owners_map: dict[str, set[str]],
-    claimed_rels: dict[str, str],
-    preferred_rel: str | None = None,
+    work_dir: Path, *, ref: str, orig_name: str, raw: bytes, sha: str,
+    owners_map: dict[str, set[str]], claimed_rels: dict[str, str], preferred_rel: str | None = None,
 ) -> tuple[str | None, Path | None, str | None]:
-    """O(1) collision-free materialization: prefers data/<name> if exclusive & unobstructed, else data/<ref>/<name>."""
     safe_name = _safe_data_filename(orig_name)
-    candidates = list(dict.fromkeys(r for r in (preferred_rel, f"data/{safe_name}", f"data/{ref}/{safe_name}") if r))
     last_err: str | None = None
-    for rel in candidates:
+    for rel in dict.fromkeys(r for r in (preferred_rel, f"data/{safe_name}", f"data/{ref}/{safe_name}") if r):
         if (owners_map.get(rel, set()) - {ref}) or claimed_rels.get(rel) not in (None, ref):
             continue
         dest = (work_dir / rel).resolve()
-        disk_state = _safe_file_matches_sha(dest, sha)
-        if disk_state is None:
+        state = _safe_file_matches_sha(dest, sha)
+        if state is None:
             last_err = f"path occupied or obstructed: {rel}"
             continue
         try:
-            if disk_state is False:
+            if state is False:
                 _atomic_write_bytes(dest, raw)
             if _safe_file_matches_sha(dest, sha) is True:
                 claimed_rels[rel] = ref
@@ -174,23 +135,12 @@ def _materialize_acquisition(
 
 
 def _latest_mat_rel(all_evs: Sequence[Mapping[str, Any]], ref: str, fallback: str | None = None) -> str | None:
-    return fallback or next(
-        (str(e["payload"]["rel_path"]) for e in reversed(all_evs) if e["kind"] == "source.materialized" and e["payload"].get("ref") == ref and e["payload"].get("rel_path")),
-        None,
-    )
+    return fallback or next((str(e["payload"]["rel_path"]) for e in reversed(all_evs) if e["kind"] == "source.materialized" and e["payload"].get("ref") == ref and e["payload"].get("rel_path")), None)
 
 
 def _record_mat_binding_in_tx(sess: ResearchSession, all_evs: list[dict[str, Any]], *, ref: str, source_id: str, sha_v: str, dest_p: Path, rel_p: str) -> None:
-    if not any(
-        ev["kind"] in ("source.acquired", "source.materialized")
-        and ev["payload"].get("ref") == ref and ev["payload"].get("rel_path") == rel_p and ev["payload"].get("sha256") == sha_v
-        for ev in all_evs
-    ):
-        sess.store.append(
-            sess.run_id, "source.materialized", "pi",
-            {"origin_run": sess.run_id, "source_id": source_id, "ref": ref, "sha256": sha_v, "path": str(dest_p), "rel_path": rel_p},
-            subject_id=ref,
-        )
+    if not any(ev["kind"] in ("source.acquired", "source.materialized") and ev["payload"].get("ref") == ref and ev["payload"].get("rel_path") == rel_p and ev["payload"].get("sha256") == sha_v for ev in all_evs):
+        sess.store.append(sess.run_id, "source.materialized", "pi", {"origin_run": sess.run_id, "source_id": source_id, "ref": ref, "sha256": sha_v, "path": str(dest_p), "rel_path": rel_p}, subject_id=ref)
 
 
 def _finalize_mat_records(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -206,38 +156,31 @@ def _mat_entry(name: str, ref: str, sid: str, sha: str, rel: str | None, dest: P
     if reused is not None:
         out["reused_existing"] = reused
     if not (rel and dest):
-        out["materialization_unavailable"] = True
-        out["error"] = err or "read via gx_find(ref=...)"
+        out.update({"materialization_unavailable": True, "error": err or "read via gx_find(ref=...)"})
     return out
 
 
 def _ingest_data_files(sess: ResearchSession, data_files: Sequence[Path]) -> list[dict[str, Any]]:
-    """Seal & materialize PI-supplied data files idempotently into sess.work_dir/data/ (O(1) collision-free)."""
     if not data_files:
         return []
-    preloaded = [(src, raw, hashlib.sha256(raw).hexdigest()) for src in data_files for raw in (src.read_bytes(),)]
     claimed_rels: dict[str, str] = {}
     ingested: list[dict[str, Any]] = []
-    for src, raw, sha in preloaded:
-        mt = _MEDIA_BY_SUFFIX.get(src.suffix.lower(), "application/octet-stream")
+    for src in data_files:
+        raw = src.read_bytes()
+        sha = hashlib.sha256(raw).hexdigest()
+        mt = _guess_media_type(src)
         prep = sess.artifacts.prepare_bytes(raw)
         with sess.store.tx():
             all_evs = scan_all_events(sess.store, sess.run_id)
             owners_map = _reserved_rel_owners(all_evs)
-            matched = next(
-                (
-                    ev["payload"] for ev in all_evs
-                    if ev["kind"] == "source.acquired" and ev["payload"].get("sha256") == sha
-                    and (ev["payload"].get("orig_name") or Path(str(ev["payload"].get("rel_path") or "")).name) == src.name
-                ),
-                None,
-            )
+            matched = next((
+                ev["payload"] for ev in all_evs
+                if ev["kind"] == "source.acquired" and ev["payload"].get("sha256") == sha
+                and ((str(ev["payload"]["origin_file"]) == str(src)) if ev["payload"].get("origin_file") else (ev["payload"].get("orig_name") == src.name))
+            ), None)
             if matched is not None:
                 m_ref, m_sid = str(matched["ref"]), str(matched["source_id"])
-                rel, dest, err = _materialize_acquisition(
-                    sess.work_dir, ref=m_ref, orig_name=src.name, raw=raw, sha=sha,
-                    owners_map=owners_map, claimed_rels=claimed_rels, preferred_rel=_latest_mat_rel(all_evs, m_ref, matched.get("rel_path")),
-                )
+                rel, dest, err = _materialize_acquisition(sess.work_dir, ref=m_ref, orig_name=src.name, raw=raw, sha=sha, owners_map=owners_map, claimed_rels=claimed_rels, preferred_rel=_latest_mat_rel(all_evs, m_ref, matched.get("rel_path")))
                 if rel and dest:
                     _record_mat_binding_in_tx(sess, all_evs, ref=m_ref, source_id=m_sid, sha_v=sha, dest_p=dest, rel_p=rel)
                 ingested.append(_mat_entry(src.name, m_ref, m_sid, sha, rel, dest, err, reused=True))
@@ -245,11 +188,7 @@ def _ingest_data_files(sess: ResearchSession, data_files: Sequence[Path]) -> lis
             art = sess.artifacts.register_prepared(sess.run_id, prep, media_type=mt, object_type="gx.continuation_data/1", origin_ref=f"continue_data:{src.name}")
             src_id = f"data:{art.ref}"
             rel, dest, err = _materialize_acquisition(sess.work_dir, ref=art.ref, orig_name=src.name, raw=raw, sha=sha, owners_map=owners_map, claimed_rels=claimed_rels)
-            sess.store.append(
-                sess.run_id, "source.acquired", "pi",
-                {"origin_run": sess.run_id, "source_id": src_id, "ref": art.ref, "sha256": sha, "path": str(dest) if dest else None, "rel_path": rel, "orig_name": src.name, "origin_file": str(src)},
-                subject_id=art.ref,
-            )
+            sess.store.append(sess.run_id, "source.acquired", "pi", {"origin_run": sess.run_id, "source_id": src_id, "ref": art.ref, "sha256": sha, "path": str(dest) if dest else None, "rel_path": rel, "orig_name": src.name, "origin_file": str(src)}, subject_id=art.ref)
             ingested.append(_mat_entry(src.name, art.ref, src_id, sha, rel, dest, err, reused=False))
     return _finalize_mat_records(ingested)
 
@@ -284,12 +223,8 @@ def _ensure_materialized_acquisitions(sess: ResearchSession) -> list[dict[str, A
 
 
 def continue_v3_run(
-    root_dir: Path,
-    *,
-    from_run_id: str | None = None,
-    data_files: Sequence[str | Path] = (),
-    project: str = "gx-v3-research",
-    gpu_slots_db: Path | None = None,
+    root_dir: Path, *, from_run_id: str | None = None, data_files: Sequence[str | Path] = (),
+    project: str = "gx-v3-research", gpu_slots_db: Path | None = None,
 ) -> tuple[ResearchSession, str, dict[str, Any]]:
     """Thin Linked-Run continuation: resumes ACTIVE run or creates an immutable-parent linked child Run + seals new data."""
     resolved_data: list[Path] = []
@@ -372,16 +307,8 @@ def continue_v3_run(
 
 
 def _launch_codex_brain(
-    sess: ResearchSession,
-    *,
-    workspace: Path,
-    rid: str,
-    prompt_body: str,
-    model: str,
-    effort: str,
-    codex_home: str | None,
-    out_file: str | None,
-    extra_header: str = "",
+    sess: ResearchSession, *, workspace: Path, rid: str, prompt_body: str, model: str, effort: str,
+    codex_home: str | None, out_file: str | None, extra_header: str = "",
 ) -> int:
     codex_bin = _find_codex_bin()
     if not codex_bin:
@@ -390,22 +317,23 @@ def _launch_codex_brain(
     wdir = sess.work_dir.resolve()
     chome = Path(codex_home).resolve() if codex_home else None
     ofile = Path(out_file).resolve() if out_file else None
+    station_snap = build_ambient_station_snapshot(
+        sess.catalog, gpu_allocator=sess.engine.gpu_allocator, task=prompt_body,
+    )
     # Release workspace DB handles BEFORE launching Codex MCP server on the same SQLite DB
     sess.close()
     sess.store.close()
     full_prompt = (
         f"{SYSTEM_PROMPT_LEAD}\n\n"
         f"Workspace: {wdir}\nRun ID: {rid}\n"
+        f"{station_snap}\n"
         f"{extra_header}"
         f"Use the `gx_v3` MCP server tools (`gx_find`, `gx_run`, `gx_exec`, `gx_fetch`, `gx_delegate`, `gx_send`, `gx_publish`) "
         f"for all scientific tool execution, provenance, hypothesis tracking, blind reviews, and milestone publication.\n\n"
         f"---\nResearch Task:\n{prompt_body}"
     )
     env = build_codex_env(codex_home=chome)
-    cmd, _ = build_codex_exec_cmd(
-        codex_bin=codex_bin, workspace=ws, run_id=rid, seat_id="lead",
-        cwd=wdir, model=model, effort=effort, codex_home=chome, blind=False, out_file=ofile,
-    )
+    cmd, _ = build_codex_exec_cmd(codex_bin=codex_bin, workspace=ws, run_id=rid, seat_id="lead", cwd=wdir, model=model, effort=effort, codex_home=chome, blind=False, out_file=ofile)
     proc = subprocess.run(cmd, input=full_prompt, text=True, env=env)
     return int(proc.returncode)
 
@@ -415,48 +343,31 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_run = sub.add_parser("run", help="Start or resume an autonomous research run via OpenAI-compatible Chat API")
-    p_run.add_argument("--workspace", required=True, help="Workspace directory (holds project.db, work/, objects/, jobs/)")
-    p_run.add_argument("--prompt", help="Direct prompt string (optional when resuming an active run)")
-    p_run.add_argument("--prompt-file", help="Path to prompt file")
-    p_run.add_argument("--model", required=True, help="LLM model name")
-    p_run.add_argument("--base-url", help="OpenAI-compatible base URL (routed via Clash proxy)")
-    p_run.add_argument("--run-id", help="Resume an existing run_id")
-    p_run.add_argument("--data", action="append", default=[], help="Initial data file to seal into the run (repeatable)")
-    p_run.add_argument("--max-turns", type=int, default=None, help="Optional turn cap (default: unlimited)")
-
     p_crun = sub.add_parser("codex-run", help="Run GX v3 driven by native Codex OAuth / Kimi brain via 7-tool MCP server")
-    p_crun.add_argument("--workspace", required=True, help="Workspace directory")
-    p_crun.add_argument("--prompt", help="Direct prompt string")
-    p_crun.add_argument("--prompt-file", help="Path to prompt file")
-    p_crun.add_argument("--model", default="gpt-6.3-astra", help="Model name (e.g. gpt-6.3-astra or k3.1-pro)")
-    p_crun.add_argument("--effort", default="max", help="Reasoning effort (low|medium|high|max)")
-    p_crun.add_argument("--codex-home", help="CODEX_HOME path (e.g. gx/codex-homes/oauth or gx/codex-homes/kimi)")
-    p_crun.add_argument("--run-id", help="Resume an existing run_id")
-    p_crun.add_argument("--data", action="append", default=[], help="Initial data file to seal into the run (repeatable)")
-    p_crun.add_argument("--out-file", help="Optional path to save final assistant output")
-
-    p_cont = sub.add_parser("continue", help="Continue an active Run or start a linked follow-up Run from a completed Run with new data")
-    p_cont.add_argument("--workspace", required=True, help="Workspace directory")
-    p_cont.add_argument("--from-run", help="Optional parent/target run_id (default: latest run)")
-    p_cont.add_argument("--data", action="append", default=[], help="New wet-lab/follow-up data file to seal into the continuation run (repeatable)")
-    p_cont.add_argument("--prompt", help="Direct continuation prompt")
-    p_cont.add_argument("--prompt-file", help="Path to continuation prompt file")
-    p_cont.add_argument("--backend", choices=["codex", "api"], default="codex", help="Execution backend (default: codex)")
-    p_cont.add_argument("--model", default="gpt-6.3-astra", help="Model name")
-    p_cont.add_argument("--effort", default="max", help="Reasoning effort (codex backend)")
-    p_cont.add_argument("--codex-home", help="CODEX_HOME path (codex backend)")
-    p_cont.add_argument("--base-url", help="OpenAI-compatible base URL (api backend)")
-    p_cont.add_argument("--out-file", help="Optional path to save final assistant output")
-    p_cont.add_argument("--init-only", action="store_true", help="Only create/resume linked Run & seal --data without invoking LLM")
-
+    p_cont = sub.add_parser("continue", help="Continue an active Run or start a linked follow-up Run with new data")
     p_st = sub.add_parser("status", help="Inspect current run status, jobs, and Hypothesis Board")
-    p_st.add_argument("--workspace", required=True)
-    p_st.add_argument("--run-id")
-
     p_steer = sub.add_parser("steer", help="Send a live steering message from PI into the run")
-    p_steer.add_argument("--workspace", required=True)
+    for p_sub in (p_run, p_crun, p_cont, p_st, p_steer):
+        p_sub.add_argument("--workspace", required=True)
+    for p_sub in (p_run, p_crun, p_cont):
+        p_sub.add_argument("--prompt")
+        p_sub.add_argument("--prompt-file")
+        p_sub.add_argument("--data", action="append", default=[])
+    for p_sub in (p_run, p_crun, p_st, p_steer):
+        p_sub.add_argument("--run-id")
+    for p_sub in (p_crun, p_cont):
+        p_sub.add_argument("--model", default="gpt-6.3-astra")
+        p_sub.add_argument("--effort", default="max")
+        p_sub.add_argument("--codex-home")
+        p_sub.add_argument("--out-file")
+    p_run.add_argument("--model", required=True)
+    p_run.add_argument("--base-url")
+    p_run.add_argument("--max-turns", type=int, default=None)
+    p_cont.add_argument("--from-run")
+    p_cont.add_argument("--backend", choices=["codex", "api"], default="codex")
+    p_cont.add_argument("--base-url")
+    p_cont.add_argument("--init-only", action="store_true")
     p_steer.add_argument("--text", required=True)
-    p_steer.add_argument("--run-id")
 
     args = parser.parse_args(argv)
     if args.cmd == "continue":
@@ -481,11 +392,7 @@ def main(argv: list[str] | None = None) -> int:
             if shown_data:
                 extra_hdr += f"Newly Sealed Follow-Up Data: {json.dumps(shown_data, ensure_ascii=False)}\n"
             if args.backend == "codex":
-                return _launch_codex_brain(
-                    sess, workspace=Path(args.workspace), rid=rid, prompt_body=prompt_body,
-                    model=args.model, effort=args.effort, codex_home=args.codex_home,
-                    out_file=args.out_file, extra_header=extra_hdr,
-                )
+                return _launch_codex_brain(sess, workspace=Path(args.workspace), rid=rid, prompt_body=prompt_body, model=args.model, effort=args.effort, codex_home=args.codex_home, out_file=args.out_file, extra_header=extra_hdr)
             llm = OpenAICompatibleLLM(model=args.model, base_url=args.base_url)
             loop = ResearchAgentLoop(sess, llm)
             out = loop.run(f"{extra_hdr}\n{prompt_body}".strip())
@@ -511,11 +418,7 @@ def main(argv: list[str] | None = None) -> int:
         if not prompt_body.strip():
             raise SystemExit("codex-run requires --prompt or --prompt-file")
 
-    sess, rid = open_v3_workspace(
-        Path(args.workspace),
-        run_id=args.run_id,
-        create_new_if_completed=(args.cmd in ("run", "codex-run") and args.run_id is None),
-    )
+    sess, rid = open_v3_workspace(Path(args.workspace), run_id=args.run_id, create_new_if_completed=(args.cmd in ("run", "codex-run") and args.run_id is None))
     try:
         if args.cmd == "status":
             sess.engine.reconcile(run_id=rid)
@@ -530,11 +433,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "codex-run":
             ing = _ingest_data_files(sess, init_data_paths)
             extra_hdr = f"Sealed Initial Data: {json.dumps(ing, ensure_ascii=False)}\n" if ing else ""
-            return _launch_codex_brain(
-                sess, workspace=Path(args.workspace), rid=rid, prompt_body=prompt_body,
-                model=args.model, effort=args.effort, codex_home=args.codex_home, out_file=args.out_file,
-                extra_header=extra_hdr,
-            )
+            return _launch_codex_brain(sess, workspace=Path(args.workspace), rid=rid, prompt_body=prompt_body, model=args.model, effort=args.effort, codex_home=args.codex_home, out_file=args.out_file, extra_header=extra_hdr)
         if args.cmd == "run":
             prompt = Path(args.prompt_file).read_text(encoding="utf-8") if args.prompt_file else (args.prompt or "")
             has_history = any(ev["kind"] == "agent.message" for ev in scan_all_events(sess.store, rid))

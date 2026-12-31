@@ -1,13 +1,8 @@
 """Lazy physical OS blind-review isolation for GX v3 (instantiated ONLY when blind=True is requested)."""
 from __future__ import annotations
 
-import hashlib
-import os
+import hashlib, os, pwd, shutil, subprocess, tempfile
 from pathlib import Path
-import pwd
-import shutil
-import subprocess
-import tempfile
 from typing import Any, Mapping, Sequence
 
 from ..errors import ScopeDenied
@@ -163,14 +158,7 @@ class BlindSandbox:
         return info
 
     def ensure_provisioned(
-        self,
-        *,
-        seat_id: str,
-        run_id: str,
-        artifacts: ArtifactStore,
-        refs: Sequence[str],
-        question: str,
-        bundle_dir: str | None = None,
+        self, *, seat_id: str, run_id: str, artifacts: ArtifactStore, refs: Sequence[str], question: str, bundle_dir: str | None = None,
     ) -> dict[str, Any]:
         """Re-hydrate blind seat metadata across process restarts (reusing surviving bundle or re-provisioning)."""
         if seat_id in self._seats:
@@ -191,54 +179,28 @@ class BlindSandbox:
                 return info
         return self.provision(seat_id=seat_id, run_id=run_id, artifacts=artifacts, refs=refs, question=question)
 
-    def exec_command(self, seat_id: str, command: str, *, timeout_seconds: float = 60.0) -> dict[str, Any]:
+    def exec_command(self, seat_id: str, command: str, *, timeout_seconds: float | None = None) -> dict[str, Any]:
         info = self._seats.get(seat_id)
         if info is None:
             raise ScopeDenied(f"blind sandbox not provisioned for seat {seat_id!r}")
         uid, gid = int(info["uid"]), int(info["gid"])
         env = {
-            "PATH": _build_blind_path(self.root),
-            "HOME": info["home_dir"],
-            "TMPDIR": info["tmp_dir"],
-            "GX_BLIND_BUNDLE": info["bundle_dir"],
-            "GX_BLIND_OUT": info["out_dir"],
-            "PYTHONDONTWRITEBYTECODE": "1",
-            "LANG": "C.UTF-8",
-            "LC_ALL": "C.UTF-8",
+            "PATH": _build_blind_path(self.root), "HOME": info["home_dir"], "TMPDIR": info["tmp_dir"],
+            "GX_BLIND_BUNDLE": info["bundle_dir"], "GX_BLIND_OUT": info["out_dir"],
+            "PYTHONDONTWRITEBYTECODE": "1", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
         }
-        # Drop real kernel UID/GID/groups first (DAC blocks lead 0700 workspace), then enter fresh user+net namespace!
         def _demote() -> None:
             os.setgroups([])
             os.setgid(gid)
             os.setuid(uid)
-
         cmd = [str(self.unshare_bin), "-U", "-n", "--", "/bin/sh", "-c", command]
-        proc = subprocess.run(
-            cmd,
-            cwd=info["out_dir"],
-            env=env,
-            preexec_fn=_demote,
-            capture_output=True,
-            text=True,
-            timeout=timeout_seconds,
-        )
+        proc = subprocess.run(cmd, cwd=info["out_dir"], env=env, preexec_fn=_demote, capture_output=True, text=True, timeout=timeout_seconds)
         if proc.returncode != 0 and "unshare:" in proc.stderr:
             raise ScopeDenied(f"blind=True physical network isolation failed (no silent downgrade): {proc.stderr.strip()}")
-        return {
-            "returncode": proc.returncode,
-            "stdout": proc.stdout,
-            "stderr": proc.stderr,
-            "blind": True,
-            "uid": uid,
-        }
+        return {"returncode": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr, "blind": True, "uid": uid}
 
     def collect_submissions(
-        self,
-        seat_id: str,
-        *,
-        artifacts: ArtifactStore,
-        run_id: str,
-        prior_submissions: Sequence[Mapping[str, Any]] = (),
+        self, seat_id: str, *, artifacts: ArtifactStore, run_id: str, prior_submissions: Sequence[Mapping[str, Any]] = (),
     ) -> list[dict[str, Any]]:
         info = self._seats.get(seat_id)
         if info is None:

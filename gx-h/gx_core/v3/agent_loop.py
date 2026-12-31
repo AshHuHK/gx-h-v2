@@ -25,7 +25,7 @@ from ..v2.budgets import BudgetLedger
 from ..v2.compute import ComputeEngine
 from ..v2.gpu_allocator import GpuAllocator
 from ..v2.store import open_store, strict_json_dumps, strict_json_loads
-from .catalog import v3_limits_provider
+from .catalog import build_ambient_station_snapshot, v3_limits_provider
 from .evidence import compact_publish_receipt, fold_with_provenance, scan_all_events
 from .session import CLASH_HTTP_PROXY, ResearchSession
 
@@ -90,42 +90,29 @@ class OpenAICompatibleLLM:
         tcalls = []
         for tc in msg.get("tool_calls") or ():
             fn = tc.get("function") or {}
-            raw_args = fn.get("arguments")
-            parse_error: str | None = None
-            if raw_args is None or raw_args == "":
-                parsed_args: dict[str, Any] = {}
-            elif isinstance(raw_args, Mapping):
+            raw_args, parsed_args, parse_error = fn.get("arguments"), {}, None
+            if isinstance(raw_args, Mapping):
                 parsed_args = dict(raw_args)
-            elif isinstance(raw_args, str):
+            elif isinstance(raw_args, str) and raw_args:
                 try:
                     loaded = json.loads(raw_args)
                     if isinstance(loaded, Mapping):
                         parsed_args = dict(loaded)
                     else:
-                        parsed_args = {}
                         parse_error = f"tool arguments must be a JSON object, got {type(loaded).__name__}"
                 except Exception as exc:
-                    parsed_args = {}
                     parse_error = f"malformed JSON arguments: {exc}"
-            else:
-                parsed_args = {}
+            elif raw_args not in (None, ""):
                 parse_error = f"unsupported arguments type: {type(raw_args).__name__}"
-            item: dict[str, Any] = {
-                "id": str(tc.get("id") or f"tc_{len(tcalls)}"),
-                "name": str(fn.get("name") or ""),
-                "arguments": parsed_args,
-            }
-            if isinstance(raw_args, str):
-                item["raw_arguments"] = raw_args
-            if parse_error:
-                item["parse_error"] = parse_error
-            tcalls.append(item)
-        out: dict[str, Any] = {"content": str(msg.get("content") or ""), "tool_calls": tcalls}
-        # Preserve reasoning_content & protocol fields required by DeepSeek/Kimi thinking-mode tool calls!
-        for extra_k in ("reasoning_content", "reasoning", "refusal"):
-            if extra_k in msg and msg[extra_k] is not None:
-                out[extra_k] = msg[extra_k]
-        return out
+            tcalls.append({
+                "id": str(tc.get("id") or f"tc_{len(tcalls)}"), "name": str(fn.get("name") or ""), "arguments": parsed_args,
+                **({"raw_arguments": raw_args} if isinstance(raw_args, str) else {}),
+                **({"parse_error": parse_error} if parse_error else {}),
+            })
+        return {
+            "content": str(msg.get("content") or ""), "tool_calls": tcalls,
+            **{k: msg[k] for k in ("reasoning_content", "reasoning", "refusal") if k in msg and msg[k] is not None},
+        }
 
 
 class ResearchAgentLoop:
@@ -155,6 +142,11 @@ class ResearchAgentLoop:
     def _reconstruct_messages(self, seat_id: str, initial_prompt: str, *, blind: bool) -> tuple[list[dict[str, Any]], set[int]]:
         """Reconstruct exact conversation history & delivered inbox event IDs from SQLite (crash-safe + epoch-scoped)."""
         sys_msg = SYSTEM_PROMPT_BLIND if blind else self.system_prompt
+        if not blind and seat_id == "lead":
+            snap = build_ambient_station_snapshot(
+                self.session.catalog, gpu_allocator=self.session.engine.gpu_allocator, task=initial_prompt,
+            )
+            sys_msg = f"{sys_msg}\n\n{snap}"
         messages: list[dict[str, Any]] = [{"role": "system", "content": sys_msg}]
         seat = self.session._seat(seat_id)
         min_eid = int(seat.get("opened_event_id") or 0) if seat_id != "lead" else 0
@@ -243,6 +235,20 @@ class ResearchAgentLoop:
                     if idem_row is not None:
                         try:
                             saved = strict_json_loads(idem_row["response_json"], require_object=True)
+                            outs_s = saved.get("outputs") if isinstance(saved.get("outputs"), Mapping) else {}
+                            chk_e = [{"origin_run": self.session.run_id, "ref": str(r)} for r in outs_s.values() if r] + ([{"origin_run": self.session.run_id, "ref": str(saved["artifact_ref"])}] if saved.get("artifact_ref") else [])
+                            if chk_e:
+                                from .evidence import resolve_validity
+                                blob_ok = True
+                                for ce in chk_e:
+                                    try:
+                                        self.session.artifacts.verify(str(ce["ref"]), run_id=self.session.run_id)
+                                    except Exception:
+                                        blob_ok = False
+                                vst = "UNASSESSED" if not blob_ok else resolve_validity(self.session.store, self.session.artifacts, [self.session.run_id], chk_e)[0]
+                                saved["validity"] = vst
+                                if vst != "VALID":
+                                    saved["status"] = "INVALIDATED_AFTER_INTERRUPTION"
                             recovered = {**saved, "job_status": saved.get("status"), "status": "recovered_after_interruption"}
                         except Exception:
                             pass
@@ -259,21 +265,24 @@ class ResearchAgentLoop:
 
     def _drain_inbox_and_jobs(self, seat_id: str, delivered_ids: set[int], *, blind: bool) -> tuple[list[str], list[int]]:
         """Collect ALL undelivered PI/peer/child messages & completed jobs (NEVER skips mid-turn events!)."""
+        seat = self.session._seat(seat_id)
+        min_eid = int(seat.get("opened_event_id") or 0) if seat_id != "lead" else 0
+        notes: list[str] = []
+        new_eids: list[int] = []
         if not blind:
             try:
                 self.session._reconcile_and_pump()
             except Exception:
                 pass
-        seat = self.session._seat(seat_id)
-        min_eid = int(seat.get("opened_event_id") or 0) if seat_id != "lead" else 0
-        notes: list[str] = []
-        new_eids: list[int] = []
+            for eid_bg, bres in self.session.reap_completed_bg_execs():
+                notes.append(f"[Background exec finished]: exec_id={eid_bg} rc={bres.get('returncode')} outputs={[s.get('ref') for s in (bres.get('sealed_outputs') or ())]}")
         for ev in scan_all_events(self.session.store, self.session.run_id):
             eid = int(ev["event_id"])
             if eid < min_eid or eid in delivered_ids:
                 continue
             k, p = ev["kind"], ev["payload"]
-            if k == "message.sent" and p.get("to") in (seat_id, "all") and p.get("from") != seat_id:
+            if k == "message.sent" and p.get("from") != seat_id and (p.get("to") == seat_id or (not blind and p.get("to") == "all")):
+                if self.session.is_stale_sender_message(p): continue
                 subs = p.get("submissions") or []
                 sub_str = f" submissions={subs}" if subs else ""
                 notes.append(f"[Inbox from {p.get('from')}]: {p.get('text')} (refs={p.get('refs') or []}{sub_str})")
@@ -303,7 +312,7 @@ class ResearchAgentLoop:
             "SELECT 1 FROM jobs WHERE run_id=? AND status IN ('CREATED','SUBMITTING','RUNNING') LIMIT 1",
             (self.session.run_id,),
         ).fetchone()
-        return row is not None or bool(self.session.active_background_children())
+        return row is not None or bool(self.session.active_background_children()) or any(h["proc"].poll() is None for h in self.session._bg_execs.values())
 
     def _run_child_seat(self, child_seat_id: str, question: str, info: dict[str, Any]) -> dict[str, Any]:
         blind = bool(info.get("blind", False))
@@ -322,19 +331,8 @@ class ResearchAgentLoop:
                 bg_arts = ArtifactStore(bg_store, self.session.artifacts.root)
                 bg_bud = BudgetLedger(bg_store)
                 bg_gpu = GpuAllocator(self.session.engine.gpu_allocator.path) if self.session.engine.gpu_allocator is not None else None
-                bg_eng = ComputeEngine(
-                    bg_store, bg_arts, bg_bud, self.session.engine.jobs_root,
-                    verifier_registry=self.session.engine.verifier_registry,
-                    gpu_allocator=bg_gpu,
-                    limits_provider=v3_limits_provider,
-                )
-                bg_sess = ResearchSession(
-                    bg_store, bg_arts, bg_bud, bg_eng,
-                    run_id=self.session.run_id, work_dir=self.session.work_dir,
-                    budget_ref=self.session.budget_ref, catalog=self.session.catalog,
-                    blind_root=self.session._blind_root, fetch_transport=self.session._fetch_transport,
-                    unshare_bin=self.session._unshare_bin,
-                )
+                bg_eng = ComputeEngine(bg_store, bg_arts, bg_bud, self.session.engine.jobs_root, verifier_registry=self.session.engine.verifier_registry, gpu_allocator=bg_gpu, limits_provider=v3_limits_provider)
+                bg_sess = ResearchSession(bg_store, bg_arts, bg_bud, bg_eng, run_id=self.session.run_id, work_dir=self.session.work_dir, budget_ref=self.session.budget_ref, catalog=self.session.catalog, blind_root=self.session._blind_root, fetch_transport=self.session._fetch_transport, unshare_bin=self.session._unshare_bin)
                 try:
                     bg_loop = ResearchAgentLoop(bg_sess, self.llm, issue=self.issue, system_prompt=self.system_prompt)
                     return bg_loop.run(prompt, seat_id=child_seat_id, max_turns=None, wait_for_jobs=False)
@@ -355,18 +353,12 @@ class ResearchAgentLoop:
         return eid
 
     def run(
-        self,
-        prompt: str,
-        *,
-        seat_id: str = "lead",
-        max_turns: int | None = None,
-        wait_for_jobs: bool = True,
-        poll_interval_seconds: float = 0.15,
-        idle_wait_seconds: float | None = None,
+        self, prompt: str, *, seat_id: str = "lead", max_turns: int | None = None,
+        wait_for_jobs: bool = True, poll_interval_seconds: float = 0.15, idle_wait_seconds: float | None = None,
     ) -> dict[str, Any]:
         """Run autonomous scientific turns until completion (default `max_turns=None` = zero task limit!)."""
         seat = self.session._seat(seat_id)
-        blind = bool(seat["blind"])
+        blind, bound_oeid = bool(seat["blind"]), ((int(seat.get("opened_event_id") or 0) or None) if seat_id != "lead" else None)
         tools = self.session.tool_schemas(seat_id=seat_id)
         messages, delivered_ids = self._reconstruct_messages(seat_id, prompt, blind=blind)
         # Ack wakeup outbox entry for spawned child seat once its dialogue started
@@ -402,14 +394,7 @@ class ResearchAgentLoop:
                     asst_msg[extra_k] = resp[extra_k]
             if tcalls:
                 asst_msg["tool_calls"] = [
-                    {
-                        "id": tc["id"],
-                        "type": "function",
-                        "function": {
-                            "name": tc["name"],
-                            "arguments": tc["raw_arguments"] if "raw_arguments" in tc else json.dumps(tc.get("arguments") or {}, ensure_ascii=False),
-                        },
-                    }
+                    {"id": tc["id"], "type": "function", "function": {"name": tc["name"], "arguments": tc["raw_arguments"] if "raw_arguments" in tc else json.dumps(tc.get("arguments") or {}, ensure_ascii=False)}}
                     for tc in tcalls
                 ]
             self._append_msg(seat_id, asst_msg)
@@ -454,7 +439,7 @@ class ResearchAgentLoop:
                     if tname == "gx_run" and not targs.get("op_id"):
                         targs["op_id"] = f"tc:{seat_id}:{tc['id']}"
                     try:
-                        tresult = self.session.dispatch(tname, targs, seat_id=seat_id, issue=self.issue)
+                        tresult = self.session.dispatch(tname, targs, seat_id=seat_id, issue=self.issue, opened_event_id=bound_oeid)
                         ok = True
                     except Exception as exc:
                         tresult = {"error": f"{type(exc).__name__}: {exc}"}
@@ -483,13 +468,8 @@ class ResearchAgentLoop:
             if sealed_final:
                 break
 
-        run_row = self.session.store.get_run(self.session.run_id)
         return {
-            "seat_id": seat_id,
-            "run_id": self.session.run_id,
-            "run_status": run_row["status"],
-            "turns": turn,
-            "final_message": last_content,
-            "tool_calls_count": tool_calls_count,
+            "seat_id": seat_id, "run_id": self.session.run_id, "run_status": self.session.store.get_run(self.session.run_id)["status"],
+            "turns": turn, "final_message": last_content, "tool_calls_count": tool_calls_count,
             "board": fold_with_provenance(self.session.store, self.session.artifacts, self.session.run_id) if not blind else None,
         }

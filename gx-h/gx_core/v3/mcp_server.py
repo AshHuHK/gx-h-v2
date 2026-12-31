@@ -33,31 +33,14 @@ def build_codex_env(*, codex_home: Path | str | None = None, extra: Mapping[str,
 
 
 def build_codex_exec_cmd(
-    *,
-    codex_bin: str,
-    workspace: Path,
-    run_id: str,
-    seat_id: str,
-    cwd: Path,
-    model: str,
-    effort: str,
-    codex_home: Path | None = None,
-    blind: bool = False,
-    out_file: Path | None = None,
-    opened_event_id: int | None = None,
+    *, codex_bin: str, workspace: Path, run_id: str, seat_id: str, cwd: Path, model: str, effort: str,
+    codex_home: Path | None = None, blind: bool = False, out_file: Path | None = None, opened_event_id: int | None = None,
 ) -> tuple[list[str], str]:
     """Single shared Codex CLI + gx_v3 MCP server command builder used by Lead (`cli.py`) & child seats."""
     py_exe = sys.executable
     hroot = Path(__file__).resolve().parents[2]
     py_path = f"{hroot.parent}:{hroot}"
-    mcp_args = [
-        "-B", "-m", "gx_core.v3.mcp_server",
-        "--workspace", str(workspace.resolve()),
-        "--run-id", run_id,
-        "--seat-id", seat_id,
-        "--model", model,
-        "--effort", effort,
-    ]
+    mcp_args = ["-B", "-m", "gx_core.v3.mcp_server", "--workspace", str(workspace.resolve()), "--run-id", run_id, "--seat-id", seat_id, "--model", model, "--effort", effort]
     if opened_event_id is not None:
         mcp_args.extend(["--opened-event-id", str(int(opened_event_id))])
     if codex_home:
@@ -65,18 +48,14 @@ def build_codex_exec_cmd(
     sandbox_flags = ["--sandbox", "read-only"] if blind else ["--dangerously-bypass-approvals-and-sandbox"]
     cmd = [
         codex_bin, "-a", "never", "exec", "--ephemeral", "--skip-git-repo-check", *sandbox_flags,
-        "-m", model,
-        "-c", f'model_reasoning_effort="{effort}"',
-        "-c", f"mcp_servers.gx_v3.command={json.dumps(py_exe)}",
-        "-c", f"mcp_servers.gx_v3.args={json.dumps(mcp_args)}",
+        "-m", model, "-c", f'model_reasoning_effort="{effort}"',
+        "-c", f"mcp_servers.gx_v3.command={json.dumps(py_exe)}", "-c", f"mcp_servers.gx_v3.args={json.dumps(mcp_args)}",
         "-c", f"mcp_servers.gx_v3.env.PYTHONPATH={json.dumps(py_path)}",
         "-c", 'mcp_servers.gx_v3.env.PYTHONDONTWRITEBYTECODE="1"',
-        "-c", 'mcp_servers.gx_v3.default_tools_approval_mode="approve"',
-        "-C", str(cwd.resolve()),
+        *(a for k in ("GX_STATION_HOME", "GX_GLOBAL_CACHE", "GX_AUTO_REUSE", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY") if os.environ.get(k) for a in ("-c", f"mcp_servers.gx_v3.env.{k}={json.dumps(os.environ[k])}")),
+        "-c", 'mcp_servers.gx_v3.default_tools_approval_mode="approve"', "-C", str(cwd.resolve()),
+        *(["-o", str(Path(out_file).resolve())] if out_file else []), "-",
     ]
-    if out_file:
-        cmd.extend(["-o", str(Path(out_file).resolve())])
-    cmd.append("-")
     return cmd, py_path
 
 
@@ -90,13 +69,8 @@ def _find_codex_bin() -> str | None:
 
 
 def make_codex_child_runner(
-    *,
-    workspace: Path,
-    run_id: str,
-    model: str = "gpt-6.3-astra",
-    effort: str = "max",
-    codex_home: Path | None = None,
-    work_dir: Path | None = None,
+    *, workspace: Path, run_id: str, model: str = "gpt-6.3-astra", effort: str = "max",
+    codex_home: Path | None = None, work_dir: Path | None = None,
 ) -> Any:
     """Spawn a real Codex child seat connected to GX v3's MCP server (with isolated CWD/tools for blind=True!)."""
     codex_bin = _find_codex_bin()
@@ -138,34 +112,24 @@ def make_codex_child_runner(
             spec_name = f"{child_seat_id}_e{oeid_val}.json" if oeid_val is not None else f"{child_seat_id}_{uuid.uuid4().hex[:8]}.json"
             spec_path = sub_dir / spec_name
             spec_doc = {
-                "db_path": str((workspace.resolve() / "project.db")),
-                "run_id": run_id,
-                "seat_id": child_seat_id,
-                "parent": str(info.get("parent") or "lead"),
-                "issue": str(info.get("issue") or "default"),
-                "opened_event_id": oeid_val,
-                "blind": blind,
-                "cmd": cmd,
-                "prompt": prompt,
+                "db_path": str((workspace.resolve() / "project.db")), "run_id": run_id, "seat_id": child_seat_id,
+                "parent": str(info.get("parent") or "lead"), "issue": str(info.get("issue") or "default"),
+                "opened_event_id": oeid_val, "blind": blind, "cmd": cmd, "prompt": prompt,
                 "codex_home": str(codex_home) if codex_home else None,
                 "cleanup_seat_dir": info["sandbox"]["seat_dir"] if (blind and isinstance(info.get("sandbox"), Mapping)) else None,
             }
             spec_path.write_text(json.dumps(spec_doc, ensure_ascii=False), encoding="utf-8")
-            reaper_env = {**env, "PYTHONPATH": py_path}
             p_bg = subprocess.Popen(
                 [py_exe, "-B", "-m", "gx_core.v3.mcp_server", "--run-child-detached", str(spec_path)],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                cwd=str(cwd), env=reaper_env, start_new_session=True,
+                cwd=str(cwd), env={**env, "PYTHONPATH": py_path}, start_new_session=True,
             )
             return {"seat_id": child_seat_id, "blind": blind, "detached": True, "pid": p_bg.pid}
 
         proc = subprocess.run(cmd, input=prompt, capture_output=True, text=True, env=env, timeout=None)
         return {
-            "seat_id": child_seat_id,
-            "blind": blind,
-            "returncode": proc.returncode,
-            "output_tail": (proc.stdout or "")[-4000:],
-            "stderr_tail": (proc.stderr or "")[-1000:] if proc.returncode != 0 else "",
+            "seat_id": child_seat_id, "blind": blind, "returncode": proc.returncode,
+            "output_tail": (proc.stdout or "")[-4000:], "stderr_tail": (proc.stderr or "")[-1000:] if proc.returncode != 0 else "",
         }
 
     _run_child._supports_detached_bg = True  # type: ignore[attr-defined]
@@ -202,18 +166,16 @@ def _run_detached_child_spec(spec_path: Path) -> int:
 class GXv3MCPServer:
     """JSON-RPC 2.0 MCP stdio server over a GX v3 ResearchSession."""
 
-    def __init__(
-        self,
-        session: ResearchSession,
-        *,
-        seat_id: str = "lead",
-        issue: str = "default",
-        opened_event_id: int | None = None,
-    ) -> None:
-        self.session = session
-        self.seat_id = seat_id
-        self.issue = issue
+    def __init__(self, session: ResearchSession, *, seat_id: str = "lead", issue: str = "default", opened_event_id: int | None = None) -> None:
+        self.session, self.seat_id, self.issue = session, seat_id, issue
         self._bound_opened_event_id: int | None = int(opened_event_id) if opened_event_id is not None else None
+        if self._bound_opened_event_id is None and seat_id != "lead":
+            r_oe = session.store.conn.execute(
+                "SELECT MAX(event_id) AS mx FROM events WHERE run_id=? AND kind IN ('subagent.spawned','module.opened') AND subject_id=?",
+                (session.run_id, seat_id),
+            ).fetchone()
+            if r_oe and r_oe["mx"] is not None:
+                self._bound_opened_event_id = int(r_oe["mx"])
         self._pending_bind_opened_eid: int | None = None
         self._delivered_eids: set[int] = set()
         self._pending_ack_keys: list[str] = []
@@ -270,7 +232,16 @@ class GXv3MCPServer:
                 if child_matches or reconciled_by_lead:
                     ack_keys.append(okey)
                     eids.append(eid)
-            elif k == "message.sent" and p.get("to") in (self.seat_id, "all") and p.get("from") != self.seat_id:
+            elif k == "message.sent" and p.get("from") != self.seat_id and (p.get("to") == self.seat_id or (not blind and p.get("to") == "all")):
+                if self.session.is_stale_sender_message(p): continue
+                min_gen = self._bound_opened_event_id if self._bound_opened_event_id is not None else self._pending_bind_opened_eid
+                if self.seat_id != "lead" and min_gen is not None:
+                    nxt_row = self.session.store.conn.execute(
+                        "SELECT MIN(event_id) AS mn FROM events WHERE run_id=? AND kind IN ('subagent.spawned','module.opened') AND subject_id=? AND event_id>?",
+                        (self.session.run_id, self.seat_id, int(min_gen)),
+                    ).fetchone()
+                    nxt_gen = int(nxt_row["mn"]) if (nxt_row and nxt_row["mn"] is not None) else None
+                    if eid < min_gen or (nxt_gen is not None and eid >= nxt_gen): continue
                 notes.append(f"[Inbox from {p.get('from')}]: {p.get('text')} (refs={p.get('refs') or []})")
                 eids.append(eid)
                 if p.get("to") == self.seat_id or (p.get("to") == "all" and self.seat_id == "lead"):
@@ -326,7 +297,7 @@ class GXv3MCPServer:
             tname = str(params.get("name") or "")
             targs = params.get("arguments") if isinstance(params.get("arguments"), Mapping) else {}
             try:
-                res = self.session.dispatch(tname, targs, seat_id=self.seat_id, issue=self.issue)
+                res = self.session.dispatch(tname, targs, seat_id=self.seat_id, issue=self.issue, opened_event_id=self._bound_opened_event_id)
                 if tname == "gx_publish" and isinstance(res, Mapping):
                     res = compact_publish_receipt(res)
                 notes, ack_keys, eids = self._collect_notifications()
@@ -341,21 +312,9 @@ class GXv3MCPServer:
                 content: list[dict[str, Any]] = [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}]
                 if isinstance(mcp_img, Mapping) and mcp_img.get("data") and mcp_img.get("mimeType"):
                     content.append({"type": "image", "data": str(mcp_img["data"]), "mimeType": str(mcp_img["mimeType"])})
-                return {
-                    "jsonrpc": "2.0", "id": req_id,
-                    "result": {
-                        "content": content,
-                        "isError": False,
-                    },
-                }
+                return {"jsonrpc": "2.0", "id": req_id, "result": {"content": content, "isError": False}}
             except Exception as exc:
-                return {
-                    "jsonrpc": "2.0", "id": req_id,
-                    "result": {
-                        "content": [{"type": "text", "text": json.dumps({"error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False)}],
-                        "isError": True,
-                    },
-                }
+                return {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps({"error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False)}], "isError": True}}
         return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
 
     def serve_stdio(self) -> None:

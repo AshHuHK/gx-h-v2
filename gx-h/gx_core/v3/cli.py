@@ -579,11 +579,7 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             extra_hdr = ""
             if cinfo.get("parent_run_id"):
-                extra_hdr += (
-                    f"Continued From Run: {cinfo['parent_run_id']} "
-                    f"(use `gx_find(kind='runs')`, `gx_find(kind='board', ref='{cinfo['parent_run_id']}')`, "
-                    f"or `gx_find(ref=<prior_ref>)` to inspect prior sealed conclusions/materials on demand)\n"
-                )
+                extra_hdr += f"Continued From Run: {cinfo['parent_run_id']}\n"
             extra_hdr += _format_continue_context(sess, cinfo)
             shown_data = list(cinfo.get("ingested_data") or ()) or _ensure_materialized_acquisitions(sess)
             if shown_data:

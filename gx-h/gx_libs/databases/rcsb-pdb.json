@@ -2,9 +2,8 @@
   "schema": "gx.database/1",
   "id": "rcsb-pdb",
   "title": "RCSB Protein Data Bank (PDB / mmCIF)",
-  "description": "Experimental 3D macromolecular structures via `pdb:<ID>` shorthand in gx_fetch or direct HTTPS download.",
-  "uri_shorthand": "pdb:<4-char-id>",
-  "base_url": "https://files.rcsb.org/download/{id}.cif",
+  "description": "Experimental 3D macromolecular structures (uses `pdb:<ID>` shorthand configured in gx_libs/direct_bio_libraries.json for gx_fetch).",
+  "uri_shorthand_ref": "gx_libs/direct_bio_libraries.json#uri_shorthands.pdb",
   "formats": ["mmcif", "pdb"],
   "verification": "immutable_version",
   "caveats": [

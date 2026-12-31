@@ -306,6 +306,77 @@ def continue_v3_run(
     return sess, target_rid, info
 
 
+def _format_continue_context(sess: ResearchSession, cinfo: Mapping[str, Any]) -> str:
+    """Inline compact sealed filename->ref map & latest parent milestone/hypotheses so continue needs 0 ref-hunting."""
+    lines: list[str] = []
+    run_chain = [sess.run_id, *sess._ancestor_run_ids()]
+    try:
+        board = fold_with_provenance(sess.store, sess.artifacts, sess.run_id)
+    except Exception:
+        board = {}
+    retr_refs = set(board.get("retracted_refs") or ())
+    retr_scoped_sids: set[tuple[str, str]] = set()
+    for rsid in board.get("retracted_sources") or ():
+        s_rsid = str(rsid)
+        if "::" in s_rsid:
+            ro, rs = s_rsid.split("::", 1)
+            retr_scoped_sids.add((ro, rs))
+        else:
+            retr_scoped_sids.add(("", s_rsid))
+    seen_refs: set[str] = set()
+    src_entries: list[str] = []
+    hyps_set: set[str] = {
+        str(hid)
+        for iss_d in (board.get("issues") or {}).values()
+        for hid in (iss_d.get("hypotheses") or {}).keys()
+    }
+    for rid in reversed(run_chain):
+        for ev in scan_all_events(sess.store, rid):
+            ek, p = ev["kind"], ev.get("payload") or {}
+            if ek == "source.retracted":
+                orun = str(p.get("origin_run") or rid)
+                if p.get("ref"):
+                    retr_refs.add(str(p["ref"]))
+                if p.get("source_id"):
+                    retr_scoped_sids.add((orun, str(p["source_id"])))
+            elif ek == "hypothesis.noted" and p.get("id"):
+                hyps_set.add(str(p["id"]))
+            elif ek == "milestone.sealed":
+                for eh in p.get("endorsed_hypotheses") or ():
+                    if str(eh).strip():
+                        hyps_set.add(str(eh).strip())
+    for rid in reversed(run_chain):
+        for ev in scan_all_events(sess.store, rid):
+            if ev["kind"] not in ("source.acquired", "source.materialized"):
+                continue
+            p = ev.get("payload") or {}
+            ref = str(p.get("ref") or "").strip()
+            if not ref or ref in seen_refs:
+                continue
+            seen_refs.add(ref)
+            label = str(p.get("rel_path") or p.get("orig_name") or (Path(str(p["path"])).name if p.get("path") else "") or p.get("source_id") or ref)
+            orun = str(p.get("origin_run") or rid)
+            sid = str(p.get("source_id") or "")
+            is_ret = (ref in retr_refs) or (bool(sid) and ((orun, sid) in retr_scoped_sids or ("", sid) in retr_scoped_sids))
+            src_entries.append(f"{label}->{ref}{'[RETRACTED]' if is_ret else ''}")
+    if src_entries:
+        shown = src_entries[-24:]
+        lines.append(f"Prior/Active Sealed Sources ({len(src_entries)}): " + ", ".join(shown))
+    pins = dict((sess.store.get_run(sess.run_id) or {}).get("pins") or {})
+    parent_rep = pins.get("parent_report_ref")
+    if not parent_rep and board.get("sealed_milestones"):
+        parent_rep = board["sealed_milestones"][-1].get("report_ref")
+    hyps = sorted(hyps_set)[:12]
+    meta_parts: list[str] = []
+    if parent_rep:
+        meta_parts.append(f"latest_report={parent_rep}")
+    if hyps:
+        meta_parts.append(f"hypotheses={','.join(hyps)}")
+    if meta_parts:
+        lines.append("Prior Ledger Context: " + " | ".join(meta_parts))
+    return ("\n".join(lines) + "\n") if lines else ""
+
+
 def _launch_codex_brain(
     sess: ResearchSession, *, workspace: Path, rid: str, prompt_body: str, model: str, effort: str,
     codex_home: str | None, out_file: str | None, extra_header: str = "",
@@ -388,6 +459,7 @@ def main(argv: list[str] | None = None) -> int:
                     f"(use `gx_find(kind='runs')`, `gx_find(kind='board', ref='{cinfo['parent_run_id']}')`, "
                     f"or `gx_find(ref=<prior_ref>)` to inspect prior sealed conclusions/materials on demand)\n"
                 )
+            extra_hdr += _format_continue_context(sess, cinfo)
             shown_data = list(cinfo.get("ingested_data") or ()) or _ensure_materialized_acquisitions(sess)
             if shown_data:
                 extra_hdr += f"Newly Sealed Follow-Up Data: {json.dumps(shown_data, ensure_ascii=False)}\n"

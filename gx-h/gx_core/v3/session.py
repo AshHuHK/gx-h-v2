@@ -77,7 +77,7 @@ RESIDENT_TOOLS: tuple[dict[str, Any], ...] = (
     {"type": "function", "name": "gx_run", "description": "运行脚本/工具/方法（wait/cancel）", "inputSchema": _obj({"method": {"type": "string"}, "inputs": {"type": "array", "items": _EDGE_SCHEMA}, "params": {"type": "object"}, "ops": {"type": "object"}, "op_id": {"type": "string"}, "wait": {"type": "boolean", "default": True}}, ["method"])},
     {"type": "function", "name": "gx_delegate", "description": "委派子代理或盲审（blind/background）", "inputSchema": _obj({"question": {"type": "string"}, "kind": {"type": "string", "enum": ["module", "subagent"], "default": "subagent"}, "module_id": {"type": "string"}, "refs": {"type": "array", "items": {"type": "string"}}, "blind": {"type": "boolean", "default": False}, "background": {"type": "boolean", "default": False}}, ["question"])},
     {"type": "function", "name": "gx_send", "description": "发消息/记假设/记观测/撤回信源(retract_ref)", "inputSchema": _obj({"to": {"type": "string"}, "text": {"type": "string"}, "refs": {"type": "array", "items": {"type": "string"}}, "relation": {"type": "string"}, "hypothesis_id": {"type": "string"}, "prediction": {"type": "object"}, "observation": {"type": "object"}, "retract_ref": {"type": "string"}, "retract_reason": {"type": "string"}}, ["to", "text"])},
-    {"type": "function", "name": "gx_publish", "description": "发布里程碑或终稿（附证据/反证/撤回摘要）", "inputSchema": _obj({"report": {"type": "string"}, "refs": {"type": "array", "items": {"type": "string"}}, "final": {"type": "boolean", "default": False}, "verdict": {"type": "string", "enum": ["SUPPORTED", "REFUTED", "INCONCLUSIVE", "NEGATIVE", "EXPLORATORY"]}, "claims": {"type": "array", "items": {"type": "string"}}, "require_verified": {"type": "boolean", "default": False}}, ["report"])},
+    {"type": "function", "name": "gx_publish", "description": "发布里程碑或终稿（附证据/反证/撤回摘要）", "inputSchema": _obj({"report": {"type": "string"}, "refs": {"type": "array", "items": {"type": "string"}}, "final": {"type": "boolean", "default": False}, "verdict": {"type": "string", "enum": ["SUPPORTED", "REFUTED", "INCONCLUSIVE", "NEGATIVE", "EXPLORATORY"]}, "claims": {"type": "array"}, "retractions": {"type": "array"}, "require_verified": {"type": "boolean", "default": False}}, ["report"])},
 )
 
 
@@ -262,7 +262,11 @@ class ResearchSession:
                 seat_id=seat_id, issue=issue, opened_event_id=opened_event_id,
             )
         if tool_name == "gx_publish":
-            return self.gx_publish(str(a["report"]), refs=a.get("refs"), final=bool(a.get("final", False)), verdict=a.get("verdict"), claims=a.get("claims"), require_verified=bool(a.get("require_verified", False)), seat_id=seat_id, issue=issue)
+            return self.gx_publish(
+                str(a["report"]), refs=a.get("refs"), final=bool(a.get("final", False)),
+                verdict=a.get("verdict"), claims=a.get("claims"), retractions=a.get("retractions"),
+                require_verified=bool(a.get("require_verified", False)), seat_id=seat_id, issue=issue,
+            )
         raise SchemaInvalid(f"unknown tool: {tool_name!r}")
 
     # ---------------------------------------- Linked-Run & Output Helpers
@@ -2341,6 +2345,19 @@ class ResearchSession:
             and cand_res.is_relative_to(self.work_dir)
             and not cand_res.is_relative_to(self.artifacts.blobs_dir.resolve())
         ):
+            ed, _warn = self._resolve_exec_input_edge(str(cand_res), base_dir=self.work_dir, auto_seal_local=False, seat_id=seat_id)
+            if ed is not None and ed.get("ref"):
+                return self._link_if_ancestor(str(ed["ref"]))
+            out_root = (self.work_dir / "out").resolve()
+            if cand_res.is_relative_to(out_root):
+                from .catalog import _seal_or_reuse_internal
+                loc_t = cand_res.relative_to(self.work_dir).as_posix()
+                art = _seal_or_reuse_internal(
+                    self.store, self.artifacts, self.run_id, cand_res.read_bytes(),
+                    media_type=_guess_media_type(cand_res), object_type="gx.work_output/1",
+                    origin_ref=f"native_out:{seat_id}:{loc_t}",
+                )
+                return art.ref
             ed, _warn = self._resolve_exec_input_edge(str(cand_res), base_dir=self.work_dir, auto_seal_local=True, seat_id=seat_id)
             if ed is not None and ed.get("ref"):
                 return self._link_if_ancestor(str(ed["ref"]))
@@ -2545,17 +2562,81 @@ class ResearchSession:
     # --------------------------------------------------------- 7. gx_publish
     def gx_publish(
         self, report: str, *, refs: Sequence[str] | None = None, final: bool = False, verdict: str | None = None,
-        claims: Sequence[str] | None = None, require_verified: bool = False, seat_id: str = "lead", issue: str = "default",
+        claims: Sequence[str | Mapping[str, Any]] | None = None, retractions: Sequence[str | Mapping[str, Any]] | None = None,
+        require_verified: bool = False, seat_id: str = "lead", issue: str = "default",
         op_id: str | None = None, related_stores: Sequence[tuple[Store, str]] = (),
         related_artifacts: Mapping[str, ArtifactStore] | None = None,
     ) -> dict[str, Any]:
         seat = self._seat(seat_id)
         if seat["blind"]:
             raise ScopeDenied("blind=True seat cannot call gx_publish; send findings to lead via gx_send")
+        if not report or not str(report).strip():
+            raise SchemaInvalid("publish requires non-empty report")
+        from .evidence import VALID_VERDICTS
+        if verdict is not None and verdict not in VALID_VERDICTS:
+            raise SchemaInvalid(f"invalid claim_verdict: {verdict!r}")
+        pending_retract: list[tuple[str, str, str, str]] = []
+        if retractions:
+            raw_list = [retractions] if isinstance(retractions, (str, Mapping)) else list(retractions)
+            seen_rt: set[tuple[str, str, str]] = set()
+            for item in raw_list:
+                if isinstance(item, Mapping):
+                    raw_t = str(item.get("ref") or item.get("source_id") or item.get("path") or "").strip()
+                    reason_t = str(item.get("reason") or "retracted_on_publish").strip() or "retracted_on_publish"
+                else:
+                    raw_t = str(item or "").strip()
+                    reason_t = "retracted_on_publish"
+                if not raw_t:
+                    continue
+                resolved_r = self._resolve_retraction_targets(raw_t)
+                if not resolved_r:
+                    raise SchemaInvalid(f"retraction target not found: {raw_t!r}")
+                for tup in resolved_r:
+                    if tup not in seen_rt:
+                        seen_rt.add(tup)
+                        pending_retract.append((*tup, reason_t))
+        global_refs = [self._resolve_or_seal_ref(str(r), seat_id=seat_id) for r in (refs or ())]
+        claim_ids: list[str] = []
+        claim_refs_map: dict[str, list[str]] = {}
+        for c in claims or ():
+            if isinstance(c, Mapping):
+                hid = str(c.get("hypothesis_id") or c.get("id") or "").strip()
+                if not hid:
+                    continue
+                claim_ids.append(hid)
+                if "refs" in c:
+                    crefs = [self._resolve_or_seal_ref(str(cr), seat_id=seat_id) for cr in (c.get("refs") or ()) if str(cr).strip()]
+                    claim_refs_map[hid] = crefs
+            else:
+                hid = str(c or "").strip()
+                if hid:
+                    claim_ids.append(hid)
+        retracted_records: list[dict[str, Any]] = []
+        retractions_sig: list[dict[str, str]] = []
+        if pending_retract:
+            with self.store.tx():
+                existing_retracted: set[tuple[str, str, str]] = set()
+                for ev in scan_all_events(self.store, self.run_id):
+                    if ev["kind"] == "source.retracted":
+                        ep = ev.get("payload") or {}
+                        existing_retracted.add((str(ep.get("origin_run") or ""), str(ep.get("source_id") or ""), str(ep.get("ref") or "")))
+                for r_orun, r_sid, r_ref, r_reason in pending_retract:
+                    retractions_sig.append({"origin_run": r_orun, "source_id": r_sid, "ref": r_ref, "reason": r_reason})
+                    if (r_orun, r_sid, r_ref) in existing_retracted:
+                        continue
+                    reid = self.store.append(
+                        self.run_id, "source.retracted", seat_id,
+                        {"origin_run": r_orun, "source_id": r_sid, "ref": r_ref, "reason": r_reason},
+                        subject_id=r_ref or r_sid,
+                    )
+                    existing_retracted.add((r_orun, r_sid, r_ref))
+                    retracted_records.append({"event_id": reid, "origin_run": r_orun, "source_id": r_sid, "ref": r_ref, "reason": r_reason})
         return publish_milestone(
             self.store, self.artifacts, self.run_id, issue=issue, report=report,
-            refs=[self._resolve_or_seal_ref(str(r), seat_id=seat_id) for r in (refs or ())], actor=seat_id, final=final,
-            claim_verdict=verdict, claimed_hypothesis_ids=list(claims or ()), require_verified=require_verified,
+            refs=global_refs, actor=seat_id, final=final,
+            claim_verdict=verdict, claimed_hypothesis_ids=claim_ids,
+            claimed_hypothesis_refs=claim_refs_map or None, retractions_applied=retracted_records or None,
+            retractions_sig=retractions_sig or None, require_verified=require_verified,
             op_id=op_id, related_stores=related_stores, related_artifacts=related_artifacts,
         )
 

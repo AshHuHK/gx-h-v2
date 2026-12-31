@@ -35,6 +35,8 @@ SYSTEM_PROMPT_LEAD = (
     "provenance or parallel investigation helps. "
     "Request independent blind review only when its findings could change a scientific decision, "
     "using deterministic checks for routine verification. "
+    "Note that blind=True seats run in a CPU-only offline sandbox (suitable for logic, statistics, "
+    "denominator, and leakage audits, not GPU or 3D molecular relaxation). "
     "Treat reviewer estimates as independent hypotheses and combine quantitative predictions "
     "only when relevant validation supports the weighting. "
     "Think like a rigorous scientist: test rival hypotheses, inspect data/units/denominators directly, "

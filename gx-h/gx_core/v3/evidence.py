@@ -1338,6 +1338,9 @@ def _lookup_cached_publish(
 def publish_milestone(
     store: Store, artifacts: ArtifactStore, run_id: str, *, issue: str = "default", report: str, refs: Sequence[str] = (),
     actor: str = "lead", final: bool = False, claim_verdict: str | None = None, claimed_hypothesis_ids: Sequence[str] = (),
+    claimed_hypothesis_refs: Mapping[str, Sequence[str]] | None = None,
+    retractions_applied: Sequence[Mapping[str, Any]] | None = None,
+    retractions_sig: Sequence[Mapping[str, str]] | None = None,
     require_verified: bool = False, op_id: str | None = None, related_stores: Sequence[tuple[Store, str]] = (),
     related_artifacts: Mapping[str, ArtifactStore] | None = None,
 ) -> dict[str, Any]:
@@ -1351,7 +1354,7 @@ def publish_milestone(
     watermark_h = int(primary_evs[-1]["event_id"]) if primary_evs else 0
     all_evs, run_heads = graph["all_evs"], graph["run_heads"]
     store_by_run, art_by_run, json_cache = graph["store_by_run"], graph["art_by_run"], graph["json_cache"]
-    req_sha = canonical_sha256({"issue": issue, "actor": actor, "final": bool(final), "claim_verdict": claim_verdict, "report": report, "refs": list(refs), "claimed_hypothesis_ids": list(claimed_hypothesis_ids), "require_verified": bool(require_verified)})
+    req_sha = canonical_sha256({"issue": issue, "actor": actor, "final": bool(final), "claim_verdict": claim_verdict, "report": report, "refs": list(refs), "claimed_hypothesis_ids": list(claimed_hypothesis_ids), "claimed_hypothesis_refs": {str(k): list(v) for k, v in sorted((claimed_hypothesis_refs or {}).items())}, "retractions": [dict(x) for x in (retractions_sig or ())], "require_verified": bool(require_verified)})
     heads_sha = canonical_sha256(run_heads)
     eff_op = op_id or f"pub:{issue}:{canonical_sha256({'heads': run_heads, 'req': req_sha})[:20]}"
     cur_run_status = store.get_run(run_id)["status"] if (final and actor == "lead") else None
@@ -1369,6 +1372,8 @@ def publish_milestone(
     unassessed_obs: list[dict[str, Any]] = []
     valid_supporting_by_hyp: dict[str, list[dict[str, Any]]] = {}
     refuting_by_hyp: dict[str, list[str]] = {}
+    unassessed_by_hyp: set[str] = set()
+    contradicted_by_hyp: set[str] = set()
     blockers: list[dict[str, Any]] = []
 
     for obs in sorted(iss["observations"].values(), key=lambda o: (int(o["event_id"]), o["observation_id"])):
@@ -1397,12 +1402,15 @@ def publish_milestone(
                     sci_st, tier = "VERIFIED", etier
         if obs.get("verdict") == "CONTRADICTED" or sci_st == "CONTRADICTED":
             contradicted_obs.append({**obs, "scientific_status": "CONTRADICTED", "verification_tier": tier})
-            if normalize_relation(obs.get("relation")) != "context":
-                for hid in set(obs.get("hypothesis_ids") or ()) | set(obs.get("supports") or ()) | set(obs.get("refutes") or ()):
+            for hid in set(obs.get("hypothesis_ids") or ()) | set(obs.get("supports") or ()) | set(obs.get("refutes") or ()):
+                contradicted_by_hyp.add(str(hid))
+                if normalize_relation(obs.get("relation")) != "context":
                     refuting_by_hyp.setdefault(str(hid), []).append(obs["observation_id"])
             continue
         if obs.get("verdict") == "UNASSESSED" or sci_st == "UNASSESSED":
             unassessed_obs.append({**obs, "scientific_status": "UNASSESSED", "verification_tier": "UNASSESSED"})
+            for hid in set(obs.get("hypothesis_ids") or ()) | set(obs.get("supports") or ()):
+                unassessed_by_hyp.add(str(hid))
             continue
         enriched = {**obs, "scientific_status": sci_st, "verification_tier": tier}
         valid_obs.append(enriched)
@@ -1421,9 +1429,11 @@ def publish_milestone(
                 if enriched not in valid_supporting_by_hyp.get(shid, ()):
                     valid_supporting_by_hyp.setdefault(shid, []).append(enriched)
 
-    # Audit directly cited refs
+    # Audit directly cited refs (global refs + any claim-scoped refs, while keeping global scope distinct!)
+    global_ref_set = set(str(r) for r in refs)
+    all_audit_refs = list(dict.fromkeys([*(str(r) for r in refs), *(str(cr) for crefs in (claimed_hypothesis_refs or {}).values() for cr in crefs)]))
     cited_evidence: list[dict[str, Any]] = []
-    for ref in refs:
+    for ref in all_audit_refs:
         try:
             art = artifacts.verify(ref, run_id=run_id)
         except Exception as exc:
@@ -1475,6 +1485,13 @@ def publish_milestone(
             eff_verdict = "INCONCLUSIVE"
 
     # Enforce ONLY the 3 indisputable scientific falsehood rules (zero prose regexes, zero blocking exploratory scripts!)
+    valid_derived_cited = [
+        c for c in cited_evidence
+        if not c.get("is_raw_input") and c["retraction_status"] == "VALID" and c["scientific_status"] in ("VERIFIED", "EXPLORATORY")
+    ]
+    valid_derived_global = [c for c in valid_derived_cited if str(c["ref"]) in global_ref_set]
+    valid_derived_by_ref = {str(c["ref"]): c for c in valid_derived_cited}
+    direct_supported_hyps: set[str] = set()
     if eff_verdict == "SUPPORTED":
         if not has_any_support:
             blockers.append({"code": "no_valid_supporting_evidence", "detail": "affirmative SUPPORTED requires at least one valid supporting observation or artifact"})
@@ -1484,11 +1501,22 @@ def publish_milestone(
             elif ce["scientific_status"] in ("CONTRADICTED", "UNASSESSED"):
                 blockers.append({"code": f"cited_ref_{ce['scientific_status'].lower()}", "ref": ce["ref"]})
         for hid in claimed_hypothesis_ids:
-            sup = valid_supporting_by_hyp.get(str(hid)) or []
-            if not sup:
-                blockers.append({"code": "claimed_hypothesis_unsupported", "hypothesis_id": str(hid)})
-            elif require_verified and not any(o["verification_tier"] == "INDEPENDENTLY_VERIFIED" for o in sup):
-                blockers.append({"code": "claimed_hypothesis_not_independently_verified", "hypothesis_id": str(hid)})
+            shid = str(hid)
+            sup = valid_supporting_by_hyp.get(shid) or []
+            has_scope = claimed_hypothesis_refs is not None and shid in claimed_hypothesis_refs
+            scoped_refs = list(claimed_hypothesis_refs[shid]) if has_scope else None
+            cand_direct = [valid_derived_by_ref[str(r)] for r in scoped_refs if str(r) in valid_derived_by_ref] if scoped_refs is not None else valid_derived_global
+            allow_direct = bool(cand_direct) and (shid not in refuting_by_hyp and shid not in unassessed_by_hyp and shid not in contradicted_by_hyp)
+            if not sup and not allow_direct:
+                blockers.append({"code": "claimed_hypothesis_unsupported", "hypothesis_id": shid})
+            else:
+                if allow_direct and not sup:
+                    direct_supported_hyps.add(shid)
+                if require_verified:
+                    obs_ver = any(o["verification_tier"] == "INDEPENDENTLY_VERIFIED" for o in sup)
+                    dir_ver = allow_direct and any(c["verification_tier"] == "INDEPENDENTLY_VERIFIED" for c in cand_direct)
+                    if not (obs_ver or dir_ver):
+                        blockers.append({"code": "claimed_hypothesis_not_independently_verified", "hypothesis_id": shid})
         if require_verified and not (any(o["verification_tier"] == "INDEPENDENTLY_VERIFIED" for o in supporting_valid_obs) or any(c["retraction_status"] == "VALID" and c["verification_tier"] == "INDEPENDENTLY_VERIFIED" for c in cited_evidence)):
             blockers.append({"code": "independent_verification_required"})
 
@@ -1499,9 +1527,10 @@ def publish_milestone(
             "sealed": False, "status": "BLOCKED", "issue": issue, "claim_verdict": eff_verdict, "verification_tier": overall_tier, "blockers": blockers,
             "valid_observations": [o["observation_id"] for o in valid_obs], "retracted_observations": [o["observation_id"] for o in retracted_obs],
             "contradicted_observations": [o["observation_id"] for o in contradicted_obs], "unassessed_observations": [o["observation_id"] for o in unassessed_obs],
+            **({"retractions_applied": [dict(x) for x in retractions_applied]} if retractions_applied else {}),
         }
     contested_hyps = sorted(h for h, sup in valid_supporting_by_hyp.items() if sup and refuting_by_hyp.get(h))
-    endorsed = sorted({str(h) for h in claimed_hypothesis_ids if valid_supporting_by_hyp.get(str(h))} if claimed_hypothesis_ids else {h for h, sup in valid_supporting_by_hyp.items() if sup and not refuting_by_hyp.get(h)}) if eff_verdict in ("SUPPORTED", "EXPLORATORY") else []
+    endorsed = sorted({str(h) for h in claimed_hypothesis_ids if valid_supporting_by_hyp.get(str(h)) or str(h) in direct_supported_hyps} if claimed_hypothesis_ids else {h for h, sup in valid_supporting_by_hyp.items() if sup and not refuting_by_hyp.get(h)}) if eff_verdict in ("SUPPORTED", "EXPLORATORY") else []
     post_hoc_flts = [f for f in iss["filters"] if f.get("effective_post_hoc")]
     appendix_lines = [
         "\n\n---\n## Auto-Audited Evidence Summary (GX v3)",
@@ -1560,7 +1589,7 @@ def publish_milestone(
             if milestone_parent_edges:
                 for mart in (rep_art, et_art, prov_art):
                     store.append(run_id, "source.derived", "engine", {"origin_run": run_id, "ref": mart.ref, "parent_edges": milestone_parent_edges, "milestone_artifact": True}, subject_id=mart.ref)
-            eid = store.append(run_id, "milestone.sealed", actor, {"issue": issue, "final": bool(final), "claim_verdict": eff_verdict, "verification_tier": overall_tier, "report_ref": rep_art.ref, "evidence_table_ref": et_art.ref, "provenance_ref": prov_art.ref, "refs": list(refs), "endorsed_hypotheses": endorsed}, subject_id=rep_art.ref)
+            eid = store.append(run_id, "milestone.sealed", actor, {"issue": issue, "final": bool(final), "claim_verdict": eff_verdict, "verification_tier": overall_tier, "report_ref": rep_art.ref, "evidence_table_ref": et_art.ref, "provenance_ref": prov_art.ref, "refs": list(all_audit_refs), "endorsed_hypotheses": endorsed}, subject_id=rep_art.ref)
             if final and actor == "lead":
                 store.conn.execute("UPDATE runs SET status='COMPLETED' WHERE run_id=? AND status='ACTIVE'", (run_id,))
             res = {
@@ -1569,7 +1598,8 @@ def publish_milestone(
                 "evidence_table_ref": et_art.ref, "provenance_ref": prov_art.ref, "endorsed_hypotheses": endorsed,
                 "rendered_report": rendered, "valid_observations": evidence_table["valid_observations"],
                 "retracted_observations": evidence_table["retracted_observations"], "evidence_table": evidence_table, "_heads_sha": heads_sha,
+                **({"retractions_applied": [dict(x) for x in retractions_applied]} if retractions_applied else {}),
             }
             store.conn.execute("INSERT OR REPLACE INTO idempotency (run_id, op_id, request_sha, response_json) VALUES (?, ?, ?, ?)", (run_id, eff_op, req_sha, strict_json_dumps(res)))
             return res
-    return publish_milestone(store, artifacts, run_id, issue=issue, report=report, refs=refs, actor=actor, final=final, claim_verdict=claim_verdict, claimed_hypothesis_ids=claimed_hypothesis_ids, require_verified=require_verified, op_id=op_id, related_stores=related_stores, related_artifacts=related_artifacts)
+    return publish_milestone(store, artifacts, run_id, issue=issue, report=report, refs=refs, actor=actor, final=final, claim_verdict=claim_verdict, claimed_hypothesis_ids=claimed_hypothesis_ids, claimed_hypothesis_refs=claimed_hypothesis_refs, retractions_applied=retractions_applied, retractions_sig=retractions_sig, require_verified=require_verified, op_id=op_id, related_stores=related_stores, related_artifacts=related_artifacts)

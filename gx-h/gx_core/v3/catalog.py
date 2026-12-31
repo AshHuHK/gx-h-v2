@@ -1556,8 +1556,8 @@ class UnifiedCatalog:
             tok_groups = [[tok, *((tok[:-5],) if len(tok) > 7 and tok.endswith("ation") else (tok[:-3],) if len(tok) > 5 and tok.endswith("ing") else (tok[:-3] + "y",) if len(tok) > 5 and tok.endswith("ies") else (tok[:-2],) if len(tok) > 4 and tok.endswith(("ed", "es")) else (tok[:-1],) if len(tok) > 3 and tok.endswith("s") else ())] for tok in dict.fromkeys(exp_toks)]
             want_skill = q in ("skill", "skills") or bool({"skill", "skills"} & set(raw_toks))
 
-            def _score_pool(pool: Sequence[dict[str, Any]]) -> list[tuple[int, str, dict[str, Any]]]:
-                scored_p: list[tuple[int, str, dict[str, Any]]] = []
+            def _score_pool(pool: Sequence[dict[str, Any]]) -> list[tuple[int, int, str, dict[str, Any]]]:
+                scored_p: list[tuple[int, int, str, dict[str, Any]]] = []
                 for it in pool:
                     iid = str(it.get("id") or "").lower()
                     sp = it.get("_meta")
@@ -1573,19 +1573,16 @@ class UnifiedCatalog:
                     for cs in tok_groups:
                         sc += 12 if any(c in iid for c in cs) else (8 if any(c in blob for c in cs) else 0)
                     if sc > 0:
-                        if isinstance(sp, MethodSpec):
-                            if sp.tier == "general":
-                                sc += 25
-                            if sp.resources.get("gpu") or sp.gpu_resources:
-                                sc += 6
-                        scored_p.append((-sc, iid, clean(it)))
-                scored_p.sort(key=lambda x: (x[0], x[1]))
+                        if isinstance(sp, MethodSpec) and sp.source_mode == "installed" and sp.tier != "general" and not want_legacy and iid != q:
+                            sc = max(1, sc - 13)
+                        scored_p.append((0, -sc, iid, clean(it)))
+                scored_p.sort(key=lambda x: (x[0], x[1], x[2]))
                 return scored_p
 
             scored = _score_pool(all_items)
             if not scored and legacy_items:
                 scored = _score_pool(legacy_items)
-            return [x[2] for x in scored][:limit]
+            return [x[3] for x in scored][:limit]
 
         if kn in ("skill", "script"):
             return [clean(x) for x in (skill_items if kn == "skill" else script_items)[:limit]]
@@ -1630,18 +1627,27 @@ def build_ambient_station_snapshot(
             elif isinstance(raw_probe, (list, tuple)):
                 devs = list(raw_probe)
             if devs:
-                d0 = devs[0]
-                if isinstance(d0, Mapping):
-                    free_raw = d0.get("memory_free_mib")
-                    if free_raw is None:
-                        free_raw = d0.get("free_mib", 0)
-                    dname_raw = d0.get("name", "GPU")
+                free_mibs: list[float] = []
+                dev_names: list[str] = []
+                for dv in devs:
+                    if isinstance(dv, Mapping):
+                        fr = dv.get("memory_free_mib")
+                        if fr is None:
+                            fr = dv.get("free_mib", 0)
+                        dn = str(dv.get("name", "GPU") or "GPU")
+                    else:
+                        fr = getattr(dv, "memory_free_mib", getattr(dv, "free_mib", 0))
+                        dn = str(getattr(dv, "name", "GPU") or "GPU")
+                    free_mibs.append(float(fr or 0))
+                    dev_names.append(dn.replace("NVIDIA ", "").strip()[:24] or "GPU")
+                total_free_gib = int(round(sum(free_mibs) / 1024.0))
+                min_free_gib = int(round(min(free_mibs) / 1024.0))
+                uniq_names = list(dict.fromkeys(dev_names))
+                dname = uniq_names[0] if len(uniq_names) == 1 else "mixed GPU"
+                if len(devs) > 1:
+                    gpu_line = f"Station {len(devs)}x {dname} free {total_free_gib} GiB (min {min_free_gib}) | {py_exe}"
                 else:
-                    free_raw = getattr(d0, "memory_free_mib", getattr(d0, "free_mib", 0))
-                    dname_raw = getattr(d0, "name", "GPU")
-                free_m = float(free_raw or 0)
-                dname = str(dname_raw or "GPU").replace("NVIDIA ", "")[:24]
-                gpu_line = f"Station {len(devs)}x {dname} free {int(round(free_m / 1024.0))} GiB | {py_exe}"
+                    gpu_line = f"Station 1x {dname} free {total_free_gib} GiB | {py_exe}"
         except Exception as exc:
             gpu_line = f"Station GPU probe error: {type(exc).__name__} | {py_exe}"
 
@@ -1649,11 +1655,13 @@ def build_ambient_station_snapshot(
     promoted_ids = set(getattr(catalog, "_promoted_ids", set()))
     cand_specs = [sp for sp, _ in catalog._dedup_methods() if sp.tier == "general" or sp.method_id in promoted_ids]
     cand_by_id = {sp.method_id: sp for sp in cand_specs}
+    chosen: list[MethodSpec] = []
     if task:
-        hits = catalog.search(query=task[:4000], limit=6, compact=True, include_legacy=False)
+        # Filter strictly to executable methods BEFORE ranking/limiting so Markdown/DB docs never crowd out Layer-A engines.
+        hits = catalog.search(query=task[:4000], kind="method", limit=6, compact=True, include_legacy=False)
         hit_ids = [str(h["id"]) for h in hits if h.get("kind") == "method"]
         chosen = [cand_by_id[hid] for hid in hit_ids if hid in cand_by_id][:3]
-    else:
+    if not chosen:
         chosen = sorted(cand_specs, key=lambda sp: (0 if sp.method_id in promoted_ids else 1, sp.method_id))[:3]
 
     sk_cnt = len(discover_optional_skills())
@@ -1673,21 +1681,50 @@ def build_ambient_station_snapshot(
         b_txt = " | batch" if isinstance((sp.method_card or {}).get("batch"), Mapping) else ""
         return f"{sp.method_id} ({g_txt}{b_txt}) - {_fit_utf8(sp.description, 44)}"
 
+    env_line = ""
+    try:
+        site_envs = load_site_environments()
+        present_dirs: dict[str, int] = {}
+        present_n = 0
+        for eid, einfo in site_envs.items():
+            if eid == "control-plane-python":
+                continue
+            ep = str(einfo.get("python") or "")
+            if ep and os.path.isfile(ep):
+                present_n += 1
+                ep_path = Path(os.path.normpath(ep))
+                pref = str(einfo.get("prefix") or "").strip()
+                if pref:
+                    parent_root = str(Path(os.path.normpath(pref)).parent)
+                elif len(ep_path.parents) >= 3:
+                    parent_root = str(ep_path.parents[2])
+                else:
+                    parent_root = str(ep_path.parent)
+                present_dirs[parent_root] = present_dirs.get(parent_root, 0) + 1
+        if present_n > 0 and present_dirs:
+            top_root, top_n = max(present_dirs.items(), key=lambda kv: (kv[1], kv[0]))
+            cnt_lbl = f"{top_n}/{present_n}" if len(present_dirs) > 1 else str(top_n)
+            env_line = _fit_utf8(f"Envs ({cnt_lbl}): {top_root}", 110)
+    except Exception:
+        env_line = ""
+
     header = _fit_utf8(gpu_line, 120)
     mid_lines: list[str] = []
     shown_ids: set[str] = set()
-    for sp in chosen[:3]:
+    max_methods = 2 if env_line else 3
+    for sp in chosen[:max_methods]:
         cand_shown = shown_ids | {sp.method_id}
         unshown_prom = sorted(promoted_ids - cand_shown)[:2]
         prom_txt = f"promoted {promoted_count} ({','.join(unshown_prom)})" if unshown_prom else f"promoted {promoted_count}"
         footer_cand = f"gx_find(ref=...) | skills {sk_cnt} | {prom_txt} | cal {calibrations_count}"
         line = _fmt_method(sp)
-        trial = "\n".join([header, *mid_lines, line, footer_cand])
+        tail_lines = ([env_line] if env_line else []) + [footer_cand]
+        trial = "\n".join([header, *mid_lines, line, *tail_lines])
         if len(trial.encode("utf-8")) <= 384:
             mid_lines.append(line)
             shown_ids.add(sp.method_id)
         else:
-            rem_b = 384 - len("\n".join([header, *mid_lines, footer_cand]).encode("utf-8")) - 1
+            rem_b = 384 - len("\n".join([header, *mid_lines, *tail_lines]).encode("utf-8")) - 1
             if rem_b >= len(sp.method_id.encode("utf-8")) + 6:
                 mid_lines.append(_fit_utf8(line, rem_b))
                 shown_ids.add(sp.method_id)
@@ -1696,5 +1733,9 @@ def build_ambient_station_snapshot(
     unshown_prom = sorted(promoted_ids - shown_ids)[:2]
     prom_txt = f"promoted {promoted_count} ({','.join(unshown_prom)})" if unshown_prom else f"promoted {promoted_count}"
     footer = f"gx_find(ref=...) | skills {sk_cnt} | {prom_txt} | cal {calibrations_count}"
-    txt = "\n".join([header, *mid_lines, footer][:5])
+    lines_out = [header, *mid_lines]
+    if env_line and len("\n".join([*lines_out, env_line, footer]).encode("utf-8")) <= 384:
+        lines_out.append(env_line)
+    lines_out.append(footer)
+    txt = "\n".join(lines_out[:5])
     return _fit_utf8(txt, 384)

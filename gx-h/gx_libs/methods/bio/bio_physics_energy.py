@@ -29,7 +29,7 @@ from _batch_utils import derive_item_seed, item_out_dir, parse_batch_manifest, w
 GX_METHOD_SPEC = {
     "id": "bio-physics-energy@1",
     "tier": "general",
-    "description": "All-atom physics engine: deterministic parallel PyRosetta beta_nov16 (fixed or Cartesian flexible backbone) mutant/interface ddG_bind, or GNINA 3D-CNN protein-ligand docking.",
+    "description": "All-atom physics engine: GNINA 3D-CNN protein-ligand docking and fast PyRosetta beta_nov16 initial screen for mutant/interface ddG_bind.",
     "env_id": "gx-rosetta-mcp",
     "inputs": [
         {"role": "structure", "required": True},

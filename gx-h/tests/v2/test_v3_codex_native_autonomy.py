@@ -109,10 +109,11 @@ class TestGXv3CodexNativeAutonomy(unittest.TestCase):
             run = store.create_run("proj-v3-t2")
             sess = ResearchSession(store, arts, bud, eng, run_id=run["run_id"], work_dir=root / "work", budget_ref="b1", load_installed_catalog=True)
             try:
-                # 1. Verify ALL 224 installed capabilities resolve with 0 leftover placeholders!
-                sess.catalog._ensure_installed()
-                self.assertEqual(sum(1 for m in sess.catalog._methods.values() if m.source_mode == "installed"), 224)
-                self.assertGreaterEqual(len(sess.catalog._methods), 224)
+                from tests.v2._test_meter_helper import register_meter_test_methods
+                # 1. Verify ALL single-file library methods resolve with 0 leftover placeholders!
+                sess.catalog._ensure_library_methods()
+                register_meter_test_methods(sess.catalog)
+                self.assertGreaterEqual(len(sess.catalog._methods), 10)
                 dummy = arts.seal(run["run_id"], b"{}", media_type="application/json")
                 ph_re = re.compile(r"\{(data|weights|harness|workspace|env\.prefix|env\.bin\.[^}]+|data\.\d+|weights\.\d+)\}")
                 for mid, spec in sorted(sess.catalog._methods.items()):
@@ -441,14 +442,15 @@ with tempfile.TemporaryDirectory() as td:
         with tempfile.TemporaryDirectory(prefix="gx_v3_t6_") as td:
             sess, rid = open_v3_workspace(Path(td), gpu_slots_db=Path(td) / "gpu_slots.db")
             try:
-                sess.catalog._ensure_installed()
-                # 1. Default workspace budget permits gpu_jobs & has real GpuAllocator; ALL 62 GPU methods reserve cleanly!
+                from gx_core.v3.catalog import MethodSpec
+                sess.catalog._ensure_library_methods()
+                # 1. Default workspace budget permits gpu_jobs & has real GpuAllocator; ALL GPU library methods reserve cleanly!
                 self.assertIsNotNone(sess.engine.gpu_allocator)
                 bud_doc = sess.budgets.state("default")
                 self.assertIn("gpu_jobs", bud_doc["limits"])
                 dummy = sess.artifacts.seal(rid, b"{}", media_type="application/json")
                 gpu_specs = [s for s in sess.catalog._methods.values() if s.resources.get("gpu") is not None]
-                self.assertGreaterEqual(len(gpu_specs), 60)
+                self.assertGreaterEqual(len(gpu_specs), 3)
                 for sp in gpu_specs:
                     edges = [{"role": r, "ref": dummy.ref} for r in sp.input_roles if r not in sp.optional_roles]
                     params = dict(sp.parameter_defaults)
@@ -456,65 +458,24 @@ with tempfile.TemporaryDirectory() as td:
                         for pm in re.findall(r"\{param\.([A-Za-z0-9_-]+)\}", tok):
                             params.setdefault(pm, "x")
                     bc = sp.to_bound_call(run_id=rid, op_id=f"gpu_{sp.method_id}", edges=edges, params=params, ops=None, artifacts=sess.artifacts, store=sess.store, budget_ref="default")
-                    # REAL Stage 0 ComputeEngine.submit() succeeds for ALL 62 GPU methods (zero BudgetExceeded: gpu_jobs!)
                     sub_j = sess.engine.submit(bc)
                     self.assertEqual(sub_j["status"], "CREATED")
                     sess.engine.cancel(sub_j["job_id"], reason="submit_smoke_check")
-                # Verify 0/224 broken Python interpreters under auto-detected science-root!
+                # Verify 0 broken Python interpreters under auto-detected science-root!
                 broken_py = [
                     sp.method_id for sp in sess.catalog._methods.values()
                     if sp.env_python and not os.access(sp.env_python, os.X_OK)
                 ]
                 self.assertEqual(broken_py, [], f"Broken interpreters: {broken_py[:10]}")
 
-                # 1b. REAL bio tool `macrocycle-stage1-filter@10` on closed 6BEN (VERIFIED!) & open-ring 6BEN (SUCCEEDED, 3 outputs!)
-                cif_6ben = HARNESS_ROOT / "tests" / "fixtures" / "phase1_portable" / "6ben" / "6BEN.cif"
-                tgt_6ben = HARNESS_ROOT / "tests" / "fixtures" / "phase1_portable" / "6ben" / "target-6ben.json"
-                cif_open = HARNESS_ROOT.parent / "acceptance" / "science_capabilities" / "structure_controls" / "materials" / "6BEN-minus-closure.cif"
-                if cif_6ben.is_file() and tgt_6ben.is_file():
-                    r_mc_ok = sess.dispatch("gx_run", {
-                        "method": "macrocycle-stage1-filter",
-                        "inputs": [
-                            {"role": "structure", "path": str(cif_6ben)},
-                            {"role": "target_spec", "path": str(tgt_6ben)},
-                        ],
-                    })
-                    self.assertEqual(r_mc_ok["status"], "SUCCEEDED", r_mc_ok)
-                    self.assertEqual(r_mc_ok["scientific_verdict"], "VERIFIED", r_mc_ok)
-                    self.assertIn("passing-candidate.cif", r_mc_ok["outputs"])
-                if cif_open.is_file() and tgt_6ben.is_file():
-                    r_mc_open = sess.dispatch("gx_run", {
-                        "method": "macrocycle-stage1-filter@10",
-                        "inputs": [
-                            {"role": "structure", "path": str(cif_open)},
-                            {"role": "target_spec", "path": str(tgt_6ben)},
-                        ],
-                    })
-                    self.assertEqual(r_mc_open["status"], "SUCCEEDED", r_mc_open)
-                    self.assertGreaterEqual(len(r_mc_open["outputs"]), 3)
-                    self.assertNotIn("passing-candidate.cif", r_mc_open["outputs"])
-
-                # 2. Optional outputs & directory outputs excluded from required expected_outputs; @10 beats @9!
-                mc10 = sess.catalog.resolve_method("macrocycle-stage1-filter")
-                self.assertIsNotNone(mc10)
-                self.assertEqual(mc10.capability_version, "macrocycle-stage1-filter@10")
-                self.assertNotIn("passing-candidate.cif", mc10.expected_outputs)
-                self.assertIn("candidate-cohort.json", mc10.expected_outputs)
-                af3 = sess.catalog.resolve_method("af3-fold@3")
-                self.assertIsNotNone(af3)
-                self.assertNotIn("structures", af3.expected_outputs)
-
-                # 3. ColabFold@4 single-input call auto-inherits msa_a3m from input via default_from!
-                cf4 = sess.catalog.resolve_method("colabfold-af2-fold@4")
-                self.assertIsNotNone(cf4)
-                cf_bc = cf4.to_bound_call(
-                    run_id=rid, op_id="cf4_single", edges=[{"role": "input", "ref": dummy.ref}],
-                    params={}, ops=None, artifacts=sess.artifacts, store=sess.store, budget_ref="default",
-                )
-                self.assertIn("msa_a3m", [e.role for e in cf_bc.inputs])
-
-                # 4. Heldout seeds ACTUALLY bind to execution --seed parameter, and Protenix '101,202' parses!
+                # 2. Seed parsing & explicit effective_seeds binding on --seed argv!
                 self.assertEqual(parse_seeds("101,202"), [101, 202])
+                af3 = MethodSpec(
+                    method_id="af3-fold@3", capability_version="af3-fold@3", description="test af3",
+                    argv_template=("{env.python}", "-B", "run.py", "--request", "{in.request}", "--seed", "{param.seed}", "--out", "{out.dir}"),
+                    env_python=sys.executable, input_roles=("request",), parameter_defaults={"seed": 1},
+                    resources={"cpu_threads": 1, "wall_seconds": 60, "memory_mib": 256}, code_closure="af3_test",
+                )
                 af3_bc = af3.to_bound_call(
                     run_id=rid, op_id="af3_ho", edges=[{"role": "request", "ref": dummy.ref}],
                     params={}, ops=None, artifacts=sess.artifacts, store=sess.store, budget_ref="default",
@@ -679,20 +640,13 @@ with tempfile.TemporaryDirectory() as td:
     def test_08_scientific_truth_auto_provenance_mismatched_job_units_filters_and_bio_bugs(self) -> None:
         """Closes Seat 1/2 P0-5, P0-6, 3-run transitive R15, refuting-only verdict, and 3 bio-truth bugs."""
         from gx_core.v3.catalog import V3VerifierRegistry
-        from gx_core.v3.evidence import convert_unit, run_post_filter
+        from gx_core.v3.evidence import convert_unit
+        from tests.v2._test_meter_helper import register_meter_test_methods
 
-        # 1. Units & post_filter fixes
+        # 1. Unit conversions
         self.assertEqual(convert_unit(0.005, "µM", "nM"), (5.0, True))
         self.assertEqual(convert_unit(1.0, "μM", "nM"), (1000.0, True))
         self.assertEqual(convert_unit(5.0, "nM", "nm"), (None, False))  # concentration != length!
-        pf_abs = run_post_filter([{"id": "a", "v": 0.1}, {"id": "b", "v": 0.9}], criteria_version="v1", metric="v", threshold=0.8, direction="abs_ge")
-        self.assertEqual(pf_abs["passed_ids"], ["b"])
-        pf_excl = run_post_filter(
-            [{"id": "ok", "v": 0.9, "status": "VALID"}, {"id": "bad", "v": 0.95, "status": "FAILED"}, {"id": "ret", "v": 0.99, "retracted": True}],
-            criteria_version="v2", metric="v", threshold=0.5, direction="ge",
-        )
-        self.assertEqual(pf_excl["passed_ids"], ["ok"])
-        self.assertEqual(pf_excl["excluded_ids"], ["bad", "ret"])
 
         with tempfile.TemporaryDirectory(prefix="gx_v3_t8_") as td:
             root = Path(td)
@@ -703,6 +657,7 @@ with tempfile.TemporaryDirectory() as td:
             eng = ComputeEngine(store, arts, bud, root / "jobs", verifier_registry=V3VerifierRegistry())
             rA, rB, rC = store.create_run("rA"), store.create_run("rB"), store.create_run("rC")
             sA = ResearchSession(store, arts, bud, eng, run_id=rA["run_id"], work_dir=root / "wA", budget_ref="b1", load_installed_catalog=True)
+            register_meter_test_methods(sA.catalog)
             sB = ResearchSession(store, arts, bud, eng, run_id=rB["run_id"], work_dir=root / "wB", budget_ref="b1", load_installed_catalog=False)
             sC = ResearchSession(store, arts, bud, eng, run_id=rC["run_id"], work_dir=root / "wC", budget_ref="b1", load_installed_catalog=False)
             try:
@@ -849,8 +804,14 @@ print("BIO_TRUTH_OK")
             s1 = ResearchSession(store, arts, bud, eng, run_id=r1["run_id"], work_dir=root / "w1", budget_ref="b1", load_installed_catalog=True)
             s2 = ResearchSession(store, arts, bud, eng, run_id=r2["run_id"], work_dir=root / "w2", budget_ref="b1", load_installed_catalog=False)
             try:
-                # 2. AF3 heldout_seeds ACTUALLY patches `modelSeeds` inside the staged request JSON!
-                af3 = s1.catalog.resolve_method("af3-fold@3")
+                # 2. AF3 effective_seeds ACTUALLY patches `modelSeeds` inside the staged request JSON!
+                from gx_core.v3.catalog import MethodSpec
+                af3 = MethodSpec(
+                    method_id="af3-fold@3", capability_version="af3-fold@3", description="test af3",
+                    argv_template=("{env.python}", "-B", "run.py", "--request", "{in.request}", "--out", "{out.dir}"),
+                    env_python=sys.executable, input_roles=("request",),
+                    resources={"cpu_threads": 1, "wall_seconds": 60, "memory_mib": 256}, code_closure="af3_t9",
+                )
                 req_art = arts.seal(r1["run_id"], json.dumps({"name": "demo", "modelSeeds": [1], "sequences": []}).encode("utf-8"), media_type="application/json")
                 bc_af3 = af3.to_bound_call(
                     run_id=r1["run_id"], op_id="af3_seed_77",

@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import gc
+import hashlib
 import importlib
 import json
 import os
@@ -17,6 +18,15 @@ from typing import Any, Callable, Mapping
 
 from gx_core.capabilities import procs
 from gx_core.v2.gpu_allocator import GpuAllocator
+
+
+def normalize_socket_path(socket_path: Path | str) -> Path:
+    """Keep AF_UNIX socket + lockfile paths well within Linux's 108-byte sun_path limit."""
+    p = Path(socket_path).resolve()
+    raw = str(p).encode("utf-8")
+    if len(raw) <= 100:
+        return p
+    return Path(f"/tmp/gx_hw_{os.getuid()}_{hashlib.sha256(raw).hexdigest()[:16]}.sock")
 
 
 def _load_handler_factory(spec: str) -> Callable[[], Callable[[Mapping[str, Any]], dict[str, Any]]]:
@@ -55,7 +65,8 @@ class HotWeightsServer:
     ) -> None:
         if handler is None and handler_factory is None:
             raise ValueError("HotWeightsServer requires handler or handler_factory")
-        self.socket_path = Path(socket_path).resolve()
+        self.requested_socket_path = Path(socket_path).resolve()
+        self.socket_path = normalize_socket_path(socket_path)
         self.lock_path = Path(f"{self.socket_path}.lock")
         self.service_name = service_name
         self.handler: Callable[[Mapping[str, Any]], dict[str, Any]] | None = handler

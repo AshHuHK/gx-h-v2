@@ -12,21 +12,16 @@ from .catalog import resolve_default_science_python
 
 
 def _ensure_py_shim_dir(base_dir: Path, sci_py: str) -> str | None:
-    """Create a minimal 2-symlink shim directory binding BOTH `python` and `python3` to exact `sci_py`."""
     try:
         sp = Path(sci_py)
-        if not sp.is_file() or not os.access(str(sp), os.X_OK):
-            return None
+        if not sp.is_file() or not os.access(str(sp), os.X_OK): return None
         shim = base_dir / ".gx_py_shim"
         shim.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(shim, 0o755)
-        except OSError:
-            pass
+        try: os.chmod(shim, 0o755)
+        except OSError: pass
         for nm in ("python", "python3"):
             lnk = shim / nm
-            if lnk.is_symlink() and os.readlink(lnk) == str(sp):
-                continue
+            if lnk.is_symlink() and os.readlink(lnk) == str(sp): continue
             tmp = shim / f".{nm}.{os.getpid()}"
             tmp.unlink(missing_ok=True)
             os.symlink(str(sp), str(tmp))
@@ -37,23 +32,15 @@ def _ensure_py_shim_dir(base_dir: Path, sci_py: str) -> str | None:
 
 
 def _build_blind_path(root: Path | None = None) -> str:
-    """Build a nobody-accessible PATH binding BOTH `python` and `python3` to the unified scientific Python."""
     bins: list[str] = []
     try:
-        sci_py = resolve_default_science_python()
-        if sci_py:
-            if root is not None:
-                shim = _ensure_py_shim_dir(root, sci_py)
-                if shim:
-                    bins.append(shim)
+        if sci_py := resolve_default_science_python():
+            if root is not None and (shim := _ensure_py_shim_dir(root, sci_py)): bins.append(shim)
             cbin = Path(sci_py).parent
-            if cbin.is_dir() and os.access(str(cbin), os.R_OK | os.X_OK):
-                bins.append(str(cbin))
+            if cbin.is_dir() and os.access(str(cbin), os.R_OK | os.X_OK): bins.append(str(cbin))
     except Exception:
         pass
-    for d in ("/opt/conda/bin", "/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"):
-        if d not in bins and os.path.isdir(d):
-            bins.append(d)
+    bins.extend(d for d in ("/opt/conda/bin", "/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin") if d not in bins and os.path.isdir(d))
     return os.pathsep.join(bins) or "/usr/local/bin:/usr/bin:/bin"
 
 
@@ -61,20 +48,14 @@ def _resolve_unprivileged_user() -> tuple[int, int, str]:
     for name in ("nobody", "nogroup"):
         try:
             pw = pwd.getpwnam(name)
-            if pw.pw_uid != os.geteuid():
-                return int(pw.pw_uid), int(pw.pw_gid), name
-        except KeyError:
-            continue
+            if pw.pw_uid != os.geteuid(): return int(pw.pw_uid), int(pw.pw_gid), name
+        except KeyError: continue
     return 65534, 65534, "uid65534"
 
 
 def _ensure_traversable_root(blind_root: Path | None) -> Path:
-    if blind_root is not None:
-        root = Path(blind_root).resolve()
-        root.mkdir(parents=True, exist_ok=True)
-        os.chmod(root, 0o711)
-        return root
-    root = Path(tempfile.mkdtemp(prefix="gx_v3_blind_"))
+    root = Path(blind_root).resolve() if blind_root is not None else Path(tempfile.mkdtemp(prefix="gx_v3_blind_"))
+    root.mkdir(parents=True, exist_ok=True)
     os.chmod(root, 0o711)
     return root
 
@@ -90,55 +71,41 @@ class BlindSandbox:
         self._seats: dict[str, dict[str, Any]] = {}
         self._sealed_by_seat: dict[str, dict[tuple[str, str], dict[str, Any]]] = {}
 
-    def provision(
-        self,
-        *,
-        seat_id: str,
-        run_id: str,
-        artifacts: ArtifactStore,
-        refs: Sequence[str],
-        question: str,
-    ) -> dict[str, Any]:
-        if os.geteuid() != 0:
-            raise ScopeDenied("blind=True requires root privileges to drop to isolated unprivileged UID (no silent downgrade)")
-        if not self.unshare_bin or not os.access(self.unshare_bin, os.X_OK):
-            raise ScopeDenied("blind=True requires executable 'unshare' for network isolation (no silent downgrade)")
+    def _seat_info(self, seat_id: str, sdir: Path, bdir: Path, odir: Path, hdir: Path, tdir: Path, uid: int, gid: int, uname: str) -> dict[str, Any]:
+        info = {
+            "seat_id": seat_id, "uid": uid, "gid": gid, "user": uname,
+            "seat_dir": str(sdir), "bundle_dir": str(bdir), "out_dir": str(odir),
+            "home_dir": str(hdir), "tmp_dir": str(tdir), "bundle_files": sorted(p.name for p in bdir.iterdir()),
+        }
+        self._seats[seat_id] = info
+        return info
+
+    def provision(self, *, seat_id: str, run_id: str, artifacts: ArtifactStore, refs: Sequence[str], question: str) -> dict[str, Any]:
+        if os.geteuid() != 0: raise ScopeDenied("blind=True requires root privileges to drop to isolated unprivileged UID (no silent downgrade)")
+        if not self.unshare_bin or not os.access(self.unshare_bin, os.X_OK): raise ScopeDenied("blind=True requires executable 'unshare' for network isolation (no silent downgrade)")
         uid, gid, uname = _resolve_unprivileged_user()
-        # Verify protected project paths are unreachable by the blind UID
         for pp in self.protected_paths:
             if pp.exists():
-                cur = pp
-                blocked = False
+                cur, blocked = pp, False
                 while True:
-                    mode = cur.stat().st_mode & 0o777
-                    if (mode & 0o007) == 0 and cur.stat().st_uid != uid:
+                    if (cur.stat().st_mode & 0o007) == 0 and cur.stat().st_uid != uid:
                         blocked = True
                         break
-                    if cur.parent == cur:
-                        break
+                    if cur.parent == cur: break
                     cur = cur.parent
-                if not blocked:
-                    os.chmod(pp, 0o700)
-
+                if not blocked: os.chmod(pp, 0o700)
         safe_id = "".join(c if c.isalnum() or c in "._-" else "_" for c in f"{run_id}_{seat_id}")
         sdir = self.root / safe_id
-        bdir = sdir / "bundle"
-        odir = sdir / "out"
-        hdir = sdir / "home"
-        tdir = sdir / "tmp"
-        if sdir.exists():
-            shutil.rmtree(sdir)
-        for d in (sdir, bdir, odir, hdir, tdir):
-            d.mkdir(parents=True, exist_ok=True)
+        bdir, odir, hdir, tdir = sdir / "bundle", sdir / "out", sdir / "home", sdir / "tmp"
+        if sdir.exists(): shutil.rmtree(sdir)
+        for d in (sdir, bdir, odir, hdir, tdir): d.mkdir(parents=True, exist_ok=True)
         os.chmod(sdir, 0o755)
         for d in (odir, hdir, tdir):
             os.chown(d, uid, gid)
             os.chmod(d, 0o700)
-
         items = []
         for idx, ref in enumerate(refs, start=1):
-            raw = artifacts.read_bytes(ref, run_id=run_id)
-            fname = f"item_{idx:03d}.dat"
+            raw, fname = artifacts.read_bytes(ref, run_id=run_id), f"item_{idx:03d}.dat"
             fpath = bdir / fname
             fpath.write_bytes(raw)
             os.chmod(fpath, 0o444)
@@ -147,36 +114,16 @@ class BlindSandbox:
         brief.write_text(strict_json_dumps({"question": question, "items": items}), encoding="utf-8")
         os.chmod(brief, 0o444)
         os.chmod(bdir, 0o555)
+        return self._seat_info(seat_id, sdir, bdir, odir, hdir, tdir, uid, gid, uname)
 
-        info = {
-            "seat_id": seat_id, "uid": uid, "gid": gid, "user": uname,
-            "seat_dir": str(sdir), "bundle_dir": str(bdir), "out_dir": str(odir),
-            "home_dir": str(hdir), "tmp_dir": str(tdir),
-            "bundle_files": sorted(p.name for p in bdir.iterdir()),
-        }
-        self._seats[seat_id] = info
-        return info
-
-    def ensure_provisioned(
-        self, *, seat_id: str, run_id: str, artifacts: ArtifactStore, refs: Sequence[str], question: str, bundle_dir: str | None = None,
-    ) -> dict[str, Any]:
-        """Re-hydrate blind seat metadata across process restarts (reusing surviving bundle or re-provisioning)."""
-        if seat_id in self._seats:
-            return self._seats[seat_id]
+    def ensure_provisioned(self, *, seat_id: str, run_id: str, artifacts: ArtifactStore, refs: Sequence[str], question: str, bundle_dir: str | None = None) -> dict[str, Any]:
+        if seat_id in self._seats: return self._seats[seat_id]
         if bundle_dir:
             bdir = Path(bundle_dir)
             sdir = bdir.parent
             odir, hdir, tdir = sdir / "out", sdir / "home", sdir / "tmp"
             if bdir.is_dir() and odir.is_dir() and hdir.is_dir() and tdir.is_dir():
-                uid, gid, uname = _resolve_unprivileged_user()
-                info = {
-                    "seat_id": seat_id, "uid": uid, "gid": gid, "user": uname,
-                    "seat_dir": str(sdir), "bundle_dir": str(bdir), "out_dir": str(odir),
-                    "home_dir": str(hdir), "tmp_dir": str(tdir),
-                    "bundle_files": sorted(p.name for p in bdir.iterdir()),
-                }
-                self._seats[seat_id] = info
-                return info
+                return self._seat_info(seat_id, sdir, bdir, odir, hdir, tdir, *_resolve_unprivileged_user())
         return self.provision(seat_id=seat_id, run_id=run_id, artifacts=artifacts, refs=refs, question=question)
 
     def exec_command(self, seat_id: str, command: str, *, timeout_seconds: float | None = None) -> dict[str, Any]:

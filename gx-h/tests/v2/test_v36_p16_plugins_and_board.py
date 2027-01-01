@@ -83,9 +83,9 @@ class TestV36P17SubtractionAndFriction(unittest.TestCase):
                     self.assertEqual(rcsb["kind"], "database")
                     self.assertNotIn("base_url", rcsb["data"])
 
-                    # 3. 5-layer station-local discovery still works via gx_find(kind=...)
-                    self.assertIn("custom-ddg-macro", {it["id"] for it in sess.gx_find(kind="macro_module")["items"]})
-                    self.assertIn("custom-ddg-wf", {it["id"] for it in sess.gx_find(kind="workflow")["items"]})
+                    # 3. Database discovery via gx_find(kind="database") stays intact (3-layer empty plain_plugins retired in v3.9)
+                    self.assertIn("skempi2-ppi", {it["id"] for it in sess.gx_find(kind="database")["items"]})
+                    self.assertIn("rcsb-pdb", {it["id"] for it in sess.gx_find(kind="database")["items"]})
 
                     # 4. Boot snapshot MUST NEVER be crowded out by .md playbooks AND aggregates multi-GPU free VRAM!
                     class _FakeMultiGpu:

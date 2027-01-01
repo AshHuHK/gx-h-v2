@@ -12,6 +12,8 @@ import tempfile
 import time
 from typing import Any, Mapping
 
+from .server import normalize_socket_path
+
 
 class HotWeightsClient:
     def __init__(
@@ -26,7 +28,8 @@ class HotWeightsClient:
         use_gpu: bool = True,
         python_exe: str | None = None,
     ) -> None:
-        self.socket_path = Path(socket_path).resolve()
+        self.requested_socket_path = Path(socket_path).resolve()
+        self.socket_path = normalize_socket_path(socket_path)
         self.lock_path = Path(f"{self.socket_path}.lock")
         self.start_lock_path = Path(f"{self.socket_path}.start.lock")
         self.service_name = service_name

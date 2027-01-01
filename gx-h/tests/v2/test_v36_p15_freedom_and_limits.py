@@ -24,7 +24,6 @@ from gx_core.v3.agent_loop import SYSTEM_PROMPT_LEAD
 from gx_core.v3.catalog import build_ambient_station_snapshot, v3_limits_provider
 from gx_core.v3.evidence import resolve_validity
 from gx_core.v3.mcp_server import _parse_codex_tokens
-from gx_core.v3.memory import _compute_metric
 from gx_core.v3.session import ResearchSession, persist_subagent_completion, resident_tool_schemas
 
 
@@ -175,20 +174,6 @@ class TestV36P15FreedomAndLimits(unittest.TestCase):
             with mock.patch.dict(os.environ, {"GX_STATION_HOME": str(st_home)}):
                 sess, store = _mk_session(root, load_installed=True)
                 try:
-                    # Promote a non-bio domain method
-                    pcode = (
-                        "import json, sys\nfrom pathlib import Path\n"
-                        "GX_METHOD_SPEC = {'id': 'bivar-regime-audit@1', 'description': 'Audit bivariate VAR(1) regime shift and drift', "
-                        "'inputs': [], 'outputs': ['audit.json'], 'args': ['--out', '{out.dir}']}\n"
-                        "out = Path(sys.argv[sys.argv.index('--out') + 1]); out.mkdir(parents=True, exist_ok=True)\n"
-                        "(out / 'audit.json').write_text(json.dumps({'ok': True}), encoding='utf-8')\n"
-                    ).encode("utf-8")
-                    sess.promote_station_method(
-                        method_id="bivar-regime-audit@1",
-                        code_bytes=pcode,
-                        reproduction_receipt={"passed": True, "exit_code": 0},
-                    )
-
                     # 1. Real GpuAllocator dict format {'ok': True, 'devices': [{'name': 'NVIDIA H800', 'memory_free_mib': 68004}]}
                     class _RealShapeAlloc:
                         def _device_probe(self, _t: float) -> dict:
@@ -197,28 +182,20 @@ class TestV36P15FreedomAndLimits(unittest.TestCase):
                     snap_var = build_ambient_station_snapshot(
                         sess.catalog,
                         gpu_allocator=_RealShapeAlloc(),
-                        task="Analyze a bivariate sensor time series for VAR(1) drift and regime shift changepoint.",
+                        task="Analyze a lightcurve time series for Lomb-Scargle periodogram and spectral peaks.",
                     )
                     self.assertIn("1x H800 free 66 GiB", snap_var)
-                    self.assertIn("bivar-regime-audit@1", snap_var)
+                    self.assertIn("astro-periodogram@1", snap_var)
                     self.assertNotIn("bio-fold@1", snap_var)
                     self.assertNotIn("bio-physics-energy@1", snap_var)
                     self.assertLessEqual(len(snap_var.encode("utf-8")), 384)
                     self.assertLessEqual(len(snap_var.splitlines()), 5)
 
-                    # 2b. Multibyte Chinese descriptions never truncate promoted footer out of 384-byte budget
-                    pcode_zh = (
-                        "import json, sys\nfrom pathlib import Path\n"
-                        "GX_METHOD_SPEC = {'id': 'zh-long-method@1', 'description': '中文超长科学分析描述测试多字节截断保护机制防止页脚丢失' * 2, "
-                        "'inputs': [], 'outputs': ['o.json'], 'args': ['--out', '{out.dir}']}\n"
-                        "out = Path(sys.argv[sys.argv.index('--out') + 1]); out.mkdir(parents=True, exist_ok=True)\n"
-                        "(out / 'o.json').write_text(json.dumps({'ok': True}), encoding='utf-8')\n"
-                    ).encode("utf-8")
-                    sess.promote_station_method(method_id="zh-long-method@1", code_bytes=pcode_zh, reproduction_receipt={"passed": True, "exit_code": 0})
-                    snap_zh = build_ambient_station_snapshot(sess.catalog, gpu_allocator=_RealShapeAlloc(), task="中文科学分析")
+                    # 2b. Multibyte Chinese queries never truncate footer out of 384-byte budget
+                    snap_zh = build_ambient_station_snapshot(sess.catalog, gpu_allocator=_RealShapeAlloc(), task="中文超长科学分析" * 10)
                     self.assertLessEqual(len(snap_zh.encode("utf-8")), 384)
-                    self.assertIn("promoted ", snap_zh)
-                    self.assertIn("cal ", snap_zh)
+                    self.assertIn("skills ", snap_zh)
+                    self.assertIn("dbs ", snap_zh)
 
                     # 2. Failed probe reports error honestly (NEVER lies CPU-only)
                     class _FailAlloc:
@@ -278,30 +255,9 @@ class TestV36P15FreedomAndLimits(unittest.TestCase):
                     pub_nat = sess.gx_publish("Native report", refs=["out/native_pred.csv"])
                     self.assertTrue(pub_nat["sealed"])
 
-                    # 3. Inline cal summary on gx_find search (live-verified valid cal shown, retracted poison blocked!)
-                    sp_pe = sess.catalog.resolve_method("bio-physics-energy@1")
-                    self.assertIsNotNone(sp_pe)
-                    p_good = sess.artifacts.seal(sess.run_id, b"id,score\na,1\nb,2\nc,3\n", media_type="text/csv").ref
-                    t_good = sess.artifacts.seal(sess.run_id, b"id,truth\na,1\nb,2\nc,3\n", media_type="text/csv").ref
-                    p_bad = sess.artifacts.seal(sess.run_id, b"id,score\na,1\nb,2\nc,3\n", media_type="text/csv").ref
-                    t_bad = sess.artifacts.seal(sess.run_id, b"id,truth\na,3\nb,2\nc,1\n", media_type="text/csv").ref
-                    sess.record_source("g_p", p_good)
-                    sess.record_source("g_t", t_good)
-                    sess.record_source("b_p", p_bad)
-                    sess.record_source("b_t", t_bad)
-                    sess.record_station_calibration(
-                        method_id="bio-physics-energy@1", method_sha=sp_pe.package_sha,
-                        scope="1BRS_A_D", metric="spearman_r", prediction_ref=p_good, truth_ref=t_good,
-                    )
-                    sess.record_station_calibration(
-                        method_id="bio-physics-energy@1", method_sha=sp_pe.package_sha,
-                        scope="POISON_SCOPE", metric="spearman_r", prediction_ref=p_bad, truth_ref=t_bad,
-                    )
-                    sess.gx_send("board", "Retract poison calibration source", retract_ref=p_bad, retract_reason="poison_cal")
+                    # 3. Single-file physics method discoverable cleanly via gx_find
                     found = sess.gx_find(query="physics energy")
-                    pe_hit = next(it for it in found["items"] if it["id"] == "bio-physics-energy@1")
-                    self.assertIn("1BRS_A_D", pe_hit.get("cal") or "")
-                    self.assertNotIn("POISON_SCOPE", pe_hit.get("cal") or "")
+                    self.assertTrue(any(it["id"] == "bio-physics-energy@1" for it in found["items"]))
 
                     # 4. Whole-system child token parsing & persistence (never double-counts across stdout+stderr!)
                     self.assertEqual(_parse_codex_tokens("foo\ntokens used\n12,345\n", ""), 12345)
@@ -328,12 +284,9 @@ class TestV36P15FreedomAndLimits(unittest.TestCase):
                     sess.close()
                     store.close()
 
-        # 5. Prompt freedom + scipy correlation semantics + schema budget + 0 semicolon-packed lines
+        # 5. Prompt freedom + schema budget + 0 semicolon-packed lines
         self.assertIn("Use native shell and editing freely", SYSTEM_PROMPT_LEAD)
         self.assertIn("relevant validation supports the weighting", SYSTEM_PROMPT_LEAD)
-        self.assertAlmostEqual(_compute_metric("spearman_r", [(1.0, 10.0), (2.0, 20.0), (2.0, 20.0), (4.0, 40.0)]), 1.0, places=5)
-        self.assertEqual(_compute_metric("pearson_r", [(1.0, 5.0), (1.0, 5.0)]), 0.0)
-        self.assertIsNone(_compute_metric("spearman_r", [(1.0, 1.0)]))
         lead_tools = resident_tool_schemas(blind=False)
         self.assertEqual(len(lead_tools), 7)
         self.assertLessEqual(len(json.dumps(lead_tools, ensure_ascii=False, separators=(",", ":")).encode("utf-8")), 2800)

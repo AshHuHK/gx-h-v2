@@ -252,10 +252,10 @@ class V33UnifiedTests(unittest.TestCase):
                 self.assertIsNone(assay_out["duration_minutes"])
                 self.assertEqual(assay_out["note"], "steady-state initial velocity; duration unknown")
 
-                # Unified schema discovery surfaces ALL fast enzyme methods on real panel.json!
+                # Unified schema discovery surfaces ALL single-file enzyme library methods on real panel.json!
                 found = sess.dispatch("gx_find", {"ref": r["outputs"]["panel.json"], "query": "compatible=all"})
                 cids = {m["id"] for m in found.get("compatible_methods") or ()}
-                for expected in ("enzyme-sa-mpnn-batch@1", "enzyme-mpnn-epistasis-cached@1", "enzyme-catapro-batch@1", "enzyme-catpred@5", "enzyme-thermompnn@3"):
+                for expected in ("enzyme-sa-mpnn-batch@1", "enzyme-mpnn-epistasis-cached@1", "enzyme-catapro-batch@1"):
                     self.assertIn(expected, cids, f"missing {expected} from {cids}")
             finally:
                 sess.close()

@@ -157,10 +157,10 @@ class TestTrack3BioUpgrades(unittest.TestCase):
                     self.assertEqual([h["id"] for h in hits], [mid])
                 cw_hits = sess.dispatch("gx_find", {"query": "crosswalk"})["items"]
                 self.assertTrue(any(h["id"] == "bio.construct_crosswalk.build_construct_crosswalk" for h in cw_hits))
-                # Compatible methods on CSV & PDB previews (both local paths AND sealed job output refs: Seat 2 P1!)
+                # Compatible methods on PDB previews & lossless CSV previews (both local paths AND sealed job output refs: Seat 2 P1!)
                 (sess.work_dir / "tbl.csv").write_text("id,ddg\nA,-1.5\n", encoding="utf-8")
                 csv_prev = sess.dispatch("gx_find", {"ref": "tbl.csv"})
-                self.assertTrue(any(m["id"] == "post_filter" for m in (csv_prev.get("compatible_methods") or ())))
+                self.assertEqual(csv_prev.get("format"), "csv")
                 (sess.work_dir / "emit_pdb.py").write_text(
                     "import os\nfrom pathlib import Path\n"
                     "(Path(os.environ['GX_OUT_DIR']) / 'model.pdb').write_text("

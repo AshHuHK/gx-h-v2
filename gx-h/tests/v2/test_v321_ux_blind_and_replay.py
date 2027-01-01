@@ -18,7 +18,7 @@ from gx_core.v2.compute import ComputeEngine
 from gx_core.v2.store import open_store
 from gx_core.v3.catalog import UnifiedCatalog, bio_library_paths
 from gx_core.v3.cli import main as cli_main
-from gx_core.v3.evidence import fold_board_delta, fold_with_provenance
+from gx_core.v3.evidence import fold_with_provenance
 from gx_core.v3.session import ResearchSession, resident_tool_schemas
 
 
@@ -95,9 +95,6 @@ class TestGXv321UXBlindAndReplay(unittest.TestCase):
                     for wm in (68, 75, 90, 94, 96):
                         bw = fold_with_provenance(st, ar, r1_id, watermark_event_id=wm)
                         self.assertEqual(bw["schema"], "gx.v3.board/1")
-                    for sc in (68, 90, 94):
-                        dl = fold_board_delta(st, ar, r1_id, since_event_id=sc)
-                        self.assertEqual(dl["schema"], "gx.v3.board_delta/1")
                 finally:
                     st.close()
 
@@ -146,24 +143,19 @@ class TestGXv321UXBlindAndReplay(unittest.TestCase):
                 self.assertTrue(any(x.get("kind") == "skill" for x in sess.dispatch("gx_find", {"query": "skill"})["items"]))
                 self.assertTrue(any(x["id"] == "scientific-critique" for x in sess.dispatch("gx_find", {"query": "blind"})["items"]))
                 self.assertTrue(any(x["id"] == "experimental-feedback" for x in sess.dispatch("gx_find", {"query": "continuation"})["items"]))
-                # Bilingual + stem queries find real installed tools!
+                # Bilingual + stem queries find real single-file library tools!
                 for q, expect_substr in (
-                    ("docking", "dock"),
-                    ("thermostability", "mpnn"),
-                    ("PETase", "enzyme"),
+                    ("docking", "bio-physics-energy"),
+                    ("epistasis", "bio-score-variants"),
+                    ("fold", "bio-fold"),
                     ("酶活性预测", "catapro"),
-                    ("抗体", "antibody"),
+                    ("msa", "bio-msa"),
                 ):
                     hits = sess.dispatch("gx_find", {"query": q})["items"]
                     self.assertTrue(any(expect_substr in str(h["id"]).lower() for h in hits), f"query={q!r} missed {expect_substr!r}; got {[h['id'] for h in hits[:5]]}")
-                # Version deduplication by default vs exact @version lookup!
-                dedup_hits = [h for h in sess.dispatch("gx_find", {"query": "gnina-ligand-dock"})["items"] if h["id"].startswith("gnina-ligand-dock@")]
-                self.assertEqual(len(dedup_hits), 1)
-                self.assertEqual(dedup_hits[0]["id"], "gnina-ligand-dock@2")
-                self.assertIn("gnina-ligand-dock@1", dedup_hits[0].get("versions") or ())
-                exact_v1 = sess.dispatch("gx_find", {"query": "gnina-ligand-dock@1"})["items"]
-                self.assertEqual([h["id"] for h in exact_v1], ["gnina-ligand-dock@1"])
-                # Compatible methods hint on local .pdb and .csv preview!
+                exact_v1 = sess.dispatch("gx_find", {"query": "bio-fold@1"})["items"]
+                self.assertEqual([h["id"] for h in exact_v1], ["bio-fold@1"])
+                # Compatible methods hint on local .pdb preview!
                 (sess.work_dir / "rec.pdb").write_text("ATOM      1  N   ALA A   1       0.000   0.000   0.000  1.00 20.00           N\nEND\n", encoding="utf-8")
                 prev_pdb = sess.dispatch("gx_find", {"ref": "rec.pdb"})
                 self.assertTrue(prev_pdb.get("compatible_methods"))
@@ -207,7 +199,8 @@ class TestGXv321UXBlindAndReplay(unittest.TestCase):
                 (sess.work_dir / "print_only.py").write_text("print('hi')\n", encoding="utf-8")
                 r_sc = sess.dispatch("gx_run", {"method": "print_only.py", "wait": True})
                 self.assertIn("GX_OUT_DIR", r_sc.get("hint", ""))
-                # Seat 1 P0-02: tampered tracked file MUST fail closed in gx_run(post_filter) just like gx_exec!
+                # Seat 1 P0-02: tampered tracked file MUST fail closed in gx_run just like gx_exec!
+                (sess.work_dir / "read_tbl.py").write_text("import os, sys\nfrom pathlib import Path\n(Path(os.environ['GX_OUT_DIR'])/'o.txt').write_text('ok')\n", encoding="utf-8")
                 tracked_p = sess.work_dir / "tracked.csv"
                 tracked_p.write_text("id,v\n1,5\n", encoding="utf-8")
                 t_art = arts.seal(sess.run_id, tracked_p.read_bytes(), media_type="text/csv")
@@ -215,7 +208,7 @@ class TestGXv321UXBlindAndReplay(unittest.TestCase):
                     store.append(sess.run_id, "source.acquired", "pi", {"origin_run": sess.run_id, "source_id": f"data:{t_art.ref}", "ref": t_art.ref, "sha256": t_art.sha256, "path": str(tracked_p), "rel_path": "tracked.csv"})
                 tracked_p.write_text("id,v\n1,999\n", encoding="utf-8")
                 with self.assertRaises(SchemaInvalid):
-                    sess.dispatch("gx_run", {"method": "post_filter", "inputs": [{"role": "table", "path": "tracked.csv"}], "params": {"metric": "v", "threshold": 1.0, "direction": "ge"}})
+                    sess.dispatch("gx_run", {"method": "read_tbl.py", "inputs": [{"role": "table", "path": "tracked.csv"}]})
             finally:
                 sess.close()
                 store.close()
@@ -238,7 +231,7 @@ class TestGXv321UXBlindAndReplay(unittest.TestCase):
             self.assertIn("Sealed Initial Data:", cap["hdr"])
             self.assertIn("init_assay.csv", cap["hdr"])
 
-        # Run 3 fold_board_delta single-read JSON cache verification (<= 136 reads instead of 272!)
+        # Run 3 fold_with_provenance single-read JSON cache verification (<= 136 reads!)
         run3 = Path("/inspire/ssd/project/sais-lifescience/public/linzq_hzh/gx_v3_runs/bio_live_03_bglb_tradeoff_docking_design")
         if (run3 / "project.db").is_file():
             with tempfile.TemporaryDirectory(prefix="gx_v321_r3c_") as td:
@@ -253,8 +246,8 @@ class TestGXv321UXBlindAndReplay(unittest.TestCase):
                     return orig_rj(ref, run_id=run_id)
                 ar.read_json = _counted  # type: ignore[method-assign]
                 try:
-                    dl = fold_board_delta(st, ar, "gxr_01mb2wnn0x8krn70yc", since_event_id=751)
-                    self.assertEqual(dl["schema"], "gx.v3.board_delta/1")
+                    bw = fold_with_provenance(st, ar, "gxr_01mb2wnn0x8krn70yc")
+                    self.assertEqual(bw["schema"], "gx.v3.board/1")
                     self.assertLessEqual(calls["n"], 136, f"Expected <=136 cached JSON reads, got {calls['n']}")
                 finally:
                     st.close()

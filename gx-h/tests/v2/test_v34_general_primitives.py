@@ -31,7 +31,7 @@ class TestV34GeneralPrimitives(unittest.TestCase):
     def test_recursive_general_primitives_and_domain_agnostic_tier_ranking(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             cat = UnifiedCatalog(load_installed=True, work_dir=Path(td))
-            cat._ensure_installed()
+            cat._ensure_library_methods()
             expected = {
                 "bio-fold@1",
                 "bio-msa@1",

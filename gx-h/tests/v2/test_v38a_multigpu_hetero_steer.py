@@ -395,7 +395,7 @@ class TestV38aMultiGpuHeteroSteer(unittest.TestCase):
                 snap = build_ambient_station_snapshot(sess.catalog, gpu_allocator=alloc, task="protein stability")
                 self.assertIn("4x H800", snap)
                 self.assertTrue(getattr(sess.catalog, "_libs_loaded", False))
-                self.assertFalse(sess.catalog._installed_loaded)
+                self.assertFalse(hasattr(sess.catalog, "_installed_loaded"))
             finally:
                 sess.close()
                 store.close()
@@ -530,7 +530,7 @@ class TestV38aMultiGpuHeteroSteer(unittest.TestCase):
     def test_07_codex_r3_final_counterexamples(self) -> None:
         from gx_core.v2.compute import BoundCall
         from gx_core.v2.ops_policy import compute_science_key, resolve_policy
-        from gx_core.v3.mcp_server import _mark_gpu_lease_launching
+        from gx_core.v3.mcp_server import _gpu_lease_op
         from gx_core.v3.workspaces import apply_workspace, fork_workspace, snapshot_workspace
 
         with tempfile.TemporaryDirectory(prefix="gx_v38a_r3_") as td:
@@ -591,9 +591,9 @@ class TestV38aMultiGpuHeteroSteer(unittest.TestCase):
                 self.assertTrue(alloc.commit_drained_slots("atomic_del_2", [(acq2["slots"][0], p0), (acq2["slots"][1], p1)]))
                 self.assertEqual(alloc.slots_for_job("atomic_del_2"), [])
 
-                # 3. R3/R4 P1-01: Once _mark_gpu_lease_launching runs before Popen, NO path (sync, bg, or reconcile) can release via never_started=True!
+                # 3. R3/R4 P1-01: Once _gpu_lease_op(..., 'launching') runs before Popen, NO path (sync, bg, or reconcile) can release via never_started=True!
                 acq_l = alloc.acquire("seat:pre_popen:1", 8192, count=1, owner_meta={"run_id": "run_v38a", "seat_id": "pre_popen", "kind": "seat_lease", "creator_pid": 999999, "creator_started": "dead"})
-                _mark_gpu_lease_launching({"db_path": str(alloc.path), "job_id": "seat:pre_popen:1", "slots": acq_l["slots"]})
+                _gpu_lease_op({"db_path": str(alloc.path), "job_id": "seat:pre_popen:1", "slots": acq_l["slots"]}, "launching")
                 rec_l = alloc.reconcile()
                 self.assertIn("seat:pre_popen:1", rec_l["held_unknown"])
                 self.assertFalse(alloc.release_job_slots("seat:pre_popen:1", acq_l["slots"], never_started=True))
@@ -601,7 +601,7 @@ class TestV38aMultiGpuHeteroSteer(unittest.TestCase):
                 # Sync AND bg Popen-succeeds-then-bind-raises counterexamples MUST keep GPU slot held safely!
                 for bg_flag in (False, True):
                     def _popen_then_bind_fail(_cid: str, _q: str, info_b: dict[str, object]) -> dict[str, object]:
-                        _mark_gpu_lease_launching(info_b.get("gpu_lease"))
+                        _gpu_lease_op(info_b.get("gpu_lease"), "launching")
                         raise RuntimeError("bind_failed_after_popen")
                     _popen_then_bind_fail._supports_detached_bg = True  # type: ignore[attr-defined]
                     _popen_then_bind_fail._binds_gpu_lease = True  # type: ignore[attr-defined]

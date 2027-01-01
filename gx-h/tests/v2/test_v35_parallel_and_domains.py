@@ -152,7 +152,7 @@ class TestV35ParallelAndDomains(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             cat = UnifiedCatalog(load_installed=True, work_dir=root)
-            cat._ensure_installed()
+            cat._ensure_library_methods()
             self.assertIn("astro-periodogram@1", cat._methods)
             self.assertEqual(cat._methods["astro-periodogram@1"].tier, "general")
             # Heavy Stage-0 lit-search/data-query job wrappers retired in v3.6 P0 in favor of declarative gx_fetch shorthands!

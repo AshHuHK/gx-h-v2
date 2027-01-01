@@ -41,12 +41,10 @@ from gx_core.v3.catalog import (
 )
 from gx_core.v3.evidence import (
     fold,
-    fold_board_delta,
     fold_with_provenance,
     resolve_retraction,
-    run_post_filter,
 )
-from gx_core.v3.materials import _unique_headers, load_rows_from_material, preview_material
+from gx_core.v3.materials import preview_material
 from gx_core.v3.session import ResearchSession, resident_tool_schemas
 
 
@@ -112,35 +110,6 @@ class TestGXv36P1a(unittest.TestCase):
         b2 = fold(evs_f2, primary_run_id="r1")
         self.assertEqual(b2["issues"]["i1"]["hypotheses"]["H_unit"]["refuting_obs"], [])
         self.assertEqual(b2["issues"]["i1"]["hypotheses"]["H_dir"]["refuting_obs"], [])
-
-        # F3: globally unique headers even when preexisting `__2` exists (zero collision/overwrite)
-        uniq = _unique_headers(["x", "x", "x__2"])
-        self.assertEqual(len(set(uniq)), 3)
-        self.assertEqual(uniq, ["x", "x__2", "x__2__2"])
-        with tempfile.TemporaryDirectory(prefix="gx_p1a_f3_") as td:
-            csv_p = Path(td) / "dup.csv"
-            csv_p.write_text("x,x,x__2\n1,2,3\n", encoding="utf-8")
-            rows = load_rows_from_material(csv_p)
-            self.assertEqual(rows, [{"x": "1", "x__2": "2", "x__2__2": "3"}])
-
-        # F4: post_filter splits missing_ids (None/""/NaN) vs invalid_ids (bool/malformed/±inf)
-        pf = run_post_filter(
-            [
-                {"id": "ok", "v": -2.0},
-                {"id": "null_v", "v": None},
-                {"id": "empty_v", "v": ""},
-                {"id": "nan_v", "v": "nan"},
-                {"id": "bool_v", "v": True},
-                {"id": "bad_txt", "v": "N/A"},
-                {"id": "inf_v", "v": float("inf")},
-            ],
-            criteria_version="v1", metric="v", threshold=-1.0, direction="le", missing_rule="include",
-        )
-        self.assertEqual(pf["missing_ids"], ["null_v", "empty_v", "nan_v"])
-        self.assertEqual(pf["invalid_ids"], ["bool_v", "bad_txt", "inf_v"])
-        self.assertEqual(pf["passed_ids"], ["ok", "null_v", "empty_v", "nan_v"])
-        for bad_id in ("bool_v", "bad_txt", "inf_v"):
-            self.assertNotIn(bad_id, pf["passed_ids"])
 
         # F5: reopened seat generation scoping isolates old replies
         evs_f5 = [
@@ -367,17 +336,14 @@ class TestGXv36P1a(unittest.TestCase):
                 d_bl = sess.gx_delegate("blind review", blind=True)
                 self.assertNotIn("Station ", seen_sys[d_bl["seat_id"]])
 
-                # 2. Compact gx_find() + legacy quarantine + gpu query
+                # 2. Compact gx_find() + gpu query (224 legacy plugins retired in v3.9)
                 res_def = sess.gx_find()
                 self.assertLessEqual(len(res_def["items"]), 6)
-                self.assertGreater(res_def.get("legacy_hidden", 0), 100)
                 self.assertLessEqual(len(json.dumps(res_def, ensure_ascii=False).encode("utf-8")), 2400)
                 res_gpu = sess.gx_find(query="gpu")
                 gpu_ids = {it["id"] for it in res_gpu["items"]}
                 self.assertIn("bio-physics-energy@1", gpu_ids)
                 self.assertIn("bio-fold@1", gpu_ids)
-                res_leg = sess.gx_find(query="legacy=true")
-                self.assertGreater(len(res_leg["items"]), 6)
 
                 # 3. gx_fetch attaches deduped general compatible_methods once
                 f1 = sess.gx_fetch("https://files.rcsb.org/download/1AO7.pdb", output="a.pdb")
@@ -385,16 +351,12 @@ class TestGXv36P1a(unittest.TestCase):
                 f2 = sess.gx_fetch("https://files.rcsb.org/download/1AO7.pdb", output="b.pdb")
                 self.assertNotIn("compatible_methods", f2)
 
-                # 4. fold_board_delta preserves free-text notes, blind review replies & subagent updates
-                before_eid = int(store.conn.execute("SELECT COALESCE(MAX(event_id),0) FROM events WHERE run_id=?", (sess.run_id,)).fetchone()[0])
+                # 4. fold_with_provenance preserves free-text notes & blind review replies
                 sess.gx_send("board", "Competing mechanism note: hydrophobic packing vs electrostatics")
                 sess.gx_send("lead", "Blind critique: check ATP Km shift", seat_id=d_bl["seat_id"])
-                delta = fold_board_delta(store, sess.artifacts, sess.run_id, since_event_id=before_eid)
-                self.assertEqual(len(delta["new_board_notes"]), 1)
-                self.assertIn("hydrophobic packing", delta["new_board_notes"][0]["text"])
-                self.assertEqual(len(delta["new_review_replies"]), 1)
-                self.assertIn("ATP Km shift", delta["new_review_replies"][0]["text"])
-                self.assertIn(d_bl["seat_id"], delta["changed_subagents"])
+                brd_now = fold_with_provenance(store, sess.artifacts, sess.run_id)
+                self.assertTrue(any("hydrophobic packing" in n["text"] for n in brd_now["board_notes"]))
+                self.assertTrue(any("ATP Km shift" in r["text"] for r in brd_now["subagents"][d_bl["seat_id"]]["replies"]))
 
                 # 5. Thin domain hooks: declarative previewer + runtime.argv_prefix & env_allowlist
                 fake_fits = root / "sample.myext"
@@ -429,23 +391,26 @@ class TestGXv36P1a(unittest.TestCase):
             root = Path(td)
             sess, store = _mk_session(root)
             try:
-                # 1. MCP slice returns RUNNING without killing; wait:<exec_id> completes and seals ONCE!
+                # 1. Foreground unbounded gx_exec bounded by MCP wait slice via unified v2 ComputeEngine (zero kill!)
                 with mock.patch.dict(os.environ, {"GX_MCP_WAIT_SLICE_SECONDS": "1"}):
                     r_slice = sess.gx_exec("sleep 1.6 && echo LONG_OK > out/long_ok.txt")
-                    self.assertEqual(r_slice.get("status"), "RUNNING", r_slice)
-                    self.assertTrue(r_slice.get("still_running"))
-                    self.assertFalse(r_slice.get("timed_out"))
-                    eid_key = r_slice["exec_id"]
-                    r_done = sess.gx_exec(f"wait:{eid_key}")
-                    self.assertEqual(r_done["returncode"], 0, r_done)
-                    self.assertEqual(len(r_done["sealed_outputs"]), 1)
-                    self.assertEqual(r_done["sealed_outputs"][0]["path"], "out/long_ok.txt")
+                self.assertTrue(r_slice.get("still_running"), r_slice)
+                self.assertFalse(r_slice.get("timed_out"), r_slice)
+                self.assertTrue(str(r_slice["job_id"]).startswith("gxj_"))
+                r_done = sess.gx_exec(f"wait:{r_slice['job_id']}")
+                self.assertEqual(r_done["jobs"][r_slice["job_id"]]["status"], "SUCCEEDED")
+                self.assertEqual((sess.work_dir / "out" / "long_ok.txt").read_text(encoding="utf-8").strip(), "LONG_OK")
 
-                    # 2. cancel:<exec_id> cleanly terminates background shell command
-                    r_bg = sess.gx_exec("sleep 30")
-                    self.assertEqual(r_bg.get("status"), "RUNNING")
-                    r_can = sess.gx_exec(f"cancel:{r_bg['exec_id']}")
-                    self.assertTrue(r_can.get("cancelled"))
+                # 1b. Explicit bg=True also runs via v2 ComputeEngine with $GX_OUT_DIR auto-sealing
+                r_bg_ok = sess.gx_exec("sleep 0.4 && echo BG_OK > \"$GX_OUT_DIR/bg_ok.txt\"", bg=True)
+                r_bg_done = sess.gx_exec(f"wait:{r_bg_ok['job_id']}")
+                self.assertEqual(r_bg_done["jobs"][r_bg_ok["job_id"]]["status"], "SUCCEEDED")
+                self.assertIn("bg_ok.txt", r_bg_done["jobs"][r_bg_ok["job_id"]]["outputs"])
+
+                # 2. cancel:<job_id> cleanly terminates background shell command
+                r_bg = sess.gx_exec("sleep 30", bg=True)
+                r_can = sess.gx_exec(f"cancel:{r_bg['job_id']}")
+                self.assertEqual(r_can["status"], "CANCELLED")
 
                 # 3. Explicit timeout_seconds still enforces caller-requested deadline
                 r_to = sess.gx_exec("sleep 10", timeout_seconds=0.4)

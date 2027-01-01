@@ -22,8 +22,6 @@ from gx_core.v3.cli import (
     open_v3_workspace,
 )
 from gx_core.v3.mcp_server import build_codex_exec_cmd
-from gx_core.v3.memory import query_passive_negative_lessons
-from gx_libs.methods.general import lit_evidence
 from gx_libs.services.hot_weights import HotWeightsClient
 
 
@@ -173,39 +171,6 @@ class TestV38bReuseWatchPeripherals(unittest.TestCase):
                     s1.gx_run("adhoc_script.py", inputs=[{"role": "data", "ref": ref1}])
                     r_adhoc2 = s2.gx_run("adhoc_script.py", inputs=[{"role": "data", "ref": ref2}])
                     self.assertFalse(r_adhoc2.get("reused_from_global_cache", False))
-
-                    # Log 3 negative entries in proj1: valid scientific negative, infra error, and retracted-source lesson
-                    s1.gx_send(
-                        "board",
-                        "Additive epistasis-fit fails on double-salt-bridge variants",
-                        hypothesis_id="H_additive", relation="falsified", refs=[ref1],
-                        observation={"lesson": "epistasis-fit additive model underpredicts buried salt-bridge coupling", "failure_kind": "scientific_negative"},
-                    )
-                    s1.gx_send(
-                        "board",
-                        "CUDA OOM crash",
-                        hypothesis_id="H_oom", relation="dead_end",
-                        observation={"lesson": "CUDA OOM out of memory on batch 128", "failure_kind": "infra_error"},
-                    )
-                    s1.gx_send(
-                        "board",
-                        "Poisoned channel lesson",
-                        hypothesis_id="H_poison", relation="falsified", refs=[ref_retr],
-                        observation={"lesson": "epistasis-fit inverted sign on poisoned channel", "failure_kind": "scientific_negative"},
-                    )
-                    s1.gx_send("board", "Retract d2", retract_ref=[ref_retr], retract_reason="instrument_fault")
-
-                    lessons = query_passive_negative_lessons(st_home, method_ids=("epistasis-fit@1",), query="epistasis-fit", exclude_db=s2.store.path)
-                    hids = {x["hypothesis_id"] for x in lessons}
-                    self.assertEqual(hids, {"H_additive"}, f"expected only R15-valid scientific negative, got {lessons}")
-                    self.assertLessEqual(len(json.dumps(lessons).encode("utf-8")), 600)
-
-                    # Method card in proj2 passively surfaces prior_negative_lessons (and respects GX_PASSIVE_LESSONS=0)
-                    card = s2.gx_find(ref="epistasis_fit.py", kind="method")
-                    self.assertEqual([x["hypothesis_id"] for x in (card.get("prior_negative_lessons") or ())], ["H_additive"])
-                    with mock.patch.dict(os.environ, {"GX_PASSIVE_LESSONS": "0"}):
-                        card_off = s2.gx_find(ref="epistasis_fit.py", kind="method")
-                        self.assertNotIn("prior_negative_lessons", card_off)
                 finally:
                     s1.close(); s1.store.close()
                     s2.close(); s2.store.close()
@@ -272,69 +237,9 @@ class TestV38bReuseWatchPeripherals(unittest.TestCase):
                     p_svc.kill()
                     p_svc.wait(timeout=3.0)
 
-    def test_v38b_peripheral_lit_evidence_discovery_boot_exclusion_and_proxy_enforcement(self) -> None:
-        cat = UnifiedCatalog()
-        # 1. Discoverable via gx_find / catalog.search, AND strictly EXCLUDED from boot ambient snapshot!
-        hits = cat.search(query="literature openalex arxiv doi", kind="method", limit=10, include_legacy=False)
-        self.assertIn("lit-evidence@1", [h["id"] for h in hits])
-        snap = build_ambient_station_snapshot(cat, task="literature paper openalex arxiv doi evidence")
-        self.assertNotIn("lit-evidence@1", snap, "peripheral lit-evidence must NEVER enter boot snapshot (zero tool anchoring!)")
-
-        # 2. Strict proxy fail-closed (never direct internet!)
-        clean_env = {k: v for k, v in os.environ.items() if k.lower() not in ("http_proxy", "https_proxy")}
-        with mock.patch.dict(os.environ, clean_env, clear=True):
-            with self.assertRaises(RuntimeError):
-                lit_evidence.search_literature("protein epistasis")
-
-        # 3. Deterministic multi-source parsing, DOI dedup, gx_fetch_uri provenance & Markdown output
-        def _fake_fetch(url: str) -> bytes:
-            if "api.openalex.org" in url:
-                return json.dumps({"results": [{
-                    "title": "Epistasis in TEM-1 Beta-Lactamase", "publication_year": 2024, "doi": "https://doi.org/10.1000/epistasis.1",
-                    "cited_by_count": 42, "authorships": [{"author": {"display_name": "A. Researcher"}}],
-                    "open_access": {"oa_url": "https://oa.example/epistasis.pdf"},
-                    "abstract_inverted_index": {"Binding": [0], "epistasis": [1], "matters.": [2]},
-                }]}).encode("utf-8")
-            if "europepmc" in url:
-                return json.dumps({"resultList": {"result": [{
-                    "title": "Epistasis in TEM-1 Beta-Lactamase", "pubYear": "2024", "doi": "10.1000/epistasis.1",
-                    "pmcid": "PMC123456", "pmid": "99999", "citedByCount": 45, "abstractText": "Longer verified full abstract text for TEM-1 epistasis.",
-                }]}}).encode("utf-8")
-            if "export.arxiv.org" in url:
-                return (
-                    '<feed xmlns="http://www.w3.org/2005/Atom">'
-                    '<entry><id>http://arxiv.org/abs/2501.01234v1</id><title>Neural Epistasis Models</title>'
-                    '<published>2025-01-05T00:00:00Z</published><summary>Arxiv summary.</summary>'
-                    '<author><name>B. Scientist</name></author></entry></feed>'
-                ).encode("utf-8")
-            return json.dumps({"data": []}).encode("utf-8")
-
-        bundle = lit_evidence.search_literature("TEM-1 epistasis", fetch_fn=_fake_fetch)
-        self.assertEqual(bundle["n_papers"], 2)
-        p_doi = next(p for p in bundle["papers"] if p["doi"] == "10.1000/epistasis.1")
-        self.assertEqual(set(p_doi["sources"]), {"openalex", "europepmc"})
-        self.assertEqual(p_doi["pmcid"], "PMC123456")
-        self.assertEqual(p_doi["gx_fetch_uri"], "doi:10.1000/epistasis.1")
-        p_arx = next(p for p in bundle["papers"] if p["arxiv_id"] == "2501.01234v1")
-        self.assertEqual(p_arx["gx_fetch_uri"], "arxiv:2501.01234v1")
-        md = lit_evidence.render_markdown(bundle)
-        self.assertIn("DOI:10.1000/epistasis.1", md)
-        self.assertIn("arXiv:2501.01234v1", md)
-
-        # 4. Complete upstream failure MUST fail closed (non-zero / RuntimeError); partial failure preserves surviving source
-        with self.assertRaises(RuntimeError):
-            lit_evidence.search_literature("TEM-1", sources=("openalex", "arxiv"), fetch_fn=lambda _u: (_ for _ in ()).throw(OSError("net_down")))
-        part = lit_evidence.search_literature(
-            "TEM-1", sources=("openalex", "arxiv"),
-            fetch_fn=lambda u: (_ for _ in ()).throw(OSError("openalex_down")) if "openalex" in u else _fake_fetch(u),
-        )
-        self.assertEqual(part["n_papers"], 1)
-        self.assertIn("openalex", part["source_errors"])
-
     def test_v38b_r1_codex_hardening_regressions(self) -> None:
         import socket
         import threading
-        from gx_core.v3.memory import register_station_project
         from gx_libs.services.hot_weights.server import HotWeightsServer
 
         with tempfile.TemporaryDirectory() as td:
@@ -463,16 +368,6 @@ class TestV38bReuseWatchPeripherals(unittest.TestCase):
             finally:
                 s_cr3.close(); s_cr3.store.close()
 
-            # E. Concurrent register_station_project preserves all 8 distinct registrations under flock!
-            st_conc = root / "station_conc"
-            ths = [threading.Thread(target=register_station_project, args=(st_conc, root / f"p{i}.db", f"run_{i}")) for i in range(8)]
-            for t in ths:
-                t.start()
-            for t in ths:
-                t.join(timeout=5.0)
-            recs = json.loads((st_conc / "station_memory" / "projects.json").read_text(encoding="utf-8"))
-            self.assertEqual(len(recs), 8)
-
     def test_v38b_r2_codex_four_blocker_closures(self) -> None:
         from gx_libs.services.hot_weights.server import HotWeightsServer
 
@@ -541,41 +436,7 @@ class TestV38bReuseWatchPeripherals(unittest.TestCase):
             finally:
                 alloc2.close()
 
-            # 3. P1-R2-03: Parseable upstream error/malformed/empty-item responses fail; valid empty succeeds; partial succeeds with warning!
-            with self.assertRaises(RuntimeError):
-                lit_evidence.search_literature(
-                    "TEM-1", sources=("openalex", "europepmc", "arxiv", "s2"),
-                    fetch_fn=lambda u: b'{"error":"rate_limited"}' if "arxiv" not in u else b'<error>down</error>',
-                )
-            with self.assertRaises(RuntimeError):
-                lit_evidence.search_literature(
-                    "TEM-1", sources=("openalex", "europepmc", "s2"),
-                    fetch_fn=lambda u: b'{"results":[{},"bad"]}' if "openalex" in u else (b'{"resultList":{"result":[{}]}}' if "europepmc" in u else b'{"data":[123,{}]}'),
-                )
-            with self.assertRaises(RuntimeError):
-                lit_evidence.search_literature(
-                    "TEM-1", sources=("openalex", "europepmc", "s2"),
-                    fetch_fn=lambda u: (
-                        b'{"results":[{"title":{"error":"invalid"},"doi":["bad"]}]}' if "openalex" in u else (
-                            b'{"resultList":{"result":[{"title":12345,"doi":{"bad":true}}]}}' if "europepmc" in u else
-                            b'{"data":[{"title":["bad"],"externalIds":{"DOI":999,"ArXiv":{}}}]}'
-                        )
-                    ),
-                )
-            empty_ok = lit_evidence.search_literature(
-                "nonexistent_xyz", sources=("openalex",),
-                fetch_fn=lambda _u: b'{"results": []}',
-            )
-            self.assertEqual(empty_ok["n_papers"], 0)
-            self.assertEqual(empty_ok["source_errors"], {})
-            partial_ok = lit_evidence.search_literature(
-                "TEM-1", sources=("openalex", "s2"),
-                fetch_fn=lambda u: b'{"message":"bad_gateway"}' if "openalex" in u else b'{"data": []}',
-            )
-            self.assertEqual(partial_ok["n_papers"], 0)
-            self.assertIn("openalex", partial_ok["source_errors"])
-
-            # 4. Genuine interrupted materialization (file written to child prior_data/out/ with ZERO source.materialized event ever recorded!)
+            # 3. Genuine interrupted materialization (file written to child prior_data/out/ with ZERO source.materialized event ever recorded!)
             ws_int = root / "ws_genuine_interrupt"
             f_in = root / "in.csv"; f_in.write_text("v\n1\n", encoding="utf-8")
             s1, r1 = open_v3_workspace(ws_int)

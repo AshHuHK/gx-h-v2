@@ -95,137 +95,88 @@ def fork_workspace(snapshot_dir: Path, branch_dir: Path, *, shared_data_dir: Pat
     return dst
 
 
+def _read_cp_meta(dir_p: Path) -> dict[str, Any]:
+    meta_p = Path(dir_p).resolve() / ".gx_checkpoint.json"
+    if not meta_p.is_file(): return {}
+    try: return dict(json.loads(meta_p.read_text(encoding="utf-8")))
+    except Exception: return {}
+
+
+def _atomic_cow_replace(src_p: Path, dst_p: Path, prefix: str) -> None:
+    dst_p.parent.mkdir(parents=True, exist_ok=True)
+    tmp_p = dst_p.parent / f"{prefix}_{uuid.uuid4().hex[:8]}"
+    try:
+        _cow_copy_file(src_p, tmp_p)
+        os.replace(tmp_p, dst_p)
+    except Exception:
+        tmp_p.unlink(missing_ok=True)
+        raise
+
+
 def diff_workspace_files(snapshot_dir: Path, branch_dir: Path, *, max_file_bytes: int = _MAX_SNAPSHOT_FILE_BYTES) -> list[str]:
-    """Return sorted relative paths added, modified, or deleted in branch_dir compared to an immutable snapshot."""
-    meta_p = Path(snapshot_dir).resolve() / ".gx_checkpoint.json"
-    base_hashes: dict[str, str] = {}
-    if meta_p.is_file():
-        try:
-            base_hashes = dict(json.loads(meta_p.read_text(encoding="utf-8")).get("files") or {})
-        except Exception:
-            base_hashes = {}
+    base_hashes: dict[str, str] = dict(_read_cp_meta(snapshot_dir).get("files") or {})
     cur_files = _walk_snapshot_files(branch_dir)
-    changed: list[str] = []
-    for rel, p in cur_files.items():
-        if p.stat().st_size > max_file_bytes:
-            if rel not in base_hashes:
-                changed.append(rel)
-            continue
-        if base_hashes.get(rel) != hashlib.sha256(p.read_bytes()).hexdigest():
-            changed.append(rel)
+    changed = [
+        rel for rel, p in cur_files.items()
+        if (rel not in base_hashes if p.stat().st_size > max_file_bytes else base_hashes.get(rel) != hashlib.sha256(p.read_bytes()).hexdigest())
+    ]
     return sorted(changed + [rel for rel in base_hashes if rel not in cur_files])
 
 
 def _stream_sha256(p: Path) -> str:
     h = hashlib.sha256()
     with p.open("rb") as fh:
-        while chunk := fh.read(1024 * 1024):
-            h.update(chunk)
+        while chunk := fh.read(1024 * 1024): h.update(chunk)
     return h.hexdigest()
 
 
-def apply_workspace(
-    snapshot_dir: Path, branch_dir: Path, target_dir: Path, *, max_file_bytes: int = _MAX_SNAPSHOT_FILE_BYTES,
-) -> dict[str, Any]:
-    """3-way conflict-checked, lock-guarded, rollback-safe apply of branch edits back into target_dir."""
+def apply_workspace(snapshot_dir: Path, branch_dir: Path, target_dir: Path, *, max_file_bytes: int = _MAX_SNAPSHOT_FILE_BYTES) -> dict[str, Any]:
     snap_p, br_p, tgt_p = Path(snapshot_dir).resolve(), Path(branch_dir).resolve(), Path(target_dir).resolve()
     tgt_p.mkdir(parents=True, exist_ok=True)
     with open(tgt_p / ".gx_apply.lock", "a+") as lfh:
         fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
         try:
-            meta_p = snap_p / ".gx_checkpoint.json"
-            meta_doc = json.loads(meta_p.read_text(encoding="utf-8")) if meta_p.is_file() else {}
+            meta_doc = _read_cp_meta(snap_p)
             base_hashes: dict[str, str] = dict(meta_doc.get("files") or {})
-            base_skipped: set[str] = set(meta_doc.get("skipped_large") or ())
-            br_meta_p = br_p / ".gx_checkpoint.json"
-            br_skipped: set[str] = set((json.loads(br_meta_p.read_text(encoding="utf-8")) if br_meta_p.is_file() else {}).get("skipped_large") or ())
-            br_files = _walk_snapshot_files(br_p)
-            tgt_files = _walk_snapshot_files(tgt_p)
+            base_skipped, br_skipped = set(meta_doc.get("skipped_large") or ()), set(_read_cp_meta(br_p).get("skipped_large") or ())
+            br_files, tgt_files = _walk_snapshot_files(br_p), _walk_snapshot_files(tgt_p)
 
             def _state(p: Path | None) -> tuple[str, str | None]:
-                if p is None or not p.exists():
-                    return "MISSING", None
-                if not p.is_file():
-                    return "CONFLICT", None
-                try:
-                    return "FILE", _stream_sha256(p)
-                except OSError:
-                    return "CONFLICT", None
+                if p is None or not p.exists(): return "MISSING", None
+                try: return ("FILE", _stream_sha256(p)) if p.is_file() else ("CONFLICT", None)
+                except OSError: return "CONFLICT", None
 
-            to_write: list[tuple[str, Path, bool]] = []
-            to_delete: list[str] = []
-            conflicts: list[str] = []
+            to_write, to_delete, conflicts = [], [], []
             for rel, bp in sorted(br_files.items()):
                 bst, b_sha = _state(bp)
-                if bst != "FILE":
+                if bst != "FILE" or rel in base_skipped:
                     conflicts.append(rel)
                     continue
-                if rel in base_skipped:
-                    conflicts.append(rel)
-                    continue
-                base_sha = base_hashes.get(rel)
-                if b_sha == base_sha:
-                    continue
+                if b_sha == (base_sha := base_hashes.get(rel)): continue
                 tst, t_sha = _state(tgt_files.get(rel))
-                if tst == "CONFLICT":
-                    conflicts.append(rel)
-                    continue
-                if tst == "FILE" and t_sha == b_sha:
-                    continue
-                if (base_sha is None and tst != "MISSING") or (base_sha is not None and (tst != "FILE" or t_sha != base_sha)):
+                if tst == "FILE" and t_sha == b_sha: continue
+                if tst == "CONFLICT" or (base_sha is None and tst != "MISSING") or (base_sha is not None and (tst != "FILE" or t_sha != base_sha)):
                     conflicts.append(rel)
                     continue
                 to_write.append((rel, bp, base_sha is None))
             for rel, base_sha in sorted(base_hashes.items()):
-                if rel in br_files:
-                    continue
-                if rel in br_skipped:
-                    conflicts.append(rel)
-                    continue
+                if rel in br_files: continue
                 tst, t_sha = _state(tgt_files.get(rel))
-                if tst == "MISSING":
-                    continue
-                if tst != "FILE" or t_sha != base_sha:
-                    conflicts.append(rel)
-                    continue
-                to_delete.append(rel)
-
-            if conflicts:
-                return {"applied": False, "conflicts": sorted(dict.fromkeys(conflicts)), "added": [], "modified": [], "deleted": []}
-
-            # Back up every target file touched so any mid-apply I/O failure rolls back cleanly (keep backup if rollback fails!)
-            bak_dir = tgt_p / f".gx_apply_bak_{uuid.uuid4().hex[:8]}"
-            backups: list[tuple[str, Path | None]] = []
-            applied_ok = False
-            rollback_ok = True
+                if rel in br_skipped or (tst != "MISSING" and (tst != "FILE" or t_sha != base_sha)): conflicts.append(rel)
+                elif tst != "MISSING": to_delete.append(rel)
+            if conflicts: return {"applied": False, "conflicts": sorted(dict.fromkeys(conflicts)), "added": [], "modified": [], "deleted": []}
+            bak_dir, backups, applied_ok, rollback_ok = tgt_p / f".gx_apply_bak_{uuid.uuid4().hex[:8]}", [], False, True
             try:
-                if to_write or to_delete:
-                    bak_dir.mkdir(parents=True, exist_ok=True)
-                for rel, _src, _is_new in to_write:
+                if to_write or to_delete: bak_dir.mkdir(parents=True, exist_ok=True)
+                for rel in [r for r, _, _ in to_write] + to_delete:
                     dst_p = tgt_p / rel
                     if dst_p.is_file():
-                        bp_bak = bak_dir / rel
-                        _cow_copy_file(dst_p, bp_bak)
-                        backups.append((rel, bp_bak))
-                    else:
-                        backups.append((rel, None))
-                for rel in to_delete:
-                    dst_p = tgt_p / rel
-                    if dst_p.is_file():
-                        bp_bak = bak_dir / rel
-                        _cow_copy_file(dst_p, bp_bak)
-                        backups.append((rel, bp_bak))
+                        _cow_copy_file(dst_p, bak_dir / rel)
+                        backups.append((rel, bak_dir / rel))
+                    elif rel not in to_delete: backups.append((rel, None))
                 added, modified, deleted = [], [], []
                 for rel, src_p, is_new in to_write:
-                    dst_p = tgt_p / rel
-                    dst_p.parent.mkdir(parents=True, exist_ok=True)
-                    tmp_p = dst_p.parent / f".gx_apply_{uuid.uuid4().hex[:8]}"
-                    try:
-                        _cow_copy_file(src_p, tmp_p)
-                        os.replace(tmp_p, dst_p)
-                    except Exception:
-                        tmp_p.unlink(missing_ok=True)
-                        raise
+                    _atomic_cow_replace(src_p, tgt_p / rel, ".gx_apply")
                     (added if is_new else modified).append(rel)
                 for rel in to_delete:
                     (tgt_p / rel).unlink(missing_ok=True)
@@ -234,22 +185,13 @@ def apply_workspace(
                 return {"applied": True, "conflicts": [], "added": added, "modified": modified, "deleted": deleted}
             except Exception:
                 for rel, bp_bak in reversed(backups):
-                    dst_p = tgt_p / rel
                     try:
-                        if bp_bak is None:
-                            dst_p.unlink(missing_ok=True)
-                        elif bp_bak.is_file():
-                            dst_p.parent.mkdir(parents=True, exist_ok=True)
-                            tmp_r = dst_p.parent / f".gx_rb_{uuid.uuid4().hex[:8]}"
-                            _cow_copy_file(bp_bak, tmp_r)
-                            os.replace(tmp_r, dst_p)
-                        else:
-                            rollback_ok = False
-                    except Exception:
-                        rollback_ok = False
+                        if bp_bak is None: (tgt_p / rel).unlink(missing_ok=True)
+                        elif bp_bak.is_file(): _atomic_cow_replace(bp_bak, tgt_p / rel, ".gx_rb")
+                        else: rollback_ok = False
+                    except Exception: rollback_ok = False
                 raise
             finally:
-                if applied_ok or rollback_ok:
-                    shutil.rmtree(bak_dir, ignore_errors=True)
+                if applied_ok or rollback_ok: shutil.rmtree(bak_dir, ignore_errors=True)
         finally:
             fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)

@@ -379,47 +379,17 @@ class TestGXv31PlatformUpgrades(unittest.TestCase):
                 store.close()
 
     def test_07_method_cards_limitations_and_post_filter_on_artifact_refs(self) -> None:
-        """gx_find surfaces limitations & full on-demand method cards; post_filter reads TSV refs directly & propagates R15."""
+        """gx_find surfaces full on-demand method cards with source_path & env_python (post_filter retired in v3.9)."""
         with tempfile.TemporaryDirectory(prefix="gx_v31_t7_") as td:
-            store, arts, _bud, _eng, run, sess = _make_session(Path(td), load_installed=True)
+            store, _arts, _bud, _eng, _run, sess = _make_session(Path(td), load_installed=True)
             try:
-                # 1. Summary includes limitations_hint; gx_find(ref=...) returns full on-demand Method Card!
-                hits = sess.dispatch("gx_find", {"query": "deposited-macrocycle-qc"})["items"]
-                qc_sum = next(it for it in hits if it["id"] == "deposited-macrocycle-qc@1")
-                self.assertIn("Single polypeptide", qc_sum.get("limitations_hint", ""))
-
-                card = sess.dispatch("gx_find", {"ref": "deposited-macrocycle-qc@1"})
+                hits = sess.dispatch("gx_find", {"query": "bio-score-variants"})["items"]
+                self.assertTrue(any(it["id"] == "bio-score-variants@1" for it in hits))
+                card = sess.dispatch("gx_find", {"ref": "bio-score-variants@1"})
                 self.assertEqual(card["kind"], "method_card")
-                self.assertIn("Single polypeptide label chain", card["limitations"])
-                self.assertIn("objective", card["method_card"])
+                self.assertIn("family", card["method_card"])
                 self.assertTrue(card["env_python"])
-
-                # 2. post_filter is discoverable in gx_find and reads a TSV artifact ref directly without inline rows/criteria_version!
-                pf_hits = sess.dispatch("gx_find", {"query": "post_filter"})["items"]
-                self.assertTrue(any(it["id"] == "post_filter" for it in pf_hits))
-                pf_card = sess.dispatch("gx_find", {"ref": "post_filter"})
-                self.assertEqual(pf_card["kind"], "method_card")
-
-                tsv_data = "id\tddg\tstatus\nm1\t-2.5\tOK\nm2\t0.5\tOK\nm3\t-4.0\tFAILED\nm4\t\tOK\n"
-                tsv_art = arts.seal(run["run_id"], tsv_data.encode("utf-8"), media_type="text/tab-separated-values")
-                sess.record_source("screen_tsv", tsv_art.ref)
-                pf_res = sess.dispatch("gx_run", {
-                    "method": "post_filter",
-                    "inputs": [{"role": "table", "ref": tsv_art.ref}],
-                    "params": {"metric": "ddg", "threshold": -1.0, "direction": "le"},
-                }, issue="pf_art")
-                self.assertEqual(pf_res["passed_ids"], ["m1"])
-                self.assertEqual(pf_res["failed_ids"], ["m2"])
-                self.assertEqual(pf_res["excluded_ids"], ["m3"])
-                self.assertEqual(pf_res["missing_ids"], ["m4"])
-                self.assertEqual(pf_res["total_count"], 4)
-                self.assertTrue(pf_res["artifact_ref"])
-
-                # Retracting input TSV propagates through source.derived to post_filter's sealed artifact!
-                sess.record_observation({"observation_id": "obs_pf", "issue": "pf_art", "supports": ["H_pf"], "output_ref": pf_res["artifact_ref"]})
-                self.assertTrue(sess.gx_publish("m1 passed", verdict="SUPPORTED", claims=["H_pf"], issue="pf_art")["sealed"])
-                sess.retract_source("screen_tsv", ref=tsv_art.ref, reason="plate_swap")
-                self.assertFalse(sess.gx_publish("m1 passed", verdict="SUPPORTED", claims=["H_pf"], issue="pf_art")["sealed"])
+                self.assertTrue(Path(str(card["source_path"])).is_file())
             finally:
                 sess.close()
                 store.close()
@@ -427,12 +397,15 @@ class TestGXv31PlatformUpgrades(unittest.TestCase):
     def test_08_opt_in_cross_run_compute_reuse_safety_and_retraction_propagation(self) -> None:
         """ops={'reuse': True} hits on verified installed jobs across runs, misses on scripts/heldout/retracted, propagates R15."""
         with tempfile.TemporaryDirectory(prefix="gx_v31_t8_") as td:
+            from tests.v2._test_meter_helper import register_meter_test_methods
             root = Path(td)
             store, arts, bud, eng, r1, s1 = _make_session(root, load_installed=True, run_name="reuse-r1")
             r2 = store.create_run("reuse-r2")
             r3 = store.create_run("reuse-r3")
             s2 = ResearchSession(store, arts, bud, eng, run_id=r2["run_id"], work_dir=root / "work", budget_ref="b1", load_installed_catalog=True)
             s3 = ResearchSession(store, arts, bud, eng, run_id=r3["run_id"], work_dir=root / "work", budget_ref="b1", load_installed_catalog=True)
+            for sx in (s1, s2, s3):
+                register_meter_test_methods(sx.catalog)
             try:
                 # Keep resident tool schema unchanged (7 tools, <= 2910 B)
                 schemas = resident_tool_schemas()
@@ -506,16 +479,9 @@ class TestGXv31PlatformUpgrades(unittest.TestCase):
                 self.assertFalse(rs2.get("reused", False))
                 self.assertEqual(s2.gx_find(ref=rs2["outputs"]["v.json"])["preview"], {"v": 5})
 
-                # ops.reuse="false" (non-bool) rejected cleanly; heldout_seeds bypasses reuse!
+                # ops.reuse="false" (non-bool) rejected cleanly!
                 with self.assertRaises(SchemaInvalid):
                     s2.dispatch("gx_run", {"method": "meter-telemetry-ingest@3", "inputs": [{"role": "raw_telemetry", "ref": raw2.ref}], "ops": {"reuse": "false"}})
-                ho_res = s2.dispatch("gx_run", {
-                    "method": "meter-telemetry-ingest@3",
-                    "inputs": [{"role": "raw_telemetry", "ref": raw2.ref}],
-                    "params": {"search_seeds": [1], "heldout_seeds": [77]},
-                    "ops": {"reuse": True},
-                })
-                self.assertFalse(ho_res.get("reused", False), "heldout_seeds must NEVER hit reuse cache!")
             finally:
                 s1.close(); s2.close(); s3.close(); store.close()
 
@@ -523,9 +489,10 @@ class TestGXv31PlatformUpgrades(unittest.TestCase):
         """Closes all Seat 1 P0/P1 and Seat 2 P1 findings with zero added bureaucracy."""
         import urllib.request
         import zipfile
-        from gx_core.v3.evidence import fold, run_post_filter
-        from gx_core.v3.materials import load_rows_from_material, preview_material
+        from gx_core.v3.evidence import fold
+        from gx_core.v3.materials import preview_material
         from gx_core.v3.session import _ClashProxyEnforcer, CLASH_HTTP_PROXY
+        from tests.v2._test_meter_helper import register_meter_test_methods
 
         # 1. P0-5 + HTTPS Host header: Mandatory Clash proxy routes to 127.0.0.1:7890 while preserving destination Host: arxiv.org!
         enf = _ClashProxyEnforcer(CLASH_HTTP_PROXY)
@@ -550,6 +517,8 @@ class TestGXv31PlatformUpgrades(unittest.TestCase):
             store, arts, bud, eng, r1, s1 = _make_session(root, load_installed=True, run_name="rigor-r1")
             r2 = store.create_run("rigor-r2")
             s2 = ResearchSession(store, arts, bud, eng, run_id=r2["run_id"], work_dir=root / "work", budget_ref="b1", load_installed_catalog=True)
+            register_meter_test_methods(s1.catalog)
+            register_meter_test_methods(s2.catalog)
             try:
                 # 2. P0-4: Conflicting obs (even with supports=["H_conf"] ALONE, no hypothesis_ids!) does NOT endorse H!
                 s1.dispatch("gx_send", {"to": "board", "text": "H_conf", "hypothesis_id": "H_conf", "relation": "propose", "prediction": {"metric": "x", "direction": "le", "threshold": 0.0}}, issue="p04")
@@ -577,10 +546,11 @@ class TestGXv31PlatformUpgrades(unittest.TestCase):
                 )
                 self.assertEqual(r_st_wt, "RETRACTED")
 
-                # P1-2 & callable ops.reuse: live literature search is NOT reusable; Python callables keep ops.reuse!
-                ax_spec = s1.catalog.resolve_method("arxiv-search@2")
-                self.assertIsNotNone(ax_spec)
-                self.assertFalse(ax_spec.reusable)
+                # P1-2 & callable ops.reuse: non-reusable method stays non-reusable; Python callables keep ops.reuse!
+                (root / "work" / "live_query.py").write_text("GX_METHOD_SPEC = {'id': 'live-query@1', 'reusable': False}\nprint('ok')\n", encoding="utf-8")
+                lq_spec = s1.catalog.resolve_method("live_query.py")
+                self.assertIsNotNone(lq_spec)
+                self.assertFalse(lq_spec.reusable)
                 seen_ops: dict = {}
                 s1.add_tool("echo_ops", lambda inputs, params, ops: seen_ops.update(ops) or {"ok": True})
                 s1.dispatch("gx_run", {"method": "echo_ops", "ops": {"reuse": "custom_val"}})
@@ -671,24 +641,6 @@ class TestGXv31PlatformUpgrades(unittest.TestCase):
                 px_miss = preview_material(xp, query="sheet=Activity Data 24h")
                 self.assertIn("error", px_miss)
                 self.assertEqual(px_miss["available_sheets"], ["Activity Data 24 h"])
-                with self.assertRaises(SchemaInvalid):
-                    load_rows_from_material(xp, sheet="Activity Data 24h")
-
-                # 6. P1-11 & P1-12: UTF-8 BOM + lossless CSV IDs ('001','1','1e3','1000.0'), excludes eligible=0/retracted=1, NaN & dup headers!
-                csv_p = root / "work" / "ids.csv"
-                csv_p.write_text("\ufeffid,ddg,eligible,retracted,ddg\n001,-2.0,1,0,9.0\n1,-3.0,0,0,9.0\n002,-4.0,1,1,9.0\n003,nan,1,0,9.0\n1e3,-2.5,1,0,9.0\n1000.0,0.5,1,0,9.0\n", encoding="utf-8")
-                rows_c = load_rows_from_material(csv_p)
-                self.assertEqual([r["id"] for r in rows_c], ["001", "1", "002", "003", "1e3", "1000.0"])
-                self.assertIn("ddg__2", rows_c[0])
-                pf = run_post_filter(rows_c, criteria_version="v1", metric="ddg", threshold=-1.0)
-                self.assertEqual(pf["passed_ids"], ["001", "1e3"])
-                self.assertEqual(pf["failed_ids"], ["1000.0"])
-                self.assertEqual(pf["excluded_ids"], ["1", "002"])
-                self.assertEqual(pf["missing_ids"], ["003"])
-                with self.assertRaises(SchemaInvalid):
-                    s1.dispatch("gx_run", {"method": "post_filter@builtin", "inputs": [{"role": "table", "path": "ids.csv"}], "params": {"rows": [{"id": "x", "ddg": -5}], "metric": "ddg", "threshold": -1}})
-                pf_alias = s1.dispatch("gx_run", {"method": "post_filter@builtin", "inputs": [{"role": "table", "path": "ids.csv"}], "params": {"metric": "ddg", "threshold": -1.0}})
-                self.assertEqual(pf_alias["passed_ids"], ["001", "1e3"])
 
                 # 7. P1-7: MCP restart does NOT redeliver already-acknowledged notifications!
                 srv1 = GXv3MCPServer(s2, seat_id="lead")

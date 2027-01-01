@@ -1,46 +1,27 @@
 """Minimal pure-stdlib MCP stdio server exposing GX v3's 7 tools to Codex OAuth / Kimi / any MCP brain (zero p0, zero bio imports)."""
 from __future__ import annotations
 
-import argparse
-import json
-import os
+import argparse, json, os, re, shutil, subprocess, sys, uuid
 from pathlib import Path
-import re
-import shutil
-import subprocess
-import sys
 from typing import Any, Mapping
-import uuid
 
 from .evidence import compact_publish_receipt
 from .session import CLASH_HTTP_PROXY, CLASH_SOCKS_PROXY, ResearchSession, persist_subagent_completion, sync_steer_inbox
 
 
-def resolve_child_route(
-    req_model: str | None, req_effort: str | None, *, default_model: str, default_effort: str,
-) -> dict[str, Any]:
+def resolve_child_route(req_model: str | None, req_effort: str | None, *, default_model: str, default_effort: str) -> dict[str, Any]:
     """Resolve heterogeneous child model/backend routing without adding bureaucracy or core model locks."""
-    raw_m = str(req_model or "").strip()
-    eff_effort = str(req_effort or default_effort or "high").strip() or "high"
-    routes_env = os.environ.get("GX_MODEL_ROUTES")
-    if raw_m and routes_env:
+    raw_m, eff_effort = str(req_model or "").strip(), str(req_effort or default_effort or "high").strip() or "high"
+    if raw_m and (routes_env := os.environ.get("GX_MODEL_ROUTES")):
         try:
             rmap = json.loads(routes_env)
-            if isinstance(rmap, Mapping) and raw_m in rmap and isinstance(rmap[raw_m], Mapping):
+            if isinstance(rmap, Mapping) and isinstance(rmap.get(raw_m), Mapping):
                 cfg = dict(rmap[raw_m])
-                return {
-                    "backend": str(cfg.get("backend") or "api").strip().lower(),
-                    "model": str(cfg.get("model") or raw_m).strip(),
-                    "effort": str(req_effort or cfg.get("effort") or eff_effort).strip(),
-                    "base_url": cfg.get("base_url"),
-                    "api_key_env": cfg.get("api_key_env"),
-                }
-        except Exception:
-            pass
-    if raw_m.startswith("api:"):
-        return {"backend": "api", "model": raw_m[4:].strip() or default_model, "effort": eff_effort, "base_url": None, "api_key_env": None}
-    if raw_m.startswith("codex:"):
-        return {"backend": "codex", "model": raw_m[6:].strip() or default_model, "effort": eff_effort, "base_url": None, "api_key_env": None}
+                return {"backend": str(cfg.get("backend") or "api").strip().lower(), "model": str(cfg.get("model") or raw_m).strip(), "effort": str(req_effort or cfg.get("effort") or eff_effort).strip(), "base_url": cfg.get("base_url"), "api_key_env": cfg.get("api_key_env")}
+        except Exception: pass
+    if raw_m.startswith(("api:", "codex:")):
+        bk, rest = raw_m.split(":", 1)
+        return {"backend": bk, "model": rest.strip() or default_model, "effort": eff_effort, "base_url": None, "api_key_env": None}
     low_m = raw_m.lower()
     if low_m.startswith(("deepseek", "kimi", "moonshot", "claude", "qwen", "gemini")):
         key_env = "DEEPSEEK_API_KEY" if low_m.startswith("deepseek") else ("KIMI_API_KEY" if low_m.startswith(("kimi", "moonshot")) else None)
@@ -49,47 +30,23 @@ def resolve_child_route(
     return {"backend": "codex", "model": raw_m or default_model, "effort": eff_effort, "base_url": None, "api_key_env": None}
 
 
-def _mark_gpu_lease_launching(gpu_lease: Mapping[str, Any] | None) -> None:
-    """Transition seat GPU slots out of RESERVED BEFORE Popen so reconcile() can NEVER release via never_started."""
+def _gpu_lease_op(gpu_lease: Mapping[str, Any] | None, action: str, *, pid: int = 0, pgid: int = 0, never_started: bool = False) -> None:
     if not isinstance(gpu_lease, Mapping) or not gpu_lease.get("db_path") or not gpu_lease.get("job_id"):
         return
     from ..v2.gpu_allocator import GpuAllocator
-    alloc = GpuAllocator(Path(str(gpu_lease["db_path"])))
     try:
-        alloc.bind_job_slots(str(gpu_lease["job_id"]), list(gpu_lease.get("slots") or ()), {"launching": True}, state="RUNNING")
-    finally:
-        alloc.close()
-
-
-def _bind_gpu_lease_spec(gpu_lease: Mapping[str, Any] | None, *, pid: int, pgid: int) -> None:
-    if not isinstance(gpu_lease, Mapping) or not gpu_lease.get("db_path") or not gpu_lease.get("job_id"):
-        return
-    from ..capabilities import procs
-    from ..v2.gpu_allocator import GpuAllocator
-    ticks = procs.process_start_ticks(pid, raise_unreadable=False)
-    alloc = GpuAllocator(Path(str(gpu_lease["db_path"])))
-    try:
-        alloc.bind_job_slots(
-            str(gpu_lease["job_id"]), list(gpu_lease.get("slots") or ()),
-            {"runner_pid": int(pid), "runner_started": ticks, "tool_pid": int(pid), "tool_started": ticks, "pgid": int(pgid)},
-            state="RUNNING",
-        )
-    finally:
-        alloc.close()
-
-
-def _release_gpu_lease_spec(gpu_lease: Mapping[str, Any] | None, *, never_started: bool = False) -> None:
-    if not isinstance(gpu_lease, Mapping) or not gpu_lease.get("db_path") or not gpu_lease.get("job_id"):
-        return
-    try:
-        from ..v2.gpu_allocator import GpuAllocator
         alloc = GpuAllocator(Path(str(gpu_lease["db_path"])))
         try:
-            alloc.release_job_slots(str(gpu_lease["job_id"]), list(gpu_lease.get("slots") or ()), never_started=never_started)
-        finally:
-            alloc.close()
+            jid, slots = str(gpu_lease["job_id"]), list(gpu_lease.get("slots") or ())
+            if action == "launching": alloc.bind_job_slots(jid, slots, {"launching": True}, state="RUNNING")
+            elif action == "bind":
+                from ..capabilities import procs
+                ticks = procs.process_start_ticks(pid, raise_unreadable=False)
+                alloc.bind_job_slots(jid, slots, {"runner_pid": int(pid), "runner_started": ticks, "tool_pid": int(pid), "tool_started": ticks, "pgid": int(pgid)}, state="RUNNING")
+            elif action == "release": alloc.release_job_slots(jid, slots, never_started=never_started)
+        finally: alloc.close()
     except Exception:
-        pass
+        if action != "release": raise
 
 
 def _run_api_child_inproc(
@@ -123,15 +80,15 @@ def _run_api_child_isolated(
     sub_dir.mkdir(parents=True, exist_ok=True)
     sp = sub_dir / f"api_{spec_doc['seat_id']}_{uuid.uuid4().hex[:8]}.json"
     sp.write_text(json.dumps(dict(spec_doc), ensure_ascii=False), encoding="utf-8")
-    _mark_gpu_lease_launching(spec_doc.get("gpu_lease"))
+    _gpu_lease_op(spec_doc.get("gpu_lease"), "launching")
     p = subprocess.Popen(
         [sys.executable, "-B", "-m", "gx_core.v3.mcp_server", "--run-api-child", str(sp)],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         cwd=str(cwd), env={**env, "PYTHONPATH": py_path}, start_new_session=True,
     )
-    _bind_gpu_lease_spec(spec_doc.get("gpu_lease"), pid=p.pid, pgid=p.pid)
+    _gpu_lease_op(spec_doc.get("gpu_lease"), "bind", pid=p.pid, pgid=p.pid)
     out_s, err_s = p.communicate()
-    _release_gpu_lease_spec(spec_doc.get("gpu_lease"), never_started=False)
+    _gpu_lease_op(spec_doc.get("gpu_lease"), "release", never_started=False)
     sp.unlink(missing_ok=True)
     try:
         return json.loads((out_s or "").strip().splitlines()[-1])
@@ -140,51 +97,32 @@ def _run_api_child_isolated(
 
 
 def _parse_codex_tokens(stdout: str = "", stderr: str = "") -> int | None:
-    pat = r"(?im)^tokens used\s*\r?\n\s*([0-9,]+)\s*$"
     for txt in (stderr, stdout):
-        if not txt:
-            continue
-        vals = re.findall(pat, txt)
-        if vals:
+        if txt and (vals := re.findall(r"(?im)^tokens used\s*\r?\n\s*([0-9,]+)\s*$", txt)):
             return int(vals[-1].replace(",", ""))
     return None
 
 
 def _parse_codex_session_id(stdout: str = "", stderr: str = "") -> str | None:
     for txt in (stderr, stdout):
-        if not txt:
-            continue
-        m = re.search(r'(?im)^session id:\s*([0-9a-f-]{8,})\s*$', txt) or re.search(r'"thread_id"\s*:\s*"([^"]+)"', txt)
-        if m:
+        if txt and (m := (re.search(r'(?im)^session id:\s*([0-9a-f-]{8,})\s*$', txt) or re.search(r'"thread_id"\s*:\s*"([^"]+)"', txt))):
             return m.group(1).strip()
     return None
 
 
 def build_codex_env(*, codex_home: Path | str | None = None, extra: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Build mandatory Clash-proxied subprocess environment for Codex Lead, child seats & detached reapers."""
-    env = {
-        **os.environ,
-        "PYTHONDONTWRITEBYTECODE": "1",
-        "HTTP_PROXY": os.environ.get("HTTP_PROXY") or CLASH_HTTP_PROXY,
-        "HTTPS_PROXY": os.environ.get("HTTPS_PROXY") or CLASH_HTTP_PROXY,
-        "ALL_PROXY": os.environ.get("ALL_PROXY") or CLASH_SOCKS_PROXY,
-        "NO_PROXY": "localhost,127.0.0.1,::1",
-    }
-    if codex_home:
-        env["CODEX_HOME"] = str(Path(codex_home).resolve())
-    if extra:
-        env.update(extra)
+    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "HTTP_PROXY": os.environ.get("HTTP_PROXY") or CLASH_HTTP_PROXY, "HTTPS_PROXY": os.environ.get("HTTPS_PROXY") or CLASH_HTTP_PROXY, "ALL_PROXY": os.environ.get("ALL_PROXY") or CLASH_SOCKS_PROXY, "NO_PROXY": "localhost,127.0.0.1,::1"}
+    if codex_home: env["CODEX_HOME"] = str(Path(codex_home).resolve())
+    if extra: env.update(extra)
     return env
 
 
 def _prepare_blind_codex_home(seat_dir: Path, source_home: Path | None) -> Path:
-    """Create a session-free CODEX_HOME for blind seats containing auth only (zero saved threads/history)."""
     src = Path(source_home).resolve() if source_home else Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex")).resolve()
     dst = (seat_dir / ".codex_blind").resolve()
     dst.mkdir(parents=True, exist_ok=True)
     for fname in ("auth.json", "config.toml"):
-        if (src / fname).is_file():
-            shutil.copy2(src / fname, dst / fname)
+        if (src / fname).is_file(): shutil.copy2(src / fname, dst / fname)
     return dst
 
 
@@ -204,7 +142,7 @@ def build_codex_exec_cmd(
         mcp_args.extend(["--work-dir", str(Path(work_dir_override).resolve())])
     if codex_home:
         mcp_args.extend(["--codex-home", str(Path(codex_home).resolve())])
-    fwd_env = {k: os.environ[k] for k in ("GX_STATION_HOME", "GX_GLOBAL_CACHE", "GX_AUTO_REUSE", "GX_PASSIVE_LESSONS", "GX_GPU_LOCK_DB", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY") if os.environ.get(k)}
+    fwd_env = {k: os.environ[k] for k in ("GX_STATION_HOME", "GX_GLOBAL_CACHE", "GX_AUTO_REUSE", "GX_GPU_LOCK_DB", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY") if os.environ.get(k)}
     if (fwd_env.get("GX_STATION_HOME") or fwd_env.get("GX_GLOBAL_CACHE")) and "GX_AUTO_REUSE" not in os.environ:
         fwd_env["GX_AUTO_REUSE"] = "1"
     mcp_cfg = [
@@ -313,13 +251,13 @@ def make_codex_child_runner(
                 "gpu_uuids": gpu_uuids, "gpu_lease": info.get("gpu_lease"),
             }
             spec_path.write_text(json.dumps(spec_doc, ensure_ascii=False), encoding="utf-8")
-            _mark_gpu_lease_launching(info.get("gpu_lease"))
+            _gpu_lease_op(info.get("gpu_lease"), "launching")
             p_bg = subprocess.Popen(
                 [py_exe, "-B", "-m", "gx_core.v3.mcp_server", "--run-child-detached", str(spec_path)],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 cwd=str(cwd), env={**env, "PYTHONPATH": py_path}, start_new_session=True,
             )
-            _bind_gpu_lease_spec(info.get("gpu_lease"), pid=p_bg.pid, pgid=p_bg.pid)
+            _gpu_lease_op(info.get("gpu_lease"), "bind", pid=p_bg.pid, pgid=p_bg.pid)
             return {"seat_id": child_seat_id, "blind": blind, "detached": True, "pid": p_bg.pid, "backend": route["backend"], "model": route["model"]}
 
         if route["backend"] == "api":
@@ -336,11 +274,11 @@ def make_codex_child_runner(
                 workspace=workspace.resolve(), run_id=run_id, child_seat_id=child_seat_id, question=prompt,
                 cwd=(cwd if info.get("work_dir") and not blind else None), blind=blind, route=route, opened_event_id=oeid_val,
             )
-        _mark_gpu_lease_launching(info.get("gpu_lease"))
+        _gpu_lease_op(info.get("gpu_lease"), "launching")
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=str(cwd), env=env, start_new_session=True)
-        _bind_gpu_lease_spec(info.get("gpu_lease"), pid=proc.pid, pgid=proc.pid)
+        _gpu_lease_op(info.get("gpu_lease"), "bind", pid=proc.pid, pgid=proc.pid)
         out_s, err_s = proc.communicate(input=prompt)
-        _release_gpu_lease_spec(info.get("gpu_lease"), never_started=False)
+        _gpu_lease_op(info.get("gpu_lease"), "release", never_started=False)
         toks = _parse_codex_tokens(out_s or "", err_s or "")
         tid = None if blind else _parse_codex_session_id(out_s or "", err_s or "")
         return {
@@ -362,42 +300,30 @@ def _run_detached_child_spec(spec_path: Path) -> int:
     extra_env = {"CUDA_VISIBLE_DEVICES": str(spec["gpu_uuids"])} if (spec.get("gpu_uuids") and not spec.get("blind")) else None
     env = build_codex_env(codex_home=spec.get("codex_home"), extra=extra_env)
     rc: int | None = None
-    out_tail = ""
-    err_tail = ""
-    err_msg: str | None = None
-    toks: int | None = None
-    tid: str | None = None
-    ecp_id: str | None = None
-    ecp_path: str | None = None
-    ch_files: list[str] = []
-    child_started = False
+    out_tail, err_tail, err_msg, toks, tid, ecp_id, ecp_path, ch_files, child_started = "", "", None, None, None, None, None, [], False
     try:
         if spec.get("backend") == "api" and isinstance(spec.get("route"), Mapping):
             child_started = True
-            _bind_gpu_lease_spec(spec.get("gpu_lease"), pid=os.getpid(), pgid=os.getpgrp())
+            _gpu_lease_op(spec.get("gpu_lease"), "bind", pid=os.getpid(), pgid=os.getpgrp())
             res_api = _run_api_child_inproc(
                 workspace=Path(str(spec.get("workspace") or Path(str(spec["db_path"])).parent)),
                 run_id=str(spec["run_id"]), child_seat_id=str(spec["seat_id"]), question=str(spec["prompt"]),
                 cwd=(Path(str(spec["work_dir"])) if spec.get("work_dir") else None),
                 blind=bool(spec.get("blind", False)), route=spec["route"], opened_event_id=spec.get("opened_event_id"),
             )
-            rc = int(res_api.get("returncode") or 0)
-            out_tail = str(res_api.get("output_tail") or "")[-2000:]
+            rc, out_tail = int(res_api.get("returncode") or 0), str(res_api.get("output_tail") or "")[-2000:]
         else:
             proc = subprocess.Popen(list(spec["cmd"]), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=spec.get("cwd") or None, env=env, start_new_session=True)
             child_started = True
-            _bind_gpu_lease_spec(spec.get("gpu_lease"), pid=proc.pid, pgid=proc.pid)
+            _gpu_lease_op(spec.get("gpu_lease"), "bind", pid=proc.pid, pgid=proc.pid)
             out_s, err_s = proc.communicate(input=str(spec["prompt"]))
-            rc = int(proc.returncode)
-            out_tail = (out_s or "")[-2000:]
-            err_tail = (err_s or "")[-1000:] if rc != 0 else ""
+            rc, out_tail, err_tail = int(proc.returncode), (out_s or "")[-2000:], ((err_s or "")[-1000:] if proc.returncode != 0 else "")
             toks = _parse_codex_tokens(out_s or "", err_s or "")
-            if not spec.get("blind"):
-                tid = _parse_codex_session_id(out_s or "", err_s or "")
+            tid = None if spec.get("blind") else _parse_codex_session_id(out_s or "", err_s or "")
     except Exception as exc:
         err_msg = f"{type(exc).__name__}: {exc}"
     finally:
-        _release_gpu_lease_spec(spec.get("gpu_lease"), never_started=not child_started)
+        _gpu_lease_op(spec.get("gpu_lease"), "release", never_started=not child_started)
     if not spec.get("blind") and spec.get("work_dir") and spec.get("base_checkpoint_path") and spec.get("workspaces_root"):
         try:
             from .workspaces import diff_workspace_files, snapshot_workspace
@@ -441,49 +367,29 @@ class GXv3MCPServer:
         seat = self.session._seat(self.seat_id)
         blind = bool(seat["blind"])
         if not blind:
-            try:
-                self.session._reconcile_and_pump()
-            except Exception:
-                pass
-        notes: list[str] = []
-        ack_keys: list[str] = []
-        eids: list[int] = []
+            try: self.session._reconcile_and_pump()
+            except Exception: pass
+        notes, ack_keys, eids = [], [], []
         self._pending_bind_opened_eid = None
-        completed_opened_eids: set[int] = set()
-        legacy_completed_max_eid: dict[str, int] = {}
+        completed_opened_eids, legacy_completed_max_eid = set(), {}
         if self.seat_id == "lead":
-            for r in self.session.store.conn.execute(
-                "SELECT event_id, subject_id, payload_json FROM events WHERE run_id=? AND kind='subagent.completed' AND subject_id IS NOT NULL",
-                (self.session.run_id,),
-            ).fetchall():
-                try:
-                    cp = json.loads(r["payload_json"])
-                except Exception:
-                    cp = {}
+            for r in self.session.store.conn.execute("SELECT event_id, subject_id, payload_json FROM events WHERE run_id=? AND kind='subagent.completed' AND subject_id IS NOT NULL", (self.session.run_id,)).fetchall():
+                try: cp = json.loads(r["payload_json"])
+                except Exception: cp = {}
                 oeid = cp.get("opened_event_id") if isinstance(cp, Mapping) else None
-                if isinstance(oeid, int):
-                    completed_opened_eids.add(oeid)
-                else:
-                    sid_r = str(r["subject_id"])
-                    legacy_completed_max_eid[sid_r] = max(legacy_completed_max_eid.get(sid_r, 0), int(r["event_id"]))
-        # Read durable unacknowledged outbox rows so MCP server restarts NEVER redeliver acknowledged notifications!
+                if isinstance(oeid, int): completed_opened_eids.add(oeid)
+                else: legacy_completed_max_eid[str(r["subject_id"])] = max(legacy_completed_max_eid.get(str(r["subject_id"]), 0), int(r["event_id"]))
         for ob in self.session.store.pending_outbox(self.session.run_id):
             eid = int(ob["event_id"])
-            if eid in self._delivered_eids:
-                continue
+            if eid in self._delivered_eids: continue
             k, p, okey = ob["kind"], ob["payload"], str(ob["idempotency_key"])
             if k in ("subagent.spawned", "module.opened"):
                 target_sid = str(p.get("seat_id") or "")
-                # Exact generation match when opened_event_id is recorded (safe under overlapping module reopens!); legacy fallback for older DBs.
-                reconciled_by_lead = (self.seat_id == "lead") and (
-                    (eid in completed_opened_eids) or (legacy_completed_max_eid.get(target_sid, 0) > eid)
-                )
+                reconciled_by_lead = (self.seat_id == "lead") and ((eid in completed_opened_eids) or (legacy_completed_max_eid.get(target_sid, 0) > eid))
                 child_matches = False
                 if self.seat_id != "lead" and target_sid == self.seat_id:
-                    if self._bound_opened_event_id is not None:
-                        child_matches = (eid == self._bound_opened_event_id)
+                    if self._bound_opened_event_id is not None: child_matches = (eid == self._bound_opened_event_id)
                     elif self._pending_bind_opened_eid is None:
-                        # Latch onto the first/oldest opening for this child process so it NEVER consumes future module generations!
                         self._pending_bind_opened_eid = eid
                         child_matches = True
                 if child_matches or reconciled_by_lead:
@@ -493,23 +399,18 @@ class GXv3MCPServer:
                 if self.session.is_stale_sender_message(p): continue
                 min_gen = self._bound_opened_event_id if self._bound_opened_event_id is not None else self._pending_bind_opened_eid
                 if self.seat_id != "lead" and min_gen is not None:
-                    nxt_row = self.session.store.conn.execute(
-                        "SELECT MIN(event_id) AS mn FROM events WHERE run_id=? AND kind IN ('subagent.spawned','module.opened') AND subject_id=? AND event_id>?",
-                        (self.session.run_id, self.seat_id, int(min_gen)),
-                    ).fetchone()
+                    nxt_row = self.session.store.conn.execute("SELECT MIN(event_id) AS mn FROM events WHERE run_id=? AND kind IN ('subagent.spawned','module.opened') AND subject_id=? AND event_id>?", (self.session.run_id, self.seat_id, int(min_gen))).fetchone()
                     nxt_gen = int(nxt_row["mn"]) if (nxt_row and nxt_row["mn"] is not None) else None
                     if eid < min_gen or (nxt_gen is not None and eid >= nxt_gen): continue
                 notes.append(f"[Inbox from {p.get('from')}]: {p.get('text')} (refs={p.get('refs') or []})")
                 eids.append(eid)
-                if p.get("to") == self.seat_id or (p.get("to") == "all" and self.seat_id == "lead"):
-                    ack_keys.append(okey)
+                if p.get("to") == self.seat_id or (p.get("to") == "all" and self.seat_id == "lead"): ack_keys.append(okey)
             elif not blind and k == "job.terminal" and self.seat_id == "lead":
                 notes.append(self.session.format_job_notification(p))
                 eids.append(eid)
                 ack_keys.append(okey)
             elif k == "subagent.completed" and p.get("parent") == self.seat_id:
-                raw_tail = str(p.get("output_tail") or p.get("error") or p.get("stderr_tail") or "")
-                tail = raw_tail[-500:]
+                tail = str(p.get("output_tail") or p.get("error") or p.get("stderr_tail") or "")[-500:]
                 notes.append(f"[Subagent finished]: seat_id={p.get('seat_id')} status={p.get('status')} rc={p.get('returncode')} tail={tail}")
                 eids.append(eid)
                 ack_keys.append(okey)
@@ -520,56 +421,30 @@ class GXv3MCPServer:
         if self._bound_opened_event_id is None and self._pending_bind_opened_eid is not None:
             self._bound_opened_event_id = self._pending_bind_opened_eid
         self._pending_bind_opened_eid = None
-        for okey in ack_keys:
-            self.session.store.ack(okey)
+        for okey in ack_keys: self.session.store.ack(okey)
         if ack_keys and self.seat_id == "lead":
-            try:
-                sync_steer_inbox(self.session.work_dir, self.session.store, self.session.run_id)
-            except Exception:
-                pass
+            try: sync_steer_inbox(self.session.work_dir, self.session.store, self.session.run_id)
+            except Exception: pass
 
     def handle_request(self, msg: Mapping[str, Any], *, auto_ack: bool = True) -> dict[str, Any] | None:
-        self._pending_ack_keys = []
-        self._pending_ack_eids: list[int] = []
-        method = str(msg.get("method") or "")
-        req_id = msg.get("id")
+        self._pending_ack_keys, self._pending_ack_eids = [], []
+        method, req_id = str(msg.get("method") or ""), msg.get("id")
         params = msg.get("params") if isinstance(msg.get("params"), Mapping) else {}
-
-        if req_id is None and method.startswith("notifications/"):
-            return None
+        if req_id is None and method.startswith("notifications/"): return None
         if method == "initialize":
-            proto = str(params.get("protocolVersion") or "2024-11-05")
-            return {
-                "jsonrpc": "2.0", "id": req_id,
-                "result": {
-                    "protocolVersion": proto,
-                    "capabilities": {"tools": {"listChanged": False}},
-                    "serverInfo": {"name": "gx-v3", "version": "3.0.0"},
-                },
-            }
-        if method == "ping":
-            return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": str(params.get("protocolVersion") or "2024-11-05"), "capabilities": {"tools": {"listChanged": False}}, "serverInfo": {"name": "gx-v3", "version": "3.0.0"}}}
+        if method == "ping": return {"jsonrpc": "2.0", "id": req_id, "result": {}}
         if method == "tools/list":
-            tools = [
-                {"name": t["name"], "description": t.get("description", ""), "inputSchema": t["inputSchema"]}
-                for t in self.session.tool_schemas(seat_id=self.seat_id)
-            ]
-            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": tools}}
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": [{"name": t["name"], "description": t.get("description", ""), "inputSchema": t["inputSchema"]} for t in self.session.tool_schemas(seat_id=self.seat_id)]}}
         if method == "tools/call":
-            tname = str(params.get("name") or "")
-            targs = params.get("arguments") if isinstance(params.get("arguments"), Mapping) else {}
+            tname, targs = str(params.get("name") or ""), (params.get("arguments") if isinstance(params.get("arguments"), Mapping) else {})
             try:
                 res = self.session.dispatch(tname, targs, seat_id=self.seat_id, issue=self.issue, opened_event_id=self._bound_opened_event_id)
-                if tname == "gx_publish" and isinstance(res, Mapping):
-                    res = compact_publish_receipt(res)
+                if tname == "gx_publish" and isinstance(res, Mapping): res = compact_publish_receipt(res)
                 notes, ack_keys, eids = self._collect_notifications()
-                if notes:
-                    res = {**res, "_gx_notifications": notes}
-                if auto_ack:
-                    self._commit_acks(ack_keys, eids)
-                else:
-                    self._pending_ack_keys = ack_keys
-                    self._pending_ack_eids = eids
+                if notes: res = {**res, "_gx_notifications": notes}
+                if auto_ack: self._commit_acks(ack_keys, eids)
+                else: self._pending_ack_keys, self._pending_ack_eids = ack_keys, eids
                 mcp_img = res.pop("_mcp_image", None) if isinstance(res, dict) else None
                 content: list[dict[str, Any]] = [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}]
                 if isinstance(mcp_img, Mapping) and mcp_img.get("data") and mcp_img.get("mimeType"):
@@ -580,64 +455,37 @@ class GXv3MCPServer:
         return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
 
     def serve_stdio(self) -> None:
-        """Serve MCP JSON-RPC 2.0 on stdin/stdout (supports both newline-delimited JSON and Content-Length framing)."""
-        inp = sys.stdin.buffer
-        out = sys.stdout.buffer
-        while True:
-            line = inp.readline()
-            if not line:
-                break
-            stripped = line.strip()
-            if not stripped:
-                continue
-            framed = False
-            if stripped.lower().startswith(b"content-length:"):
-                framed = True
+        inp, out = sys.stdin.buffer, sys.stdout.buffer
+        while line := inp.readline():
+            if not (stripped := line.strip()): continue
+            if framed := stripped.lower().startswith(b"content-length:"):
                 length = int(stripped.split(b":", 1)[1].strip())
-                while True:
-                    hdr = inp.readline()
-                    if not hdr or hdr in (b"\r\n", b"\n"):
-                        break
+                while (hdr := inp.readline()) and hdr not in (b"\r\n", b"\n"): pass
                 raw = inp.read(length)
-            else:
-                raw = stripped
-            try:
-                req = json.loads(raw.decode("utf-8"))
-            except Exception:
-                continue
-            resp = self.handle_request(req, auto_ack=False)
-            if resp is None:
-                continue
+            else: raw = stripped
+            try: req = json.loads(raw.decode("utf-8"))
+            except Exception: continue
+            if (resp := self.handle_request(req, auto_ack=False)) is None: continue
             body = json.dumps(resp, ensure_ascii=False).encode("utf-8")
-            if framed:
-                out.write(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body)
-            else:
-                out.write(body + b"\n")
+            out.write((f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body) if framed else (body + b"\n"))
             out.flush()
-            # Commit outbox acknowledgments ONLY AFTER stdout write + flush succeeded (prevents BrokenPipe loss!)
             if self._pending_ack_keys or self._pending_ack_eids:
                 self._commit_acks(self._pending_ack_keys, self._pending_ack_eids)
-                self._pending_ack_keys = []
-                self._pending_ack_eids = []
+                self._pending_ack_keys, self._pending_ack_eids = [], []
 
 
 def main(argv: list[str] | None = None) -> int:
     from .cli import open_v3_workspace
 
     ap = argparse.ArgumentParser(prog="gx-v3-mcp", description="GX v3 7-tool MCP stdio server")
-    ap.add_argument("--workspace")
-    ap.add_argument("--run-id")
-    ap.add_argument("--seat-id", default="lead")
-    ap.add_argument("--issue", default="default")
-    ap.add_argument("--opened-event-id", type=int, default=None)
-    ap.add_argument("--work-dir")
-    ap.add_argument("--model", default="gpt-6.3-astra")
-    ap.add_argument("--effort", default="max")
-    ap.add_argument("--codex-home")
-    ap.add_argument("--run-child-detached", help="Internal detached background subagent reaper spec JSON")
-    ap.add_argument("--run-api-child", help="Internal isolated subprocess API child spec JSON")
+    for flag, kw in (
+        ("--workspace", {}), ("--run-id", {}), ("--seat-id", {"default": "lead"}), ("--issue", {"default": "default"}),
+        ("--opened-event-id", {"type": int, "default": None}), ("--work-dir", {}),
+        ("--model", {"default": "gpt-6.3-astra"}), ("--effort", {"default": "max"}), ("--codex-home", {}),
+        ("--run-child-detached", {}), ("--run-api-child", {}),
+    ):
+        ap.add_argument(flag, **kw)
     args = ap.parse_args(argv)
-
     if args.run_child_detached:
         return _run_detached_child_spec(Path(args.run_child_detached))
     if args.run_api_child:
@@ -651,22 +499,9 @@ def main(argv: list[str] | None = None) -> int:
         return int(out_api.get("returncode") or 0)
     if not args.workspace:
         ap.error("--workspace is required")
-
-    sess, rid = open_v3_workspace(
-        Path(args.workspace), run_id=args.run_id,
-        work_dir_override=(Path(args.work_dir) if args.work_dir else None),
-    )
+    sess, rid = open_v3_workspace(Path(args.workspace), run_id=args.run_id, work_dir_override=(Path(args.work_dir) if args.work_dir else None))
     try:
-        sess.set_child_runner(
-            make_codex_child_runner(
-                workspace=Path(args.workspace).resolve(),
-                run_id=rid,
-                model=args.model,
-                effort=args.effort,
-                codex_home=Path(args.codex_home) if args.codex_home else None,
-                work_dir=sess.work_dir,
-            )
-        )
+        sess.set_child_runner(make_codex_child_runner(workspace=Path(args.workspace).resolve(), run_id=rid, model=args.model, effort=args.effort, codex_home=(Path(args.codex_home) if args.codex_home else None), work_dir=sess.work_dir))
         GXv3MCPServer(sess, seat_id=args.seat_id, issue=args.issue, opened_event_id=args.opened_event_id).serve_stdio()
     finally:
         sess.close()

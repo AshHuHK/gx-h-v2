@@ -16,9 +16,12 @@ _REF_MENTION_RE = re.compile(
 
 
 def sniff_image_mime(raw: bytes) -> str | None:
-    if raw[:8] == b"\x89PNG\r\n\x1a\n": return "image/png"
-    if raw[:3] == b"\xff\xd8\xff": return "image/jpeg"
-    if raw[:6] in (b"GIF87a", b"GIF89a"): return "image/gif"
+    if raw[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if raw[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if raw[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
     return "image/webp" if (len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP") else None
 
 
@@ -27,17 +30,21 @@ def _is_pdf(path: Path, head: bytes, media_type: str) -> bool:
 
 
 def _is_xlsx(path: Path, head: bytes, media_type: str) -> bool:
-    if path.suffix.lower() in (".xlsx", ".xlsm") or "spreadsheetml" in (media_type or "").lower(): return True
+    if path.suffix.lower() in (".xlsx", ".xlsm") or "spreadsheetml" in (media_type or "").lower():
+        return True
     if head[:4] == b"PK\x03\x04":
         try:
-            with zipfile.ZipFile(path, "r") as zf: return "xl/workbook.xml" in zf.namelist()
-        except Exception: return False
+            with zipfile.ZipFile(path, "r") as zf:
+                return "xl/workbook.xml" in zf.namelist()
+        except Exception:
+            return False
     return False
 
 
 def _parse_query(query: str | None) -> dict[str, str]:
     q = str(query or "").strip()
-    if not q: return {}
+    if not q:
+        return {}
     parts = [p.strip() for p in re.split(r"[;&]+", q) if p.strip()]
     if len(parts) == 1 and "=" in parts[0] and " " in parts[0] and not parts[0].lower().startswith("sheet="):
         parts = [p.strip() for p in parts[0].split() if p.strip()]
@@ -46,7 +53,8 @@ def _parse_query(query: str | None) -> dict[str, str]:
 
 def _parse_range(raw: str | None, default_start: int, default_end: int, *, max_span: int) -> tuple[int, int]:
     s = (raw or "").strip()
-    if not s: return default_start, default_end
+    if not s:
+        return default_start, default_end
     if m := re.fullmatch(r"(\d+)\s*[-:]\s*(\d+)", s):
         a, b = sorted((max(1, int(m.group(1))), max(1, int(m.group(2)))))
         return a, min(b, a + max_span - 1)
@@ -64,7 +72,8 @@ def _col_letter(idx_1based: int) -> str:
 def _col_index(letters: str) -> int:
     n = 0
     for ch in letters.upper():
-        if "A" <= ch <= "Z": n = n * 26 + (ord(ch) - ord("A") + 1)
+        if "A" <= ch <= "Z":
+            n = n * 26 + (ord(ch) - ord("A") + 1)
     return n
 
 
@@ -107,37 +116,47 @@ def _read_xlsx_workbook_meta(zf: zipfile.ZipFile) -> tuple[list[dict[str, str]],
 
 
 def _parse_xlsx_sheet_rows(zf: zipfile.ZipFile, target: str, shared: list[str], *, start_row: int = 1, end_row: int | None = None, include_all_formulas: bool = False) -> tuple[list[dict[str, Any]], int, int]:
-    if target not in zf.namelist(): return [], 0, 0
+    if target not in zf.namelist():
+        return [], 0, 0
     root, max_row, max_col, rows_out, seq_r = ET.fromstring(zf.read(target)), 0, 0, [], 0
     for el in root:
         if _xml_local(el.tag) == "dimension" and (m := re.search(r":([A-Z]+)(\d+)$", el.attrib.get("ref") or "")):
             max_col, max_row = max(max_col, _col_index(m.group(1))), max(max_row, int(m.group(2)))
     for row_el in root.iter():
-        if _xml_local(row_el.tag) != "row": continue
+        if _xml_local(row_el.tag) != "row":
+            continue
         r_attr = row_el.attrib.get("r")
         seq_r = int(r_attr) if (r_attr and r_attr.isdigit()) else (seq_r + 1)
         max_row = max(max_row, seq_r)
-        if seq_r < start_row or (end_row is not None and seq_r > end_row): continue
+        if seq_r < start_row or (end_row is not None and seq_r > end_row):
+            continue
         cells, formulas, seq_c = {}, {}, 0
         for c_el in row_el:
-            if _xml_local(c_el.tag) != "c": continue
+            if _xml_local(c_el.tag) != "c":
+                continue
             cm = re.match(r"^([A-Z]+)", c_el.attrib.get("r") or "")
             col, seq_c = (cm.group(1), _col_index(cm.group(1))) if cm else (_col_letter(seq_c + 1), seq_c + 1)
             max_col, ctype, v_txt, f_txt, is_txt = max(max_col, seq_c), (c_el.attrib.get("t") or ""), None, None, None
             for ch in c_el:
                 lt = _xml_local(ch.tag)
-                if lt == "v": v_txt = ch.text
-                elif lt == "f": f_txt = ch.text
-                elif lt == "is": is_txt = "".join(t.text or "" for t in ch.iter() if _xml_local(t.tag) == "t")
+                if lt == "v":
+                    v_txt = ch.text
+                elif lt == "f":
+                    f_txt = ch.text
+                elif lt == "is":
+                    is_txt = "".join(t.text or "" for t in ch.iter() if _xml_local(t.tag) == "t")
             val = (shared[int(v_txt)] if 0 <= int(v_txt) < len(shared) else v_txt) if (ctype == "s" and v_txt is not None and v_txt.isdigit()) else ((is_txt or "") if ctype == "inlineStr" else ((v_txt == "1") if (ctype == "b" and v_txt is not None) else (v_txt if ctype in ("str", "e") else (_coerce_scalar(v_txt) if v_txt else None))))
-            if val is not None: cells[col] = _clean_cell(val)
-            if f_txt and (include_all_formulas or col not in cells): formulas[col] = f_txt if f_txt.startswith("=") else f"={f_txt}"
+            if val is not None:
+                cells[col] = _clean_cell(val)
+            if f_txt and (include_all_formulas or col not in cells):
+                formulas[col] = f_txt if f_txt.startswith("=") else f"={f_txt}"
         rows_out.append({"row": seq_r, "cells": cells, **({"formulas": formulas} if formulas else {})})
     return rows_out, max_row, max_col
 
 
 def _select_xlsx_sheet(raw_sheets: list[dict[str, str]], req_sheet: str | None) -> dict[str, str] | None:
-    if not req_sheet: return raw_sheets[0]
+    if not req_sheet:
+        return raw_sheets[0]
     low = req_sheet.lower()
     return next((sm for sm in raw_sheets if sm["name"] == req_sheet or sm["name"].lower() == low), None)
 
@@ -148,14 +167,16 @@ def preview_xlsx(path: Path, *, query: str | None = None) -> dict[str, Any]:
     need_formulas, req_sheet = q.get("formulas", "").lower() in ("1", "true", "yes"), q.get("sheet")
     with zipfile.ZipFile(str(path), "r") as zf:
         raw_sheets, shared = _read_xlsx_workbook_meta(zf)
-        if not raw_sheets: return {"format": "xlsx", "sheets": [], "preview": "<empty workbook>"}
+        if not raw_sheets:
+            return {"format": "xlsx", "sheets": [], "preview": "<empty workbook>"}
         if (target := _select_xlsx_sheet(raw_sheets, req_sheet)) is None:
             avail = [sm["name"] for sm in raw_sheets]
             return {"format": "xlsx", "error": f"sheet {req_sheet!r} not found; available sheets: {avail}", "available_sheets": avail, "sheets": [{"name": sm["name"], "state": sm["state"]} for sm in raw_sheets], "preview": f"Sheet {req_sheet!r} not found (available: {avail})."}
         sheets_info, selected_rows = [], []
         for sm in raw_sheets:
             rows_out, mrow, mcol = _parse_xlsx_sheet_rows(zf, sm["target"], shared, start_row=(start_row if sm is target else 1), end_row=(end_row if sm is target else 0), include_all_formulas=need_formulas)
-            if sm is target: selected_rows = rows_out
+            if sm is target:
+                selected_rows = rows_out
             sheets_info.append({"name": sm["name"], "state": sm["state"], "max_row": mrow, "max_column": mcol})
         return {"format": "xlsx", "sheets": sheets_info, "selected_sheet": target["name"], "row_range": [start_row, end_row], "rows": selected_rows, "preview": f"XLSX workbook ({len(sheets_info)} sheets); showing {target['name']!r} rows {start_row}-{end_row}.", "usage_hint": "Pass query='sheet=<name>;rows=1-40' (or ';formulas=true') to inspect any sheet or row slice."}
 
@@ -163,28 +184,37 @@ def preview_xlsx(path: Path, *, query: str | None = None) -> dict[str, Any]:
 def _flatten_pdf_outline(reader: Any, items: Any, *, depth: int = 0, out: list[dict[str, Any]] | None = None, limit: int = 60) -> list[dict[str, Any]]:
     acc = out if out is not None else []
     for item in (items or ()):
-        if len(acc) >= limit: break
+        if len(acc) >= limit:
+            break
         if isinstance(item, list):
             _flatten_pdf_outline(reader, item, depth=depth + 1, out=acc, limit=limit)
             continue
-        if not (title := str(getattr(item, "title", "") or "").strip()): continue
-        try: page_num: int | None = int(reader.get_destination_page_number(item)) + 1
-        except Exception: page_num = None
+        if not (title := str(getattr(item, "title", "") or "").strip()):
+            continue
+        try:
+            page_num: int | None = int(reader.get_destination_page_number(item)) + 1
+        except Exception:
+            page_num = None
         acc.append({"title": title[:160], "depth": depth, "page": page_num})
     return acc
 
 
 def _extract_pdf_page_images(page: Any) -> list[tuple[str, bytes, str | None]]:
-    try: return [(str(getattr(im, "name", f"img_{i}")), bytes(im.data), sniff_image_mime(im.data)) for i, im in enumerate(list(getattr(page, "images", ())))]
-    except Exception: return []
+    try:
+        return [(str(getattr(im, "name", f"img_{i}")), bytes(im.data), sniff_image_mime(im.data)) for i, im in enumerate(list(getattr(page, "images", ())))]
+    except Exception:
+        return []
 
 
 def _load_domain_previewers() -> dict[str, str]:
     out, ddir = {}, Path(__file__).resolve().parents[2] / "gx_libs" / "domains"
-    if not ddir.is_dir(): return out
+    if not ddir.is_dir():
+        return out
     for p in sorted(ddir.glob("*.json")):
-        try: doc = strict_json_loads(p.read_bytes(), require_object=True)
-        except Exception: continue
+        try:
+            doc = strict_json_loads(p.read_bytes(), require_object=True)
+        except Exception:
+            continue
         for ext, target in (doc.get("previewers") or {}).items():
             if isinstance(target, str) and ":" in target:
                 k = str(ext).strip().lower()
@@ -193,13 +223,16 @@ def _load_domain_previewers() -> dict[str, str]:
 
 
 def _run_domain_previewer(path: Path, *, query: str | None, max_image_bytes: int) -> dict[str, Any] | None:
-    if not (target := _load_domain_previewers().get(path.suffix.lower())): return None
+    if not (target := _load_domain_previewers().get(path.suffix.lower())):
+        return None
     mod_name, fn_name = target.split(":", 1)
-    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", mod_name) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", fn_name): return None
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", mod_name) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", fn_name):
+        return None
     try:
         res = getattr(importlib.import_module(mod_name), fn_name)(path, query=query, max_image_bytes=max_image_bytes)
         return dict(res) if isinstance(res, Mapping) else None
-    except Exception: return None
+    except Exception:
+        return None
 
 
 def _render_pdf_page_png(path: Path, page_num: int, *, dpi: int = 150, max_dim: int = 2200) -> tuple[bytes | None, dict[str, Any]]:
@@ -381,19 +414,26 @@ def preview_csv_tsv(path: Path, *, delimiter: str, query: str | None = None) -> 
 def preview_material(path: Path, *, media_type: str = "", query: str | None = None, max_image_bytes: int = 8 * 1024 * 1024) -> dict[str, Any]:
     p = Path(path)
     size = p.stat().st_size
-    with p.open("rb") as fh: head = fh.read(64)
+    with p.open("rb") as fh:
+        head = fh.read(64)
     if (img_mime := sniff_image_mime(head)) is not None:
         base_img: dict[str, Any] = {"format": "image", "mime_type": img_mime, "bytes": size}
-        if size <= max_image_bytes: return {**base_img, "preview": f"<image {img_mime} {size} bytes>", "_mcp_image": {"data": base64.b64encode(p.read_bytes()).decode("ascii"), "mimeType": img_mime}}
+        if size <= max_image_bytes:
+            return {**base_img, "preview": f"<image {img_mime} {size} bytes>", "_mcp_image": {"data": base64.b64encode(p.read_bytes()).decode("ascii"), "mimeType": img_mime}}
         return {**base_img, "preview": f"<image {img_mime} {size} bytes exceeds {max_image_bytes}-byte inline limit>"}
     for pred, fn, fmt in ((_is_pdf, lambda: preview_pdf(p, query=query, max_image_bytes=max_image_bytes), "pdf"), (_is_xlsx, lambda: preview_xlsx(p, query=query), "xlsx")):
         if pred(p, head, media_type):
-            try: return fn()
-            except Exception as exc: return {"format": fmt, "bytes": size, "preview": f"<{fmt} parse error: {type(exc).__name__}: {exc}>"}
+            try:
+                return fn()
+            except Exception as exc:
+                return {"format": fmt, "bytes": size, "preview": f"<{fmt} parse error: {type(exc).__name__}: {exc}>"}
     sfx, mt = p.suffix.lower(), (media_type or "").lower()
-    if sfx == ".tsv" or "tab-separated" in mt: return preview_csv_tsv(p, delimiter="\t", query=query)
-    if sfx == ".csv" or "text/csv" in mt: return preview_csv_tsv(p, delimiter=",", query=query)
-    if dom_prev := _run_domain_previewer(p, query=query, max_image_bytes=max_image_bytes): return dom_prev
+    if sfx == ".tsv" or "tab-separated" in mt:
+        return preview_csv_tsv(p, delimiter="\t", query=query)
+    if sfx == ".csv" or "text/csv" in mt:
+        return preview_csv_tsv(p, delimiter=",", query=query)
+    if dom_prev := _run_domain_previewer(p, query=query, max_image_bytes=max_image_bytes):
+        return dom_prev
     q = _parse_query(query)
     if "lines" in q or "line" in q:
         s_ln, e_ln = _parse_range(q.get("lines") or q.get("line"), 1, 80, max_span=200)
@@ -401,22 +441,29 @@ def preview_material(path: Path, *, media_type: str = "", query: str | None = No
         with p.open("r", encoding="utf-8", errors="replace") as fh:
             for idx, ln in enumerate(fh, start=1):
                 total_lines = idx
-                if s_ln <= idx <= e_ln: lines.append(ln.rstrip("\r\n"))
+                if s_ln <= idx <= e_ln:
+                    lines.append(ln.rstrip("\r\n"))
         return {"format": "text", "total_lines": total_lines, "line_range": [s_ln, min(e_ln, total_lines)], "preview": "\n".join(lines)[:16_000]}
     if "offset" in q or "chars" in q:
-        try: off, n_ch = max(0, int(q.get("offset") or 0)), max(1, min(24_000, int(q.get("chars") or 8000)))
-        except ValueError: off, n_ch = 0, 8000
+        try:
+            off, n_ch = max(0, int(q.get("offset") or 0)), max(1, min(24_000, int(q.get("chars") or 8000)))
+        except ValueError:
+            off, n_ch = 0, 8000
         with p.open("rb") as fh:
             fh.seek(off)
             chunk = fh.read(n_ch)
         return {"format": "text", "bytes": size, "offset": off, "returned_bytes": len(chunk), "has_more": (off + len(chunk)) < size, "preview": chunk.decode("utf-8", errors="replace")}
     if size <= 65_536:
         raw = p.read_bytes()
-        try: return {"format": "json", "preview": strict_json_loads(raw)}
+        try:
+            return {"format": "json", "preview": strict_json_loads(raw)}
         except Exception:
-            try: return {"format": "text", "preview": raw.decode("utf-8")[:6000]}
-            except UnicodeDecodeError: return {"format": "binary", "preview": f"<binary {size} bytes>"}
-    with p.open("rb") as fh: sample = fh.read(8192)
+            try:
+                return {"format": "text", "preview": raw.decode("utf-8")[:6000]}
+            except UnicodeDecodeError:
+                return {"format": "binary", "preview": f"<binary {size} bytes>"}
+    with p.open("rb") as fh:
+        sample = fh.read(8192)
     if b"\x00" not in sample:
         return {"format": "text", "truncated": True, "bytes": size, "preview": sample.decode("utf-8", errors="ignore")[:4000], "usage_hint": "Pass query='lines=1-80' to inspect specific lines."}
     return {"format": "binary", "bytes": size, "preview": f"<large artifact {size} bytes; blob={p}>"}
@@ -424,12 +471,18 @@ def preview_material(path: Path, *, media_type: str = "", query: str | None = No
 
 def _coerce_scalar(val: str) -> Any:
     s = val.strip()
-    if not s: return None
-    if s.lower() in ("true", "false"): return s.lower() == "true"
-    if re.fullmatch(r"-?0\d+", s): return val
-    try: return int(s)
-    except ValueError: pass
+    if not s:
+        return None
+    if s.lower() in ("true", "false"):
+        return s.lower() == "true"
+    if re.fullmatch(r"-?0\d+", s):
+        return val
+    try:
+        return int(s)
+    except ValueError:
+        pass
     try:
         fv = float(s)
         return fv if math.isfinite(fv) else val
-    except ValueError: return val
+    except ValueError:
+        return val

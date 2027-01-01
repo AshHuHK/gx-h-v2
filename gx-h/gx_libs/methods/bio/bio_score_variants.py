@@ -57,6 +57,22 @@ GX_METHOD_SPEC = {
         "family": "variant_scoring",
         "mechanism": "gpu_esm2_and_cached_ligandmpnn_multichain_epistasis",
         "applicable_domain": {"inputs": ["pdb", "mmcif", "fasta", "variants", "batch", "ppi", "binding", "epistasis", "ddg", "mutant"]},
+        "contract": {
+            "models": "comma-separated subset of esm2_650m, esm2_3b (bf16 on CUDA), ligandmpnn, proteinmpnn",
+            "partner_chains": "group1_group2 with underscore separator for binding ddNLL (e.g. 'A_B' or 'ABC_DE'); empty for stability dNLL",
+            "variant_syntax": "Ch:WTposMT (author PDB numbering incl. insertion codes like E:116A); join multi-mutants with '+' (e.g. 'D:D26W+E:R102P')",
+            "score_semantics": {
+                "esm2_*_llr": "sum of unmasked WT-marginals logP(mut)-logP(wt); higher favors mutant (additive across sites)",
+                "lmpnn/pmpnn_bind_ddnll": "joint complex dNLL minus intact-partner monomer dNLL averaged over num_orders decoding orders; lower favors tighter binding (captures multi-site epistasis)",
+            },
+            "caching": "per-(model, variant) cross-project item cache + host-owned warm H800 weights daemon when GX_STATION_HOME is set",
+        },
+        "hot_weights": {
+            "service_name": "bio_score_variants",
+            "handler": "gx_libs.services.hot_weights.bio_scorer_handler:create_bio_scorer_handler",
+            "need_mib": 12288,
+            "idle_seconds": 180,
+        },
         "batch": {
             "input_role": "batch",
             "schema": "gx.batch/1",
@@ -394,6 +410,47 @@ def _score_ligandmpnn_loaded(
     return scores
 
 
+class _LazyHotBioClient:
+    """Starts/connects to HotWeightsServer ONLY on an actual item-cache miss (zero cost on 100% cache hits)."""
+
+    def __init__(self, hroot: Path, device: str) -> None:
+        self._hroot = hroot
+        self._device = device
+        self._resolved = False
+        self._cli: Any | None = None
+
+    def infer(self, payload: dict[str, Any], *, timeout: float = 300.0) -> dict[str, Any]:
+        if not self._resolved:
+            self._resolved = True
+            self._cli = _hot_bio_client(self._hroot, self._device)
+        if self._cli is None:
+            return {"ok": False, "error": "hot_weights_unavailable"}
+        return self._cli.infer(payload, timeout=timeout)
+
+
+def _hot_bio_client(hroot: Path, device: str) -> Any | None:
+    """Connect to a host-owned warm HotWeightsServer socket (NEVER spawns a daemon inside a ComputeEngine worker!)."""
+    if device != "cuda" or os.environ.get("GX_HOT_WEIGHTS") == "0":
+        return None
+    sock_raw = (os.environ.get("GX_HOT_WEIGHTS_SOCKET") or "").strip()
+    if not sock_raw:
+        return None
+    try:
+        if str(hroot) not in sys.path:
+            sys.path.insert(0, str(hroot))
+        from gx_libs.services.hot_weights import HotWeightsClient
+        cli = HotWeightsClient(
+            Path(sock_raw),
+            service_name="bio_score_variants",
+            use_gpu=True,
+            python_exe=sys.executable,
+            auto_start=False,
+        )
+        return cli if cli.is_alive() else None
+    except Exception:
+        return None
+
+
 def _score_one_item(
     *,
     chains: dict[str, dict[str, Any]],
@@ -412,6 +469,8 @@ def _score_one_item(
     release_esm_after_score: bool = False,
     item_cache_meta: dict[str, Any] | None = None,
     pending_store: dict[str, dict[str, Any]] | None = None,
+    hot_client: Any | None = None,
+    hot_stats: dict[str, Any] | None = None,
 ) -> dict[str, dict[str, float]]:
     import torch
 
@@ -444,35 +503,70 @@ def _score_one_item(
             missed = [(vid, pts) for vid, pts in variants if vid not in hit_vals]
             new_scores: dict[str, float] = {}
             if missed:
-                if em in esm_pool and esm_pool[em][0] != w_fp_key:
-                    esm_pool.pop(em, None)
-                    gc.collect()
-                    if device == "cuda":
-                        torch.cuda.empty_cache()
-                if em not in esm_pool:
-                    if esm_pool and device == "cuda" and (em == "esm2_3b" or "esm2_3b" in esm_pool):
-                        try:
-                            if torch.cuda.mem_get_info()[0] < 14 * 1024**3:
-                                esm_pool.clear()
-                                gc.collect()
-                                torch.cuda.empty_cache()
-                        except Exception:
-                            pass
-                    m, alp = _load_esm2_model(esm_ckpts[em], device, use_low_prec=use_low_prec)
-                    esm_pool[em] = (w_fp_key, m, alp, {})
-                    ckpt_loads[em] = ckpt_loads.get(em, 0) + 1
-                _fp_k, m, alp, lpc = esm_pool[em]
-                new_scores = _score_esm2_loaded(m, alp, chains, missed, device, lp_cache=lpc)
+                served_hot = False
+                if hot_client is not None:
+                    try:
+                        resp = hot_client.infer(
+                            {
+                                "op": "esm2",
+                                "model": em,
+                                "ckpt_path": str(esm_ckpts[em]),
+                                "weight_fp_key": w_fp_key,
+                                "use_low_prec": use_low_prec,
+                                "device_prec": prec_tag,
+                                "chains": chains,
+                                "variants": missed,
+                            },
+                            timeout=300.0,
+                        )
+                        if (
+                            resp.get("ok")
+                            and isinstance(resp.get("result"), dict)
+                            and isinstance(resp["result"].get("scores"), dict)
+                            and resp["result"].get("device_prec") == prec_tag
+                            and resp["result"].get("device") == device
+                        ):
+                            hres = resp["result"]
+                            new_scores = {str(k): float(v) for k, v in hres["scores"].items()}
+                            if hres.get("ckpt_loaded"):
+                                ckpt_loads[em] = ckpt_loads.get(em, 0) + 1
+                            if hot_stats is not None:
+                                hot_stats["used"] = True
+                                hot_stats["calls"] = int(hot_stats.get("calls") or 0) + 1
+                                hot_stats["pid"] = hres.get("pid")
+                            served_hot = True
+                    except Exception:
+                        served_hot = False
+                if not served_hot:
+                    if em in esm_pool and esm_pool[em][0] != w_fp_key:
+                        esm_pool.pop(em, None)
+                        gc.collect()
+                        if device == "cuda":
+                            torch.cuda.empty_cache()
+                    if em not in esm_pool:
+                        if esm_pool and device == "cuda" and (em == "esm2_3b" or "esm2_3b" in esm_pool):
+                            try:
+                                if torch.cuda.mem_get_info()[0] < 14 * 1024**3:
+                                    esm_pool.clear()
+                                    gc.collect()
+                                    torch.cuda.empty_cache()
+                            except Exception:
+                                pass
+                        m, alp = _load_esm2_model(esm_ckpts[em], device, use_low_prec=use_low_prec)
+                        esm_pool[em] = (w_fp_key, m, alp, {})
+                        ckpt_loads[em] = ckpt_loads.get(em, 0) + 1
+                    _fp_k, m, alp, lpc = esm_pool[em]
+                    new_scores = _score_esm2_loaded(m, alp, chains, missed, device, lp_cache=lpc)
+                    if release_esm_after_score:
+                        esm_pool.pop(em, None)
+                    m = None
+                    alp = None
+                    if release_esm_after_score:
+                        gc.collect()
+                        if device == "cuda":
+                            torch.cuda.empty_cache()
                 for vid, val in new_scores.items():
                     local_store[k_by_vid[vid]] = {"llr": float(val)}
-                if release_esm_after_score:
-                    esm_pool.pop(em, None)
-                m = None
-                alp = None
-                if release_esm_after_score:
-                    gc.collect()
-                    if device == "cuda":
-                        torch.cuda.empty_cache()
             if origins:
                 origin_lists.append(origins)
             cache_hits_total += len(hit_vals)
@@ -530,24 +624,64 @@ def _score_one_item(
                 m_new: dict[str, float] = {}
                 b_new: dict[str, float] = {}
                 if missed:
-                    if mtype in mpnn_pool and mpnn_pool[mtype][0] != w_fp_key:
-                        mpnn_pool.pop(mtype, None)
-                        gc.collect()
-                        if device == "cuda":
-                            torch.cuda.empty_cache()
-                    if mtype not in mpnn_pool:
-                        mm, actx = load_mpnn_model(mpnn_dir, ck, model_type=mtype, device=device)
-                        mpnn_pool[mtype] = (w_fp_key, mm, actx, {})
-                        ckpt_loads[mtype] = ckpt_loads.get(mtype, 0) + 1
-                    _mp_fp, mm, actx, ecache = mpnn_pool[mtype]
-                    c_new = _score_ligandmpnn_loaded(mm, actx, structure, both, missed, model_type=mtype, num_orders=num_orders, seed=seed, device=device, enc_cache=ecache, allow_other_chains=False)
-                    m1_sc = _score_ligandmpnn_loaded(mm, actx, structure, g1, missed, model_type=mtype, num_orders=num_orders, seed=seed, device=device, enc_cache=ecache, allow_other_chains=True)
-                    m2_sc = _score_ligandmpnn_loaded(mm, actx, structure, g2, missed, model_type=mtype, num_orders=num_orders, seed=seed, device=device, enc_cache=ecache, allow_other_chains=True)
-                    m_new = {vid: round(m1_sc[vid] + m2_sc[vid], 5) for vid, _ in missed}
-                    b_new = {vid: round(c_new[vid] - m_new[vid], 5) for vid, _ in missed}
+                    served_hot = False
+                    if hot_client is not None:
+                        try:
+                            resp = hot_client.infer(
+                                {
+                                    "op": "mpnn_binding",
+                                    "model_type": mtype,
+                                    "mpnn_dir": str(mpnn_dir),
+                                    "ckpt_path": str(ck),
+                                    "weight_fp_key": w_fp_key,
+                                    "structure_path": str(structure.resolve()),
+                                    "structure_sha256": st_sha,
+                                    "g1": g1,
+                                    "g2": g2,
+                                    "variants": missed,
+                                    "num_orders": num_orders,
+                                    "seed": seed,
+                                },
+                                timeout=300.0,
+                            )
+                            if (
+                                resp.get("ok")
+                                and isinstance(resp.get("result"), dict)
+                                and isinstance(resp["result"].get("bind_ddnll"), dict)
+                                and resp["result"].get("device") == device
+                            ):
+                                hres = resp["result"]
+                                c_new = {str(k): float(v) for k, v in hres["complex_dnll"].items()}
+                                m_new = {str(k): float(v) for k, v in hres["monomer_dnll"].items()}
+                                b_new = {str(k): float(v) for k, v in hres["bind_ddnll"].items()}
+                                if hres.get("ckpt_loaded"):
+                                    ckpt_loads[mtype] = ckpt_loads.get(mtype, 0) + 1
+                                if hot_stats is not None:
+                                    hot_stats["used"] = True
+                                    hot_stats["calls"] = int(hot_stats.get("calls") or 0) + 1
+                                    hot_stats["pid"] = hres.get("pid")
+                                served_hot = True
+                        except Exception:
+                            served_hot = False
+                    if not served_hot:
+                        if mtype in mpnn_pool and mpnn_pool[mtype][0] != w_fp_key:
+                            mpnn_pool.pop(mtype, None)
+                            gc.collect()
+                            if device == "cuda":
+                                torch.cuda.empty_cache()
+                        if mtype not in mpnn_pool:
+                            mm, actx = load_mpnn_model(mpnn_dir, ck, model_type=mtype, device=device)
+                            mpnn_pool[mtype] = (w_fp_key, mm, actx, {})
+                            ckpt_loads[mtype] = ckpt_loads.get(mtype, 0) + 1
+                        _mp_fp, mm, actx, ecache = mpnn_pool[mtype]
+                        c_new = _score_ligandmpnn_loaded(mm, actx, structure, both, missed, model_type=mtype, num_orders=num_orders, seed=seed, device=device, enc_cache=ecache, allow_other_chains=False)
+                        m1_sc = _score_ligandmpnn_loaded(mm, actx, structure, g1, missed, model_type=mtype, num_orders=num_orders, seed=seed, device=device, enc_cache=ecache, allow_other_chains=True)
+                        m2_sc = _score_ligandmpnn_loaded(mm, actx, structure, g2, missed, model_type=mtype, num_orders=num_orders, seed=seed, device=device, enc_cache=ecache, allow_other_chains=True)
+                        m_new = {vid: round(m1_sc[vid] + m2_sc[vid], 5) for vid, _ in missed}
+                        b_new = {vid: round(c_new[vid] - m_new[vid], 5) for vid, _ in missed}
+                        mm = None
                     for vid, _ in missed:
                         local_store[k_by_vid[vid]] = {"complex_dnll": c_new[vid], "monomer_dnll": m_new[vid], "bind_ddnll": b_new[vid]}
-                    mm = None
                 if origins:
                     origin_lists.append(origins)
                 cache_hits_total += len(hit_vals)
@@ -557,20 +691,57 @@ def _score_one_item(
             else:
                 d_new: dict[str, float] = {}
                 if missed:
-                    if mtype in mpnn_pool and mpnn_pool[mtype][0] != w_fp_key:
-                        mpnn_pool.pop(mtype, None)
-                        gc.collect()
-                        if device == "cuda":
-                            torch.cuda.empty_cache()
-                    if mtype not in mpnn_pool:
-                        mm, actx = load_mpnn_model(mpnn_dir, ck, model_type=mtype, device=device)
-                        mpnn_pool[mtype] = (w_fp_key, mm, actx, {})
-                        ckpt_loads[mtype] = ckpt_loads.get(mtype, 0) + 1
-                    _mp_fp, mm, actx, ecache = mpnn_pool[mtype]
-                    d_new = _score_ligandmpnn_loaded(mm, actx, structure, keep, missed, model_type=mtype, num_orders=num_orders, seed=seed, device=device, enc_cache=ecache, allow_other_chains=False)
+                    served_hot = False
+                    if hot_client is not None:
+                        try:
+                            resp = hot_client.infer(
+                                {
+                                    "op": "mpnn_keep",
+                                    "model_type": mtype,
+                                    "mpnn_dir": str(mpnn_dir),
+                                    "ckpt_path": str(ck),
+                                    "weight_fp_key": w_fp_key,
+                                    "structure_path": str(structure.resolve()),
+                                    "structure_sha256": st_sha,
+                                    "keep": keep,
+                                    "variants": missed,
+                                    "num_orders": num_orders,
+                                    "seed": seed,
+                                },
+                                timeout=300.0,
+                            )
+                            if (
+                                resp.get("ok")
+                                and isinstance(resp.get("result"), dict)
+                                and isinstance(resp["result"].get("dnll"), dict)
+                                and resp["result"].get("device") == device
+                            ):
+                                hres = resp["result"]
+                                d_new = {str(k): float(v) for k, v in hres["dnll"].items()}
+                                if hres.get("ckpt_loaded"):
+                                    ckpt_loads[mtype] = ckpt_loads.get(mtype, 0) + 1
+                                if hot_stats is not None:
+                                    hot_stats["used"] = True
+                                    hot_stats["calls"] = int(hot_stats.get("calls") or 0) + 1
+                                    hot_stats["pid"] = hres.get("pid")
+                                served_hot = True
+                        except Exception:
+                            served_hot = False
+                    if not served_hot:
+                        if mtype in mpnn_pool and mpnn_pool[mtype][0] != w_fp_key:
+                            mpnn_pool.pop(mtype, None)
+                            gc.collect()
+                            if device == "cuda":
+                                torch.cuda.empty_cache()
+                        if mtype not in mpnn_pool:
+                            mm, actx = load_mpnn_model(mpnn_dir, ck, model_type=mtype, device=device)
+                            mpnn_pool[mtype] = (w_fp_key, mm, actx, {})
+                            ckpt_loads[mtype] = ckpt_loads.get(mtype, 0) + 1
+                        _mp_fp, mm, actx, ecache = mpnn_pool[mtype]
+                        d_new = _score_ligandmpnn_loaded(mm, actx, structure, keep, missed, model_type=mtype, num_orders=num_orders, seed=seed, device=device, enc_cache=ecache, allow_other_chains=False)
+                        mm = None
                     for vid, _ in missed:
                         local_store[k_by_vid[vid]] = {"dnll": d_new[vid]}
-                    mm = None
                 if origins:
                     origin_lists.append(origins)
                 cache_hits_total += len(hit_vals)
@@ -596,6 +767,8 @@ def _run_batch(args: argparse.Namespace, *, base_chains: dict[str, dict[str, Any
     mpnn_pool: dict[str, tuple[str, Any, int, dict[tuple[str, tuple[str, ...], str], dict[str, Any]]]] = {}
     ckpt_loads: dict[str, int] = {}
     item_cache_meta: dict[str, Any] = {"hits": 0, "origins": []}
+    hot_stats: dict[str, Any] = {"used": False, "calls": 0}
+    hot_cli: Any = _LazyHotBioClient(hroot, device)
     pending_store: dict[str, dict[str, Any]] = {}
     records: list[dict[str, Any]] = []
     all_score_rows: list[dict[str, Any]] = []
@@ -645,6 +818,7 @@ def _run_batch(args: argparse.Namespace, *, base_chains: dict[str, dict[str, Any
                 partner_chains=partners, num_orders=n_ord, seed=it_seed, device=device,
                 hroot=hroot, sroot=sroot, esm_pool=esm_pool, mpnn_pool=mpnn_pool, ckpt_loads=ckpt_loads,
                 item_cache_meta=item_cache_meta, pending_store=pending_store,
+                hot_client=hot_cli, hot_stats=hot_stats,
             )
             sc_cols = sorted(res.keys())
             all_score_cols.update(sc_cols)
@@ -684,15 +858,16 @@ def _run_batch(args: argparse.Namespace, *, base_chains: dict[str, dict[str, Any
         store_items("bio-score-variants@1", pending_store)
 
     elapsed = round(time.monotonic() - t0, 2)
-    gpu_compute = bool(device == "cuda" and sum(ckpt_loads.values()) > 0)
+    gpu_compute = bool(device == "cuda" and (sum(ckpt_loads.values()) > 0 or hot_stats.get("used")))
     summary = write_batch_outputs(
         args.out, method="bio-score-variants@1", protocol="batch_variant_scoring",
         warm_state="warm_verified", records=records,
         extra_summary={
             "device": device, "ckpt_loads": ckpt_loads, "columns": comb_cols,
+            "hot_weights_used": bool(hot_stats.get("used")),
             "item_cache_hits": int(item_cache_meta["hits"]),
             **({"item_cache_origins": item_cache_meta["origins"]} if item_cache_meta["origins"] else {}),
-            "gx_metrics": {"device": device, "gpu_used": gpu_compute, "elapsed_s": elapsed, "total_ckpt_loads": sum(ckpt_loads.values()), "item_cache_hits": int(item_cache_meta["hits"])},
+            "gx_metrics": {"device": device, "gpu_used": gpu_compute, "hot_weights_used": bool(hot_stats.get("used")), "elapsed_s": elapsed, "total_ckpt_loads": sum(ckpt_loads.values()), "item_cache_hits": int(item_cache_meta["hits"])},
         },
     )
     if summary["n_succeeded"] == 0:
@@ -738,11 +913,14 @@ def main() -> None:
     mpnn_pool: dict[str, tuple[str, Any, int, dict[tuple[str, tuple[str, ...], str], dict[str, Any]]]] = {}
     ckpt_loads: dict[str, int] = {}
     item_cache_meta: dict[str, Any] = {"hits": 0, "origins": []}
+    hot_stats: dict[str, Any] = {"used": False, "calls": 0}
+    hot_cli: Any = _LazyHotBioClient(hroot, device)
     results = _score_one_item(
         chains=chains, structure=args.structure, variants=variants, req_models=req_models,
         partner_chains=args.partner_chains, num_orders=args.num_orders, seed=args.seed,
         device=device, hroot=hroot, sroot=sroot, esm_pool=esm_pool, mpnn_pool=mpnn_pool, ckpt_loads=ckpt_loads,
         release_esm_after_score=True, item_cache_meta=item_cache_meta,
+        hot_client=hot_cli, hot_stats=hot_stats,
     )
     esm_pool.clear()
     mpnn_pool.clear()
@@ -758,15 +936,16 @@ def main() -> None:
             w.writerow([vid, len(pts), *[results[k].get(vid, "") for k in cols[2:]]])
 
     elapsed = round(time.monotonic() - t0, 2)
-    gpu_compute = bool(device == "cuda" and sum(ckpt_loads.values()) > 0)
+    gpu_compute = bool(device == "cuda" and (sum(ckpt_loads.values()) > 0 or hot_stats.get("used")))
     summary = {
         "schema": "bio.variant_scores_summary/1",
         "method": "bio-score-variants@1",
         "device": device, "models": req_models, "partner_chains": args.partner_chains or None,
         "columns": cols, "ckpt_loads": ckpt_loads,
+        "hot_weights_used": bool(hot_stats.get("used")),
         "item_cache_hits": int(item_cache_meta["hits"]),
         **({"item_cache_origins": item_cache_meta["origins"]} if item_cache_meta["origins"] else {}),
-        "gx_metrics": {"n_variants": len(variants), "n_score_cols": len(results), "device": device, "gpu_used": gpu_compute, "elapsed_s": elapsed, "item_cache_hits": int(item_cache_meta["hits"])},
+        "gx_metrics": {"n_variants": len(variants), "n_score_cols": len(results), "device": device, "gpu_used": gpu_compute, "hot_weights_used": bool(hot_stats.get("used")), "elapsed_s": elapsed, "item_cache_hits": int(item_cache_meta["hits"])},
     }
     (args.out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
 

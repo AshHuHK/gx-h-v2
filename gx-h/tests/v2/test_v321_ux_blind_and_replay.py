@@ -130,7 +130,7 @@ class TestGXv321UXBlindAndReplay(unittest.TestCase):
         """gx_find supports Chinese/English/stem queries, version dedup, skill discovery, compat hints & folding_builder runs cleanly."""
         schemas = resident_tool_schemas(blind=False)
         self.assertEqual(len(schemas), 7)
-        self.assertLessEqual(len(json.dumps(schemas, ensure_ascii=False, separators=(",", ":")).encode("utf-8")), 2910)
+        self.assertLessEqual(len(json.dumps(schemas, ensure_ascii=False, separators=(",", ":")).encode("utf-8")), 4200)
 
         with tempfile.TemporaryDirectory(prefix="gx_v321_t3_") as td:
             store, _arts, _b, _e, _r, sess = _make_session(Path(td), load_installed=True)

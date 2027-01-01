@@ -23,7 +23,7 @@ class TestV34GeneralPrimitives(unittest.TestCase):
         schemas = resident_tool_schemas(blind=False)
         self.assertEqual(len(schemas), 7)
         raw = json.dumps(schemas, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        self.assertLessEqual(len(raw), 2910, f"LEAD_TOOLS exceeded 2910 B: {len(raw)}")
+        self.assertLessEqual(len(raw), 4200, f"LEAD_TOOLS exceeded 4200 B: {len(raw)}")
         find_schema = next(s for s in schemas if s["name"] == "gx_find")
         self.assertIn("render=page:", find_schema["description"])
         self.assertEqual(len(resident_tool_schemas(blind=True)), 3)

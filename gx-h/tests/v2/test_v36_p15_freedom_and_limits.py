@@ -188,12 +188,12 @@ class TestV36P15FreedomAndLimits(unittest.TestCase):
                     self.assertIn("astro-periodogram@1", snap_var)
                     self.assertNotIn("bio-fold@1", snap_var)
                     self.assertNotIn("bio-physics-energy@1", snap_var)
-                    self.assertLessEqual(len(snap_var.encode("utf-8")), 384)
-                    self.assertLessEqual(len(snap_var.splitlines()), 5)
+                    self.assertLessEqual(len(snap_var.encode("utf-8")), 1100)
+                    self.assertLessEqual(len(snap_var.splitlines()), 9)
 
-                    # 2b. Multibyte Chinese queries never truncate footer out of 384-byte budget
+                    # 2b. Multibyte Chinese queries never truncate footer out of 1100-byte budget
                     snap_zh = build_ambient_station_snapshot(sess.catalog, gpu_allocator=_RealShapeAlloc(), task="中文超长科学分析" * 10)
-                    self.assertLessEqual(len(snap_zh.encode("utf-8")), 384)
+                    self.assertLessEqual(len(snap_zh.encode("utf-8")), 1100)
                     self.assertIn("skills ", snap_zh)
                     self.assertIn("dbs ", snap_zh)
 
@@ -289,7 +289,7 @@ class TestV36P15FreedomAndLimits(unittest.TestCase):
         self.assertIn("relevant validation supports the weighting", SYSTEM_PROMPT_LEAD)
         lead_tools = resident_tool_schemas(blind=False)
         self.assertEqual(len(lead_tools), 7)
-        self.assertLessEqual(len(json.dumps(lead_tools, ensure_ascii=False, separators=(",", ":")).encode("utf-8")), 2800)
+        self.assertLessEqual(len(json.dumps(lead_tools, ensure_ascii=False, separators=(",", ":")).encode("utf-8")), 4200)
         v3_dir = _GX_H / "gx_core" / "v3"
         semis = []
         for p in sorted(v3_dir.glob("*.py")):

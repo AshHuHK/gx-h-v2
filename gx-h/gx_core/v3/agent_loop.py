@@ -64,14 +64,19 @@ class OpenAICompatibleLLM:
         for tc in msg.get("tool_calls") or ():
             fn = tc.get("function") or {}
             raw_args, parsed_args, parse_error = fn.get("arguments"), {}, None
-            if isinstance(raw_args, Mapping): parsed_args = dict(raw_args)
+            if isinstance(raw_args, Mapping):
+                parsed_args = dict(raw_args)
             elif isinstance(raw_args, str) and raw_args:
                 try:
                     loaded = json.loads(raw_args)
-                    if isinstance(loaded, Mapping): parsed_args = dict(loaded)
-                    else: parse_error = f"tool arguments must be a JSON object, got {type(loaded).__name__}"
-                except Exception as exc: parse_error = f"malformed JSON arguments: {exc}"
-            elif raw_args not in (None, ""): parse_error = f"unsupported arguments type: {type(raw_args).__name__}"
+                    if isinstance(loaded, Mapping):
+                        parsed_args = dict(loaded)
+                    else:
+                        parse_error = f"tool arguments must be a JSON object, got {type(loaded).__name__}"
+                except Exception as exc:
+                    parse_error = f"malformed JSON arguments: {exc}"
+            elif raw_args not in (None, ""):
+                parse_error = f"unsupported arguments type: {type(raw_args).__name__}"
             tcalls.append({"id": str(tc.get("id") or f"tc_{len(tcalls)}"), "name": str(fn.get("name") or ""), "arguments": parsed_args, **({"raw_arguments": raw_args} if isinstance(raw_args, str) else {}), **({"parse_error": parse_error} if parse_error else {})})
         return {"content": str(msg.get("content") or ""), "tool_calls": tcalls, **{k: msg[k] for k in ("reasoning_content", "reasoning", "refusal") if k in msg and msg[k] is not None}}
 
@@ -116,26 +121,34 @@ class ResearchAgentLoop:
         return messages, delivered_ids
 
     def _repair_dangling_tool_calls(self, seat_id: str, messages: list[dict[str, Any]], *, blind: bool) -> None:
-        if not messages: return
+        if not messages:
+            return
         asst_idx, seen_reply_ids = None, set()
         for idx in range(len(messages) - 1, -1, -1):
             m = messages[idx]
             if m.get("role") == "tool" and m.get("tool_call_id"):
                 seen_reply_ids.add(str(m["tool_call_id"]))
                 continue
-            if m.get("role") == "assistant" and m.get("tool_calls"): asst_idx = idx
+            if m.get("role") == "assistant" and m.get("tool_calls"):
+                asst_idx = idx
             break
-        if asst_idx is None: return
+        if asst_idx is None:
+            return
         if not blind:
-            try: self.session._reconcile_and_pump()
-            except Exception: pass
+            try:
+                self.session._reconcile_and_pump()
+            except Exception:
+                pass
         for tc in messages[asst_idx].get("tool_calls") or ():
             tcid = str(tc.get("id") or "")
-            if not tcid or tcid in seen_reply_ids: continue
+            if not tcid or tcid in seen_reply_ids:
+                continue
             fn = tc.get("function") if isinstance(tc.get("function"), Mapping) else {}
             tname, raw_a = str(fn.get("name") or ""), fn.get("arguments")
-            try: parsed_a = json.loads(raw_a) if isinstance(raw_a, str) and raw_a.strip() else (dict(raw_a) if isinstance(raw_a, Mapping) else {})
-            except Exception: parsed_a = {}
+            try:
+                parsed_a = json.loads(raw_a) if isinstance(raw_a, str) and raw_a.strip() else (dict(raw_a) if isinstance(raw_a, Mapping) else {})
+            except Exception:
+                parsed_a = {}
             tc_op = str(parsed_a.get("op_id") or f"tc:{seat_id}:{tcid}")
             recovered: dict[str, Any] = {"status": "not_executed_before_interruption", "tool": tname}
             if not blind and tname == "gx_run":
@@ -155,9 +168,11 @@ class ResearchAgentLoop:
                             blob_ok = all(self._verify_blob_ok(str(ce["ref"])) for ce in chk_e)
                             vst = "UNASSESSED" if not blob_ok else resolve_validity(self.session.store, self.session.artifacts, [self.session.run_id], chk_e)[0]
                             saved["validity"] = vst
-                            if vst != "VALID": saved["status"] = "INVALIDATED_AFTER_INTERRUPTION"
+                            if vst != "VALID":
+                                saved["status"] = "INVALIDATED_AFTER_INTERRUPTION"
                         recovered = {**saved, "job_status": saved.get("status"), "status": "recovered_after_interruption"}
-                    except Exception: pass
+                    except Exception:
+                        pass
             tmsg = {"role": "tool", "tool_call_id": tcid, "name": tname, "content": strict_json_dumps(recovered)}
             self._append_msg(seat_id, tmsg)
             messages.append(tmsg)
@@ -181,14 +196,18 @@ class ResearchAgentLoop:
         min_eid = int(self.session._seat(seat_id).get("opened_event_id") or 0) if seat_id != "lead" else 0
         notes, new_eids = [], []
         if not blind:
-            try: self.session._reconcile_and_pump()
-            except Exception: pass
+            try:
+                self.session._reconcile_and_pump()
+            except Exception:
+                pass
         for ev in scan_all_events(self.session.store, self.session.run_id):
             eid = int(ev["event_id"])
-            if eid < min_eid or eid in delivered_ids: continue
+            if eid < min_eid or eid in delivered_ids:
+                continue
             k, p = ev["kind"], ev["payload"]
             if k == "message.sent" and p.get("from") != seat_id and (p.get("to") == seat_id or (not blind and p.get("to") == "all")):
-                if self.session.is_stale_sender_message(p): continue
+                if self.session.is_stale_sender_message(p):
+                    continue
                 sub_str = f" submissions={p['submissions']}" if p.get("submissions") else ""
                 notes.append(f"[Inbox from {p.get('from')}]: {p.get('text')} (refs={p.get('refs') or []}{sub_str})")
                 new_eids.append(eid)
@@ -202,15 +221,18 @@ class ResearchAgentLoop:
         return notes, new_eids
 
     def _ack_delivered_outbox(self, seat_id: str, delivered_eids: set[int]) -> None:
-        if not delivered_eids: return
+        if not delivered_eids:
+            return
         acked_any = False
         for ob in self.session.store.pending_outbox(self.session.run_id):
             if int(ob["event_id"]) in delivered_eids or (ob["kind"] in ("subagent.spawned", "module.opened") and (ob.get("payload") or {}).get("seat_id") == seat_id):
                 self.session.store.ack(str(ob["idempotency_key"]))
                 acked_any = True
         if acked_any and seat_id == "lead":
-            try: sync_steer_inbox(self.session.work_dir, self.session.store, self.session.run_id)
-            except Exception: pass
+            try:
+                sync_steer_inbox(self.session.work_dir, self.session.store, self.session.run_id)
+            except Exception:
+                pass
 
     def _has_in_flight_work(self) -> bool:
         return self.session.store.conn.execute("SELECT 1 FROM jobs WHERE run_id=? AND status IN ('CREATED','SUBMITTING','RUNNING') LIMIT 1", (self.session.run_id,)).fetchone() is not None or bool(self.session.active_background_children())
@@ -232,9 +254,12 @@ class ResearchAgentLoop:
                 bg_gpu = GpuAllocator(self.session.engine.gpu_allocator.path) if self.session.engine.gpu_allocator is not None else None
                 bg_eng = ComputeEngine(bg_store, bg_arts, bg_bud, self.session.engine.jobs_root, verifier_registry=self.session.engine.verifier_registry, gpu_allocator=bg_gpu, limits_provider=v3_limits_provider)
                 bg_sess = ResearchSession(bg_store, bg_arts, bg_bud, bg_eng, run_id=self.session.run_id, work_dir=target_wd, budget_ref=self.session.budget_ref, catalog=None, blind_root=self.session._blind_root, fetch_transport=self.session._fetch_transport, unshare_bin=self.session._unshare_bin)
-                try: return ResearchAgentLoop(bg_sess, child_llm, issue=self.issue, system_prompt=self.system_prompt).run(prompt, seat_id=child_seat_id, max_turns=None, wait_for_jobs=False)
-                finally: bg_sess.close()
-            finally: bg_store.close()
+                try:
+                    return ResearchAgentLoop(bg_sess, child_llm, issue=self.issue, system_prompt=self.system_prompt).run(prompt, seat_id=child_seat_id, max_turns=None, wait_for_jobs=False)
+                finally:
+                    bg_sess.close()
+            finally:
+                bg_store.close()
         if child_llm is not self.llm:
             return ResearchAgentLoop(self.session, child_llm, issue=self.issue, system_prompt=self.system_prompt).run(prompt, seat_id=child_seat_id, max_turns=None, wait_for_jobs=False)
         return self.run(prompt, seat_id=child_seat_id, max_turns=None, wait_for_jobs=False)
@@ -243,17 +268,22 @@ class ResearchAgentLoop:
         cancelled, failed = [], []
         for r in self.session.store.conn.execute("SELECT job_id FROM jobs WHERE run_id=? AND status IN ('CREATED','SUBMITTING','RUNNING')", (self.session.run_id,)).fetchall():
             jid = str(r["job_id"])
-            try: cancelled.append({"job_id": jid, "status": self.session.engine.cancel(jid, owner="host", reason=reason)["status"]})
-            except Exception as exc: failed.append({"job_id": jid, "error": f"{type(exc).__name__}: {exc}"})
+            try:
+                cancelled.append({"job_id": jid, "status": self.session.engine.cancel(jid, owner="host", reason=reason)["status"]})
+            except Exception as exc:
+                failed.append({"job_id": jid, "error": f"{type(exc).__name__}: {exc}"})
         return {"cancelled_jobs": cancelled, "failed_cancels": failed}
 
     def send_pi_message(self, text: str, *, to: str = "lead", refs: Sequence[str] = (), cancel_jobs: bool = False) -> int:
         with self.session.store.tx():
             eid = self.session.store.append(self.session.run_id, "message.sent", "pi", {"issue": self.issue, "from": "pi", "to": to, "text": text, "refs": list(refs), **({"cancel_jobs": True} if cancel_jobs else {})})
             self.session.store.enqueue_outbox(f"pi:{self.session.run_id}:{to}:{eid}", eid)
-        try: sync_steer_inbox(self.session.work_dir, self.session.store, self.session.run_id, target_seat="lead")
-        except Exception: pass
-        if cancel_jobs: self.cancel_active_jobs(reason="pi_urgent_cancel")
+        try:
+            sync_steer_inbox(self.session.work_dir, self.session.store, self.session.run_id, target_seat="lead")
+        except Exception:
+            pass
+        if cancel_jobs:
+            self.cancel_active_jobs(reason="pi_urgent_cancel")
         return eid
 
     def run(
@@ -271,7 +301,8 @@ class ResearchAgentLoop:
 
         def _deliver_pending() -> bool:
             notes, new_eids = self._drain_inbox_and_jobs(seat_id, delivered_ids, blind=blind)
-            if not notes: return False
+            if not notes:
+                return False
             note_msg = {"role": "user", "content": "\n".join(notes)}
             self._append_msg(seat_id, note_msg, delivered_event_ids=new_eids)
             delivered_ids.update(new_eids)
@@ -292,7 +323,8 @@ class ResearchAgentLoop:
             self._append_msg(seat_id, asst_msg)
             messages.append(asst_msg)
             if not tcalls:
-                if _deliver_pending(): continue
+                if _deliver_pending():
+                    continue
                 if not blind and seat_id == "lead" and wait_for_jobs and self._has_in_flight_work():
                     deadline, woke = ((time.monotonic() + float(idle_wait_seconds)) if idle_wait_seconds is not None else None), False
                     while deadline is None or time.monotonic() < deadline:
@@ -303,7 +335,8 @@ class ResearchAgentLoop:
                         if not self._has_in_flight_work():
                             woke = _deliver_pending()
                             break
-                    if woke: continue
+                    if woke:
+                        continue
                 break
             sealed_final, batch_images = False, []
             for tc in tcalls:
@@ -317,7 +350,8 @@ class ResearchAgentLoop:
                     tresult, ok = {"error": f"ArgumentParseError: {tc['parse_error']}. Please retry with valid JSON object arguments."}, False
                 else:
                     targs = dict(tc["arguments"]) if isinstance(tc.get("arguments"), Mapping) else {}
-                    if tname == "gx_run" and not targs.get("op_id"): targs["op_id"] = f"tc:{seat_id}:{tc['id']}"
+                    if tname == "gx_run" and not targs.get("op_id"):
+                        targs["op_id"] = f"tc:{seat_id}:{tc['id']}"
                     try:
                         tresult, ok = self.session.dispatch(tname, targs, seat_id=seat_id, issue=self.issue, opened_event_id=bound_oeid), True
                     except Exception as exc:
@@ -331,12 +365,14 @@ class ResearchAgentLoop:
                 tmsg = {"role": "tool", "tool_call_id": str(tc["id"]), "name": tname, "content": strict_json_dumps(wire_res)}
                 self._append_msg(seat_id, tmsg)
                 messages.append(tmsg)
-                if tname == "gx_publish" and ok and tresult.get("sealed") and tresult.get("final"): sealed_final = True
+                if tname == "gx_publish" and ok and tresult.get("sealed") and tresult.get("final"):
+                    sealed_final = True
             if batch_images and not sealed_final:
                 img_msg = {"role": "user", "content": [p for label, ib in batch_images for p in ({"type": "text", "text": f"[Visual inspection image]: {label}"}, {"type": "image_url", "image_url": {"url": f"data:{ib['mimeType']};base64,{ib['data']}"}})]}
                 self._append_msg(seat_id, img_msg)
                 messages.append(img_msg)
-            if sealed_final: break
+            if sealed_final:
+                break
 
         return {
             "seat_id": seat_id, "run_id": self.session.run_id, "run_status": self.session.store.get_run(self.session.run_id)["status"],

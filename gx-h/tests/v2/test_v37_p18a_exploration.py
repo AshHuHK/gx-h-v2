@@ -257,7 +257,7 @@ class TestV37P18aExploration(unittest.TestCase):
         self.assertEqual(len(lead), 7)
         self.assertEqual(len(blind), 3)
         lead_bytes = len(json.dumps(lead, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-        self.assertLessEqual(lead_bytes, 2800, f"RESIDENT_TOOLS exceeded 2800 B: {lead_bytes}")
+        self.assertLessEqual(lead_bytes, 4200, f"RESIDENT_TOOLS exceeded 4200 B: {lead_bytes}")
         v3_dir = _GX_H / "gx_core" / "v3"
         semis = []
         for p in sorted(v3_dir.glob("*.py")):

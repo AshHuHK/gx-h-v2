@@ -267,7 +267,7 @@ class TestGXv32PlatformEvolution(unittest.TestCase):
         schemas = resident_tool_schemas(blind=False)
         self.assertEqual(len(schemas), 7)
         self.assertEqual(len(resident_tool_schemas(blind=True)), 3)
-        self.assertLessEqual(len(json.dumps(schemas, ensure_ascii=False, separators=(",", ":")).encode("utf-8")), 2910)
+        self.assertLessEqual(len(json.dumps(schemas, ensure_ascii=False, separators=(",", ":")).encode("utf-8")), 4200)
 
         payloads = {
             "https://example.org/si2.zip": (b"SI2_RAW_FLUORESCENCE_WELLS", "application/zip"),

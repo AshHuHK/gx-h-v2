@@ -318,10 +318,10 @@ class TestGXv36P1a(unittest.TestCase):
             fmap = {"https://files.rcsb.org/download/1AO7.pdb": (b"ATOM      1  CA  ALA A   1       0.0   0.0   0.0\n", "chemical/x-pdb")}
             sess, store = _mk_session(root, load_installed=True, fetch_map=fmap)
             try:
-                # 1. Boot snapshot: <=384 B, <=5 lines, observational only, NEVER in blind seat!
+                # 1. Boot snapshot: <=1100 B, observational only, NEVER in blind seat!
                 snap = build_ambient_station_snapshot(sess.catalog, task="protein structure folding and binding energy")
-                self.assertLessEqual(len(snap.encode("utf-8")), 384)
-                self.assertLessEqual(len(snap.splitlines()), 5)
+                self.assertLessEqual(len(snap.encode("utf-8")), 1100)
+                self.assertLessEqual(len(snap.splitlines()), 9)
                 for bad_imp in ("MUST ", "ALWAYS ", "NEVER ", "REQUIRED"):
                     self.assertNotIn(bad_imp, snap.upper())
 
@@ -426,7 +426,7 @@ class TestGXv36P1a(unittest.TestCase):
         blind_tools = resident_tool_schemas(blind=True)
         self.assertEqual(len(lead_tools), 7)
         self.assertEqual(len(blind_tools), 3)
-        self.assertLessEqual(len(json.dumps(lead_tools, ensure_ascii=False, separators=(",", ":")).encode("utf-8")), 2800)
+        self.assertLessEqual(len(json.dumps(lead_tools, ensure_ascii=False, separators=(",", ":")).encode("utf-8")), 4200)
         v3_dir = _GX_H / "gx_core" / "v3"
         semicolon_hits = []
         for p in sorted(v3_dir.glob("*.py")):

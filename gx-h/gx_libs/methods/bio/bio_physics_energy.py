@@ -67,6 +67,12 @@ GX_METHOD_SPEC = {
         "family": "physics_energy",
         "mechanism": "pyrosetta_all_atom_ddg_and_gnina_cnn_docking",
         "applicable_domain": {"inputs": ["pdb", "mmcif", "ppi", "interface", "binding", "ddg", "epistasis", "ligand", "dock", "docking", "gnina", "pyrosetta", "cartesian", "smiles", "batch"]},
+        "contract": {
+            "protocols": "pyrosetta_ddg (local repacking), pyrosetta_cart (Cartesian backbone+sidechain relaxation), pyrosetta_interface (WT audit), gnina_dock (GPU 3D-CNN docking)",
+            "partner_chains": "group1_group2 underscore format (e.g. 'A_B' or 'ABC_DE')",
+            "variant_syntax": "Ch:WTposMT joined by '+' for multi-mutants; CSV columns 'mutations' or 'variant_id' supported",
+            "score_semantics": "Rosetta Energy Units (REU); negative ddG_bind_reu favors tighter binding",
+        },
         "batch": {
             "input_role": "batch",
             "schema": "gx.batch/1",

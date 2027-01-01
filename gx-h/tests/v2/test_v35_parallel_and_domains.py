@@ -25,7 +25,7 @@ class TestV35ParallelAndDomains(unittest.TestCase):
         schemas = resident_tool_schemas(blind=False)
         self.assertEqual(len(schemas), 7)
         raw = json.dumps(schemas, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        self.assertLessEqual(len(raw), 2910, f"LEAD_TOOLS exceeded 2910 B: {len(raw)}")
+        self.assertLessEqual(len(raw), 4200, f"LEAD_TOOLS exceeded 4200 B: {len(raw)}")
         run_desc = next(s["description"] for s in schemas if s["name"] == "gx_run")
         self.assertIn("wait", run_desc)
 

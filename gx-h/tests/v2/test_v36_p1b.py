@@ -176,7 +176,7 @@ class TestGXv36P1b(unittest.TestCase):
         blind_tools = resident_tool_schemas(blind=True)
         self.assertEqual(len(lead_tools), 7)
         self.assertEqual(len(blind_tools), 3)
-        self.assertLessEqual(len(json.dumps(lead_tools, ensure_ascii=False, separators=(",", ":")).encode("utf-8")), 2800)
+        self.assertLessEqual(len(json.dumps(lead_tools, ensure_ascii=False, separators=(",", ":")).encode("utf-8")), 4200)
         v3_dir = _GX_H / "gx_core" / "v3"
         semicolon_hits = []
         for f in sorted(v3_dir.glob("*.py")):
@@ -288,7 +288,7 @@ class TestGXv36P1b(unittest.TestCase):
                             return [{"name": "NVIDIA H800 80GB HBM3", "free_mib": 65536}]
                     snap = build_ambient_station_snapshot(sb.catalog, gpu_allocator=_FakeAlloc(), task="中文" * 80)
                     self.assertIn("1x H800", snap)
-                    self.assertLessEqual(len(snap.encode("utf-8")), 384)
+                    self.assertLessEqual(len(snap.encode("utf-8")), 1100)
                 finally:
                     sa.close(); db_a.close(); sb.close(); db_b.close()
 

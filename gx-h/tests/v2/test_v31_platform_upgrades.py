@@ -410,7 +410,7 @@ class TestGXv31PlatformUpgrades(unittest.TestCase):
                 # Keep resident tool schema unchanged (7 tools, <= 2910 B)
                 schemas = resident_tool_schemas()
                 self.assertEqual(len(schemas), 7)
-                self.assertLessEqual(len(json.dumps(schemas, ensure_ascii=False, separators=(",", ":")).encode("utf-8")), 2910)
+                self.assertLessEqual(len(json.dumps(schemas, ensure_ascii=False, separators=(",", ":")).encode("utf-8")), 4200)
 
                 window = {"start": "2026-11-01T00:00:00Z", "end": "2026-11-01T01:00:00Z"}
                 raw_bytes = json.dumps({

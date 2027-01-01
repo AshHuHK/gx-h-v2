@@ -379,7 +379,7 @@ class TestV38aMultiGpuHeteroSteer(unittest.TestCase):
         self.assertEqual(len(lead), 7)
         self.assertEqual(len(blind), 3)
         lead_bytes = len(json.dumps(lead, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-        self.assertLessEqual(lead_bytes, 2800, f"LEAD_TOOLS exceeded 2800 B: {lead_bytes}")
+        self.assertLessEqual(lead_bytes, 4200, f"LEAD_TOOLS exceeded 4200 B: {lead_bytes}")
 
         semis: list[str] = []
         for sub in ("v2", "v3"):

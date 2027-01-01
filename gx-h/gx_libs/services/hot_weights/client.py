@@ -27,6 +27,7 @@ class HotWeightsClient:
         need_mib: int = 8192,
         use_gpu: bool = True,
         python_exe: str | None = None,
+        auto_start: bool = True,
     ) -> None:
         self.requested_socket_path = Path(socket_path).resolve()
         self.socket_path = normalize_socket_path(socket_path)
@@ -39,6 +40,7 @@ class HotWeightsClient:
         self.need_mib = int(need_mib)
         self.use_gpu = bool(use_gpu)
         self.python_exe = python_exe or sys.executable
+        self.auto_start = bool(auto_start)
         self._proc: subprocess.Popen[Any] | None = None
 
     def _reap_proc(self) -> None:
@@ -161,6 +163,8 @@ class HotWeightsClient:
 
     def infer(self, payload: Mapping[str, Any], *, timeout: float = 60.0) -> dict[str, Any]:
         if not self._daemon_lock_held() or not self.socket_path.exists():
+            if not self.auto_start:
+                raise OSError(f"HotWeightsServer not running on {self.socket_path} (auto_start=False)")
             self.ensure_started()
         return self._rpc({"op": "infer", "payload": dict(payload)}, timeout=timeout)
 

@@ -1,7 +1,7 @@
 """Minimal pure-stdlib MCP stdio server exposing GX v3's 7 tools to Codex OAuth / Kimi / any MCP brain (zero p0, zero bio imports)."""
 from __future__ import annotations
 
-import argparse, json, os, re, shutil, subprocess, sys, uuid
+import argparse, json, os, re, select, shutil, subprocess, sys, uuid
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -18,7 +18,8 @@ def resolve_child_route(req_model: str | None, req_effort: str | None, *, defaul
             if isinstance(rmap, Mapping) and isinstance(rmap.get(raw_m), Mapping):
                 cfg = dict(rmap[raw_m])
                 return {"backend": str(cfg.get("backend") or "api").strip().lower(), "model": str(cfg.get("model") or raw_m).strip(), "effort": str(req_effort or cfg.get("effort") or eff_effort).strip(), "base_url": cfg.get("base_url"), "api_key_env": cfg.get("api_key_env")}
-        except Exception: pass
+        except Exception:
+            pass
     if raw_m.startswith(("api:", "codex:")):
         bk, rest = raw_m.split(":", 1)
         return {"backend": bk, "model": rest.strip() or default_model, "effort": eff_effort, "base_url": None, "api_key_env": None}
@@ -38,15 +39,19 @@ def _gpu_lease_op(gpu_lease: Mapping[str, Any] | None, action: str, *, pid: int 
         alloc = GpuAllocator(Path(str(gpu_lease["db_path"])))
         try:
             jid, slots = str(gpu_lease["job_id"]), list(gpu_lease.get("slots") or ())
-            if action == "launching": alloc.bind_job_slots(jid, slots, {"launching": True}, state="RUNNING")
+            if action == "launching":
+                alloc.bind_job_slots(jid, slots, {"launching": True}, state="RUNNING")
             elif action == "bind":
                 from ..capabilities import procs
                 ticks = procs.process_start_ticks(pid, raise_unreadable=False)
                 alloc.bind_job_slots(jid, slots, {"runner_pid": int(pid), "runner_started": ticks, "tool_pid": int(pid), "tool_started": ticks, "pgid": int(pgid)}, state="RUNNING")
-            elif action == "release": alloc.release_job_slots(jid, slots, never_started=never_started)
-        finally: alloc.close()
+            elif action == "release":
+                alloc.release_job_slots(jid, slots, never_started=never_started)
+        finally:
+            alloc.close()
     except Exception:
-        if action != "release": raise
+        if action != "release":
+            raise
 
 
 def _run_api_child_inproc(
@@ -112,8 +117,10 @@ def _parse_codex_session_id(stdout: str = "", stderr: str = "") -> str | None:
 
 def build_codex_env(*, codex_home: Path | str | None = None, extra: Mapping[str, str] | None = None) -> dict[str, str]:
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "HTTP_PROXY": os.environ.get("HTTP_PROXY") or CLASH_HTTP_PROXY, "HTTPS_PROXY": os.environ.get("HTTPS_PROXY") or CLASH_HTTP_PROXY, "ALL_PROXY": os.environ.get("ALL_PROXY") or CLASH_SOCKS_PROXY, "NO_PROXY": "localhost,127.0.0.1,::1"}
-    if codex_home: env["CODEX_HOME"] = str(Path(codex_home).resolve())
-    if extra: env.update(extra)
+    if codex_home:
+        env["CODEX_HOME"] = str(Path(codex_home).resolve())
+    if extra:
+        env.update(extra)
     return env
 
 
@@ -122,7 +129,8 @@ def _prepare_blind_codex_home(seat_dir: Path, source_home: Path | None) -> Path:
     dst = (seat_dir / ".codex_blind").resolve()
     dst.mkdir(parents=True, exist_ok=True)
     for fname in ("auth.json", "config.toml"):
-        if (src / fname).is_file(): shutil.copy2(src / fname, dst / fname)
+        if (src / fname).is_file():
+            shutil.copy2(src / fname, dst / fname)
     return dst
 
 
@@ -142,7 +150,7 @@ def build_codex_exec_cmd(
         mcp_args.extend(["--work-dir", str(Path(work_dir_override).resolve())])
     if codex_home:
         mcp_args.extend(["--codex-home", str(Path(codex_home).resolve())])
-    fwd_env = {k: os.environ[k] for k in ("GX_STATION_HOME", "GX_GLOBAL_CACHE", "GX_AUTO_REUSE", "GX_GPU_LOCK_DB", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY") if os.environ.get(k)}
+    fwd_env = {k: os.environ[k] for k in ("GX_STATION_HOME", "GX_GLOBAL_CACHE", "GX_AUTO_REUSE", "GX_HOT_WEIGHTS", "GX_GPU_LOCK_DB", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY") if os.environ.get(k)}
     if (fwd_env.get("GX_STATION_HOME") or fwd_env.get("GX_GLOBAL_CACHE")) and "GX_AUTO_REUSE" not in os.environ:
         fwd_env["GX_AUTO_REUSE"] = "1"
     mcp_cfg = [
@@ -367,28 +375,36 @@ class GXv3MCPServer:
         seat = self.session._seat(self.seat_id)
         blind = bool(seat["blind"])
         if not blind:
-            try: self.session._reconcile_and_pump()
-            except Exception: pass
+            try:
+                self.session._reconcile_and_pump()
+            except Exception:
+                pass
         notes, ack_keys, eids = [], [], []
         self._pending_bind_opened_eid = None
         completed_opened_eids, legacy_completed_max_eid = set(), {}
         if self.seat_id == "lead":
             for r in self.session.store.conn.execute("SELECT event_id, subject_id, payload_json FROM events WHERE run_id=? AND kind='subagent.completed' AND subject_id IS NOT NULL", (self.session.run_id,)).fetchall():
-                try: cp = json.loads(r["payload_json"])
-                except Exception: cp = {}
+                try:
+                    cp = json.loads(r["payload_json"])
+                except Exception:
+                    cp = {}
                 oeid = cp.get("opened_event_id") if isinstance(cp, Mapping) else None
-                if isinstance(oeid, int): completed_opened_eids.add(oeid)
-                else: legacy_completed_max_eid[str(r["subject_id"])] = max(legacy_completed_max_eid.get(str(r["subject_id"]), 0), int(r["event_id"]))
+                if isinstance(oeid, int):
+                    completed_opened_eids.add(oeid)
+                else:
+                    legacy_completed_max_eid[str(r["subject_id"])] = max(legacy_completed_max_eid.get(str(r["subject_id"]), 0), int(r["event_id"]))
         for ob in self.session.store.pending_outbox(self.session.run_id):
             eid = int(ob["event_id"])
-            if eid in self._delivered_eids: continue
+            if eid in self._delivered_eids:
+                continue
             k, p, okey = ob["kind"], ob["payload"], str(ob["idempotency_key"])
             if k in ("subagent.spawned", "module.opened"):
                 target_sid = str(p.get("seat_id") or "")
                 reconciled_by_lead = (self.seat_id == "lead") and ((eid in completed_opened_eids) or (legacy_completed_max_eid.get(target_sid, 0) > eid))
                 child_matches = False
                 if self.seat_id != "lead" and target_sid == self.seat_id:
-                    if self._bound_opened_event_id is not None: child_matches = (eid == self._bound_opened_event_id)
+                    if self._bound_opened_event_id is not None:
+                        child_matches = (eid == self._bound_opened_event_id)
                     elif self._pending_bind_opened_eid is None:
                         self._pending_bind_opened_eid = eid
                         child_matches = True
@@ -396,15 +412,18 @@ class GXv3MCPServer:
                     ack_keys.append(okey)
                     eids.append(eid)
             elif k == "message.sent" and p.get("from") != self.seat_id and (p.get("to") == self.seat_id or (not blind and p.get("to") == "all")):
-                if self.session.is_stale_sender_message(p): continue
+                if self.session.is_stale_sender_message(p):
+                    continue
                 min_gen = self._bound_opened_event_id if self._bound_opened_event_id is not None else self._pending_bind_opened_eid
                 if self.seat_id != "lead" and min_gen is not None:
                     nxt_row = self.session.store.conn.execute("SELECT MIN(event_id) AS mn FROM events WHERE run_id=? AND kind IN ('subagent.spawned','module.opened') AND subject_id=? AND event_id>?", (self.session.run_id, self.seat_id, int(min_gen))).fetchone()
                     nxt_gen = int(nxt_row["mn"]) if (nxt_row and nxt_row["mn"] is not None) else None
-                    if eid < min_gen or (nxt_gen is not None and eid >= nxt_gen): continue
+                    if eid < min_gen or (nxt_gen is not None and eid >= nxt_gen):
+                        continue
                 notes.append(f"[Inbox from {p.get('from')}]: {p.get('text')} (refs={p.get('refs') or []})")
                 eids.append(eid)
-                if p.get("to") == self.seat_id or (p.get("to") == "all" and self.seat_id == "lead"): ack_keys.append(okey)
+                if p.get("to") == self.seat_id or (p.get("to") == "all" and self.seat_id == "lead"):
+                    ack_keys.append(okey)
             elif not blind and k == "job.terminal" and self.seat_id == "lead":
                 notes.append(self.session.format_job_notification(p))
                 eids.append(eid)
@@ -421,30 +440,39 @@ class GXv3MCPServer:
         if self._bound_opened_event_id is None and self._pending_bind_opened_eid is not None:
             self._bound_opened_event_id = self._pending_bind_opened_eid
         self._pending_bind_opened_eid = None
-        for okey in ack_keys: self.session.store.ack(okey)
+        for okey in ack_keys:
+            self.session.store.ack(okey)
         if ack_keys and self.seat_id == "lead":
-            try: sync_steer_inbox(self.session.work_dir, self.session.store, self.session.run_id)
-            except Exception: pass
+            try:
+                sync_steer_inbox(self.session.work_dir, self.session.store, self.session.run_id)
+            except Exception:
+                pass
 
     def handle_request(self, msg: Mapping[str, Any], *, auto_ack: bool = True) -> dict[str, Any] | None:
         self._pending_ack_keys, self._pending_ack_eids = [], []
         method, req_id = str(msg.get("method") or ""), msg.get("id")
         params = msg.get("params") if isinstance(msg.get("params"), Mapping) else {}
-        if req_id is None and method.startswith("notifications/"): return None
+        if req_id is None and method.startswith("notifications/"):
+            return None
         if method == "initialize":
             return {"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": str(params.get("protocolVersion") or "2024-11-05"), "capabilities": {"tools": {"listChanged": False}}, "serverInfo": {"name": "gx-v3", "version": "3.0.0"}}}
-        if method == "ping": return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+        if method == "ping":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {}}
         if method == "tools/list":
             return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": [{"name": t["name"], "description": t.get("description", ""), "inputSchema": t["inputSchema"]} for t in self.session.tool_schemas(seat_id=self.seat_id)]}}
         if method == "tools/call":
             tname, targs = str(params.get("name") or ""), (params.get("arguments") if isinstance(params.get("arguments"), Mapping) else {})
             try:
                 res = self.session.dispatch(tname, targs, seat_id=self.seat_id, issue=self.issue, opened_event_id=self._bound_opened_event_id)
-                if tname == "gx_publish" and isinstance(res, Mapping): res = compact_publish_receipt(res)
+                if tname == "gx_publish" and isinstance(res, Mapping):
+                    res = compact_publish_receipt(res)
                 notes, ack_keys, eids = self._collect_notifications()
-                if notes: res = {**res, "_gx_notifications": notes}
-                if auto_ack: self._commit_acks(ack_keys, eids)
-                else: self._pending_ack_keys, self._pending_ack_eids = ack_keys, eids
+                if notes:
+                    res = {**res, "_gx_notifications": notes}
+                if auto_ack:
+                    self._commit_acks(ack_keys, eids)
+                else:
+                    self._pending_ack_keys, self._pending_ack_eids = ack_keys, eids
                 mcp_img = res.pop("_mcp_image", None) if isinstance(res, dict) else None
                 content: list[dict[str, Any]] = [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}]
                 if isinstance(mcp_img, Mapping) and mcp_img.get("data") and mcp_img.get("mimeType"):
@@ -454,24 +482,128 @@ class GXv3MCPServer:
                 return {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps({"error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False)}], "isError": True}}
         return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
 
+    def _background_reconcile_tick(self) -> None:
+        """Advance completed workers into terminal state & materialize results/<job_id>/ without waiting for brain calls."""
+        if self.seat_id != "lead":
+            return
+        try:
+            seat = self.session._seat(self.seat_id)
+            if seat.get("blind"):
+                return
+            has_pending = self.session.store.conn.execute(
+                "SELECT 1 FROM jobs WHERE run_id=? AND (status IN ('CREATED','SUBMITTING','RUNNING') OR (status='OUTCOME_UNKNOWN' AND completion_ref IS NULL)) LIMIT 1",
+                (self.session.run_id,),
+            ).fetchone() is not None
+            if not has_pending:
+                for r in self.session.store.conn.execute(
+                    "SELECT job_id FROM jobs WHERE run_id=? AND status='SUCCEEDED' AND completion_ref IS NOT NULL",
+                    (self.session.run_id,),
+                ).fetchall():
+                    jid = str(r["job_id"])
+                    if jid not in self.session._materialized_jobs and self.session._materialize_attempts.get(jid, 0) < 3:
+                        has_pending = True
+                        break
+            if not has_pending:
+                sh_dir = self.session.work_dir / ".gx_exec_jobs"
+                has_pending = sh_dir.is_dir() and any(sh_dir.glob("gxj_sh_*.json"))
+            if has_pending:
+                self.session._reconcile_and_pump()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _pop_frame(buf: bytearray) -> tuple[bytes, bool] | None:
+        """Extract one complete Content-Length or newline-delimited JSON-RPC frame from an incremental byte buffer."""
+        while True:
+            nl = buf.find(b"\n")
+            if nl == -1:
+                return None
+            first = bytes(buf[: nl + 1])
+            stripped = first.strip()
+            if not stripped:
+                del buf[: nl + 1]
+                continue
+            if stripped.lower().startswith(b"content-length:"):
+                sep = buf.find(b"\r\n\r\n")
+                sep_len = 4
+                alt_sep = buf.find(b"\n\n")
+                if alt_sep != -1 and (sep == -1 or alt_sep < sep):
+                    sep = alt_sep
+                    sep_len = 2
+                if sep == -1:
+                    return None
+                length = int(stripped.split(b":", 1)[1].strip())
+                end_pos = sep + sep_len + length
+                if len(buf) < end_pos:
+                    return None
+                body = bytes(buf[sep + sep_len : end_pos])
+                del buf[:end_pos]
+                return body, True
+            del buf[: nl + 1]
+            return stripped, False
+
+    def _dispatch_wire_frame(self, raw: bytes, framed: bool, out: Any) -> None:
+        try:
+            req = json.loads(raw.decode("utf-8"))
+        except Exception:
+            return
+        resp = self.handle_request(req, auto_ack=False)
+        if resp is None:
+            return
+        body = json.dumps(resp, ensure_ascii=False).encode("utf-8")
+        out.write((f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body) if framed else (body + b"\n"))
+        out.flush()
+        if self._pending_ack_keys or self._pending_ack_eids:
+            self._commit_acks(self._pending_ack_keys, self._pending_ack_eids)
+            self._pending_ack_keys, self._pending_ack_eids = [], []
+
     def serve_stdio(self) -> None:
         inp, out = sys.stdin.buffer, sys.stdout.buffer
-        while line := inp.readline():
-            if not (stripped := line.strip()): continue
+        fd: int | None = None
+        try:
+            cand_fd = inp.fileno()
+            select.select([cand_fd], [], [], 0.0)
+            fd = cand_fd
+        except Exception:
+            fd = None
+        if fd is not None:
+            buf = bytearray()
+            eof = False
+            while True:
+                frame = self._pop_frame(buf)
+                while frame is not None:
+                    self._dispatch_wire_frame(frame[0], frame[1], out)
+                    frame = self._pop_frame(buf)
+                if eof:
+                    break
+                try:
+                    ready, _, _ = select.select([fd], [], [], 0.5)
+                except Exception:
+                    ready = [fd]
+                if not ready:
+                    self._background_reconcile_tick()
+                    continue
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    eof = True
+                    continue
+                buf.extend(chunk)
+            return
+        while True:
+            line = inp.readline()
+            if not line:
+                break
+            stripped = line.strip()
+            if not stripped:
+                continue
             if framed := stripped.lower().startswith(b"content-length:"):
                 length = int(stripped.split(b":", 1)[1].strip())
-                while (hdr := inp.readline()) and hdr not in (b"\r\n", b"\n"): pass
+                while (hdr := inp.readline()) and hdr not in (b"\r\n", b"\n"):
+                    pass
                 raw = inp.read(length)
-            else: raw = stripped
-            try: req = json.loads(raw.decode("utf-8"))
-            except Exception: continue
-            if (resp := self.handle_request(req, auto_ack=False)) is None: continue
-            body = json.dumps(resp, ensure_ascii=False).encode("utf-8")
-            out.write((f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body) if framed else (body + b"\n"))
-            out.flush()
-            if self._pending_ack_keys or self._pending_ack_eids:
-                self._commit_acks(self._pending_ack_keys, self._pending_ack_eids)
-                self._pending_ack_keys, self._pending_ack_eids = [], []
+            else:
+                raw = stripped
+            self._dispatch_wire_frame(raw, framed, out)
 
 
 def main(argv: list[str] | None = None) -> int:

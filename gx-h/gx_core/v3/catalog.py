@@ -181,7 +181,8 @@ def _load_domain_manifests(hroot: Path | None = None) -> dict[str, Any]:
 
 def resolve_default_science_python() -> str:
     for cand in (os.environ.get("GX_SCI_PYTHON"), shutil.which("python3"), shutil.which("python"), sys.executable):
-        if cand and os.access(cand, os.X_OK): return os.path.abspath(cand)
+        if cand and os.access(cand, os.X_OK):
+            return os.path.abspath(cand)
     return sys.executable
 
 
@@ -200,7 +201,8 @@ def _schema_compatibility(hroot: Path | None = None) -> tuple[dict[str, set[str]
         for group in raw.get("aliases") or ():
             if isinstance(group, Sequence) and not isinstance(group, (str, bytes)):
                 norm = {str(x).strip().lower() for x in group if str(x).strip()}
-                for t in norm: aliases.setdefault(t, set()).update(norm)
+                for t in norm:
+                    aliases.setdefault(t, set()).update(norm)
         if isinstance(raw_ms := raw.get("method_slots"), Mapping):
             for mbase, types in raw_ms.items():
                 if isinstance(types, Sequence) and not isinstance(types, (str, bytes)):
@@ -229,10 +231,12 @@ _DB_META_CACHE: dict[tuple[str, int, int], tuple[dict[str, Any], str]] = {}
 
 def discover_databases(hroot: Path | None = None, *, include_keywords: bool = False) -> list[dict[str, Any]]:
     ddir = (hroot or harness_root()).resolve() / "gx_libs" / "databases"
-    if not ddir.is_dir(): return []
+    if not ddir.is_dir():
+        return []
     out: list[dict[str, Any]] = []
     for p in sorted(ddir.iterdir()):
-        if not p.is_file() or p.name.startswith(".") or p.suffix.lower() not in (".json", ".md"): continue
+        if not p.is_file() or p.name.startswith(".") or p.suffix.lower() not in (".json", ".md"):
+            continue
         st = p.stat()
         ckey = (str(p.resolve()), int(st.st_mtime_ns), int(st.st_size))
         if ckey not in _DB_META_CACHE:
@@ -243,7 +247,8 @@ def discover_databases(hroot: Path | None = None, *, include_keywords: bool = Fa
                     pid = str(doc.get("id") or p.stem)
                     title = str(doc.get("title") or doc.get("name") or pid)
                     desc = str(doc.get("description") or title)
-                except Exception: pass
+                except Exception:
+                    pass
             _DB_META_CACHE[ckey] = ({"id": pid, "kind": "database", "path": ckey[0], "title": title[:120], "description": desc[:160]}, raw[:2000].lower())
         base_ent, kw = _DB_META_CACHE[ckey]
         out.append({**base_ent, **({"_keywords": kw} if include_keywords else {})})
@@ -251,22 +256,26 @@ def discover_databases(hroot: Path | None = None, *, include_keywords: bool = Fa
 
 
 def read_database(name: str, hroot: Path | None = None) -> dict[str, Any] | None:
-    if not (target := str(name or "").strip()): return None
+    if not (target := str(name or "").strip()):
+        return None
     for it in discover_databases(hroot=hroot):
         p = Path(it["path"])
         if target in (it["id"], p.stem, p.name):
             text = p.read_text(encoding="utf-8", errors="replace")
             res: dict[str, Any] = {"id": it["id"], "kind": "database", "path": it["path"], "title": it["title"], "content": text}
             if p.suffix.lower() == ".json":
-                try: res["data"] = strict_json_loads(text, require_object=True)
-                except Exception: pass
+                try:
+                    res["data"] = strict_json_loads(text, require_object=True)
+                except Exception:
+                    pass
             return res
     return None
 
 
 def discover_optional_skills(hroot: Path | None = None, *, include_keywords: bool = False) -> list[dict[str, Any]]:
     sdir = (hroot or harness_root()).resolve() / "gx_libs" / "skills"
-    if not sdir.is_dir(): return []
+    if not sdir.is_dir():
+        return []
     out: list[dict[str, Any]] = []
     for p in sorted(sdir.glob("*.md")):
         raw = p.read_text(encoding="utf-8", errors="replace")
@@ -792,7 +801,8 @@ class MethodSpec:
                     eff_launch_env[ak] = os.environ[ak]
         req_gpu_mib, req_gpu_count, req_gpu_scope = eff_ops.pop("gpu_mib", None), eff_ops.pop("gpu_count", None), eff_ops.pop("gpu_scope", None)
         if req_gpu_mib is not None:
-            if isinstance(req_gpu_mib, bool) or not isinstance(req_gpu_mib, int) or req_gpu_mib <= 0: raise SchemaInvalid(f"ops.gpu_mib must be a positive integer, got {req_gpu_mib!r}")
+            if isinstance(req_gpu_mib, bool) or not isinstance(req_gpu_mib, int) or req_gpu_mib <= 0:
+                raise SchemaInvalid(f"ops.gpu_mib must be a positive integer, got {req_gpu_mib!r}")
             eff_base_resources["gpu"] = {"memory_mib": int(req_gpu_mib), "scope": str(req_gpu_scope or "script_gpu")}
         elif req_gpu_count is not None and eff_base_resources.get("gpu") is None:
             eff_base_resources["gpu"] = {"memory_mib": 8192, "scope": str(req_gpu_scope or "script_gpu")}
@@ -800,15 +810,20 @@ class MethodSpec:
         default_g_cnt = g_spec.pop("count", 1) if g_spec is not None else None
         raw_g_cnt = req_gpu_count if req_gpu_count is not None else default_g_cnt
         if raw_g_cnt is not None:
-            if isinstance(raw_g_cnt, bool) or not isinstance(raw_g_cnt, int) or raw_g_cnt < 1: raise SchemaInvalid(f"gpu.count must be an integer >= 1, got {raw_g_cnt!r}")
-            if g_spec is not None and raw_g_cnt > 1: g_spec["count"] = int(raw_g_cnt)
-        if g_spec is not None: eff_base_resources["gpu"] = g_spec
+            if isinstance(raw_g_cnt, bool) or not isinstance(raw_g_cnt, int) or raw_g_cnt < 1:
+                raise SchemaInvalid(f"gpu.count must be an integer >= 1, got {raw_g_cnt!r}")
+            if g_spec is not None and raw_g_cnt > 1:
+                g_spec["count"] = int(raw_g_cnt)
+        if g_spec is not None:
+            eff_base_resources["gpu"] = g_spec
         raw_timeout = eff_ops.pop("timeout_seconds", None)
         explicit_deadline = (eff_ops.get("wall_seconds") is not None) or (raw_timeout is not None)
         if raw_timeout is not None:
-            if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)) or not (0 < float(raw_timeout) < float("inf")): raise SchemaInvalid(f"ops.timeout_seconds must be a positive finite number, got {raw_timeout!r}")
+            if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)) or not (0 < float(raw_timeout) < float("inf")):
+                raise SchemaInvalid(f"ops.timeout_seconds must be a positive finite number, got {raw_timeout!r}")
             to_int = max(1, int(math.ceil(float(raw_timeout))))
-            if "wall_seconds" in eff_ops and int(eff_ops["wall_seconds"]) != to_int: raise SchemaInvalid(f"conflicting ops.wall_seconds={eff_ops['wall_seconds']} and ops.timeout_seconds={raw_timeout}")
+            if "wall_seconds" in eff_ops and int(eff_ops["wall_seconds"]) != to_int:
+                raise SchemaInvalid(f"conflicting ops.wall_seconds={eff_ops['wall_seconds']} and ops.timeout_seconds={raw_timeout}")
             eff_ops["wall_seconds"], explicit_deadline = to_int, True
         eff_enforce_time = bool(enforce_time_limits) if enforce_time_limits is not None else explicit_deadline
         ops_cfg = {"schema": "gx.ops/1", "job": [{"match": {"capabilities": [self.capability_version]}, "set": eff_ops}]} if eff_ops else None
@@ -1216,7 +1231,7 @@ class UnifiedCatalog:
 
 
 def build_ambient_station_snapshot(catalog: UnifiedCatalog, *, gpu_allocator: Any = None, task: str = "") -> str:
-    """Purely observational <=384 B (5-line) station capability snapshot for Lead boot (0 imperatives, never in blind seats)."""
+    """Observational <=1100 B station capability manifest for Lead boot (0 imperatives, never shown to blind seats)."""
     py_exe = resolve_default_science_python()
     gpu_line = f"Station CPU-only | {py_exe}"
     if gpu_allocator is not None:
@@ -1227,14 +1242,24 @@ def build_ambient_station_snapshot(catalog: UnifiedCatalog, *, gpu_allocator: An
             devs: Sequence[Any] = ()
             if isinstance(raw_probe, Mapping):
                 if raw_probe.get("ok") is False:
-                    gpu_line = f"Station GPU probe error: {str(raw_probe.get('error') or 'probe_failed')[:36]} | {py_exe}"
+                    gpu_line = f"Station GPU probe error: {str(raw_probe.get('error') or 'probe_failed')[:48]} | {py_exe}"
                 else:
                     devs = list(raw_probe.get("devices") or ())
             elif isinstance(raw_probe, (list, tuple)):
                 devs = list(raw_probe)
             if devs:
-                free_mibs = [float((dv.get("memory_free_mib") if dv.get("memory_free_mib") is not None else dv.get("free_mib", 0)) if isinstance(dv, Mapping) else getattr(dv, "memory_free_mib", getattr(dv, "free_mib", 0)) or 0) for dv in devs]
-                dev_names = [str((dv.get("name", "GPU") if isinstance(dv, Mapping) else getattr(dv, "name", "GPU")) or "GPU").replace("NVIDIA ", "").strip()[:24] or "GPU" for dv in devs]
+                free_mibs = [
+                    float(
+                        (dv.get("memory_free_mib") if dv.get("memory_free_mib") is not None else dv.get("free_mib", 0))
+                        if isinstance(dv, Mapping)
+                        else getattr(dv, "memory_free_mib", getattr(dv, "free_mib", 0)) or 0
+                    )
+                    for dv in devs
+                ]
+                dev_names = [
+                    str((dv.get("name", "GPU") if isinstance(dv, Mapping) else getattr(dv, "name", "GPU")) or "GPU").replace("NVIDIA ", "").strip()[:24] or "GPU"
+                    for dv in devs
+                ]
                 dname = dev_names[0] if len(set(dev_names)) == 1 else "mixed GPU"
                 tot_g, min_g = int(round(sum(free_mibs) / 1024.0)), int(round(min(free_mibs) / 1024.0))
                 gpu_line = f"Station {len(devs)}x {dname} free {tot_g} GiB (min {min_g}) | {py_exe}" if len(devs) > 1 else f"Station 1x {dname} free {tot_g} GiB | {py_exe}"
@@ -1245,25 +1270,43 @@ def build_ambient_station_snapshot(catalog: UnifiedCatalog, *, gpu_allocator: An
     cand_specs = [sp for sp, _ in catalog._dedup_methods() if sp.tier == "general"]
     cand_by_id = {sp.method_id: sp for sp in cand_specs}
     chosen: list[MethodSpec] = []
+    seen_ids: set[str] = set()
     if task:
-        hits = catalog.search(query=task[:4000], kind="method", limit=6, compact=True)
-        chosen = [cand_by_id[str(h["id"])] for h in hits if h.get("kind") == "method" and str(h["id"]) in cand_by_id][:3]
+        hits = catalog.search(query=task[:4000], kind="method", limit=8, compact=True)
+        for h in hits:
+            mid = str(h.get("id") or "")
+            if h.get("kind") == "method" and mid in cand_by_id and mid not in seen_ids:
+                chosen.append(cand_by_id[mid])
+                seen_ids.add(mid)
     if not chosen:
-        chosen = sorted(cand_specs, key=lambda sp: sp.method_id)[:3]
+        for sp in sorted(cand_specs, key=lambda x: x.method_id):
+            if sp.method_id not in seen_ids:
+                chosen.append(sp)
+                seen_ids.add(sp.method_id)
 
     def _fit_utf8(s: str, limit_b: int) -> str:
         raw = s.encode("utf-8")
         return raw[:limit_b].decode("utf-8", errors="ignore") if len(raw) > limit_b else s
 
+    def _short_desc(text: str, max_b: int = 92) -> str:
+        clean = " ".join(str(text or "").split())
+        if len(clean.encode("utf-8")) <= max_b:
+            return clean
+        cut = _fit_utf8(clean, max_b - 3).rsplit(" ", 1)[0].rstrip(",;:-")
+        return f"{cut}..." if cut else _fit_utf8(clean, max_b)
+
     def _fmt_method(sp: MethodSpec) -> str:
         g_spec = sp.resources.get("gpu") or sp.gpu_resources.get("gpu")
         g_txt = f"{int(round(int(g_spec.get('memory_mib', 0)) / 1024.0))} GiB" if isinstance(g_spec, Mapping) and g_spec.get("memory_mib") else "CPU"
-        if not sp.resources.get("gpu") and sp.gpu_resources: g_txt = f"CUDA {g_txt} opt"
-        return f"{sp.method_id} ({g_txt}{' | batch' if isinstance((sp.method_card or {}).get('batch'), Mapping) else ''}) - {_fit_utf8(sp.description, 44)}"
+        if not sp.resources.get("gpu") and sp.gpu_resources:
+            g_txt = f"CUDA {g_txt} opt"
+        b_tag = " | batch" if isinstance((sp.method_card or {}).get("batch"), Mapping) else ""
+        return f"- {sp.method_id} ({g_txt}{b_tag}): {_short_desc(sp.description, 88)}"
 
     env_line = ""
     try:
-        present_dirs, present_n = {}, 0
+        present_dirs: dict[str, int] = {}
+        present_n = 0
         for eid, einfo in load_site_environments().items():
             if eid != "control-plane-python" and (ep := str(einfo.get("python") or "")) and os.path.isfile(ep):
                 present_n += 1
@@ -1272,20 +1315,20 @@ def build_ambient_station_snapshot(catalog: UnifiedCatalog, *, gpu_allocator: An
                 present_dirs[proot] = present_dirs.get(proot, 0) + 1
         if present_n > 0 and present_dirs:
             top_root, top_n = max(present_dirs.items(), key=lambda kv: (kv[1], kv[0]))
-            env_line = _fit_utf8(f"Envs ({f'{top_n}/{present_n}' if len(present_dirs) > 1 else top_n}): {top_root}", 110)
+            env_line = _fit_utf8(f"Envs ({f'{top_n}/{present_n}' if len(present_dirs) > 1 else top_n}): {top_root}", 120)
     except Exception:
         env_line = ""
 
-    header, footer = _fit_utf8(gpu_line, 120), f"gx_find(ref=...) | skills {len(discover_optional_skills())} | dbs {len(discover_databases())}"
-    tail_lines, mid_lines = ([env_line] if env_line else []) + [footer], []
-    for sp in chosen[: (2 if env_line else 3)]:
+    budget_b = 1100
+    header = _fit_utf8(gpu_line, 140)
+    footer = f"Inspect via gx_find(ref=<id>); outputs auto-materialize to results/<job_id>/; wait via gx_run('wait', params={{'job_ids':[...]}}) | skills {len(discover_optional_skills())} | dbs {len(discover_databases())}"
+    tail_lines = ([env_line] if env_line else []) + [footer]
+    mid_lines: list[str] = []
+    for sp in chosen[:6]:
         line = _fmt_method(sp)
-        if len("\n".join([header, *mid_lines, line, *tail_lines]).encode("utf-8")) <= 384: mid_lines.append(line)
+        if len("\n".join([header, *mid_lines, line, *tail_lines]).encode("utf-8")) <= budget_b:
+            mid_lines.append(line)
         else:
-            rem_b = 384 - len("\n".join([header, *mid_lines, *tail_lines]).encode("utf-8")) - 1
-            if rem_b >= len(sp.method_id.encode("utf-8")) + 6: mid_lines.append(_fit_utf8(line, rem_b))
             break
-    lines_out = [header, *mid_lines]
-    if env_line and len("\n".join([*lines_out, env_line, footer]).encode("utf-8")) <= 384: lines_out.append(env_line)
-    lines_out.append(footer)
-    return _fit_utf8("\n".join(lines_out[:5]), 384)
+    lines_out = [header, *mid_lines, *tail_lines]
+    return _fit_utf8("\n".join(lines_out), budget_b)

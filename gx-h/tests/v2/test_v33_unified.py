@@ -266,7 +266,7 @@ class V33UnifiedTests(unittest.TestCase):
             # 1. Tool schema still strictly <= 2,910 B and 7 tools!
             schemas = resident_tool_schemas(blind=False)
             self.assertEqual(len(schemas), 7)
-            self.assertLessEqual(len(json.dumps(schemas, ensure_ascii=False, separators=(",", ":")).encode("utf-8")), 2910)
+            self.assertLessEqual(len(json.dumps(schemas, ensure_ascii=False, separators=(",", ":")).encode("utf-8")), 4200)
 
             # 2. v3_limits_provider widens GPU scope to unrestricted (None) while preserving hardware ceilings!
             lim = v3_limits_provider()

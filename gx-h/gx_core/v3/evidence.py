@@ -17,7 +17,8 @@ _OBS_RESERVED_KEYS = frozenset({"retraction_status", "retracted_sources", "scien
 
 
 def normalize_relation(raw: Any) -> str | None:
-    if raw is None: return None
+    if raw is None:
+        return None
     s = str(raw).strip().lower()
     return ("supports" if s in ("support", "supports", "supporting") else "refutes" if s in ("refute", "refutes", "refuting", "contradict", "contradicts") else "context" if s in ("context", "background", "neutral", "info") else "unclassified" if s in ("unclassified", "none", "clear") else None)
 
@@ -33,14 +34,17 @@ def decode_retraction_graph(board: Mapping[str, Any]) -> tuple[set[tuple[str, st
 
 def is_partial_output_file(oname: str, path: Path) -> bool:
     on_l = str(oname).lower()
-    if not on_l.endswith((".json", ".jsonl")): return False
+    if not on_l.endswith((".json", ".jsonl")):
+        return False
     try:
         if on_l.endswith(".jsonl"):
             with path.open("r", encoding="utf-8") as fh:
                 for ln in fh:
-                    if not ln.strip(): continue
+                    if not ln.strip():
+                        continue
                     st_u = str(strict_json_loads(ln, require_object=True).get("status") or "").upper()
-                    if (on_l == "results.jsonl" and st_u != "SUCCEEDED") or (st_u and st_u not in ("SUCCEEDED", "OK")): return True
+                    if (on_l == "results.jsonl" and st_u != "SUCCEEDED") or (st_u and st_u not in ("SUCCEEDED", "OK")):
+                        return True
                 return False
         doc = strict_json_loads(path.read_bytes(), require_object=True)
         return str(doc.get("status") or "").upper() in ("PARTIAL", "FAILED", "CANCELLED") or int(doc.get("n_failed") or 0) > 0
@@ -67,14 +71,18 @@ def validate_item_cache_origins(sdoc: Mapping[str, Any]) -> tuple[str, list[dict
         return "corrupt", []
     seen_keys, seen_prods, total_attr, clean_origs = set(), set(), 0, []
     for o in origs:
-        if not isinstance(o, Mapping) or not (o.get("source_db") and o.get("source_run") and o.get("source_job")): return "corrupt", []
+        if not isinstance(o, Mapping) or not (o.get("source_db") and o.get("source_run") and o.get("source_job")):
+            return "corrupt", []
         pt = (str(Path(str(o["source_db"])).resolve()), str(o["source_run"]), str(o["source_job"]))
-        if pt in seen_prods: return "corrupt", []
+        if pt in seen_prods:
+            return "corrupt", []
         seen_prods.add(pt)
         if ic_hits > 0:
             ks = o.get("item_keys")
-            if not isinstance(ks, list) or not ks or any(not isinstance(k, str) or not k for k in ks): return "corrupt", []
-            if len(set(ks)) != len(ks) or ("n_items" in o and (isinstance(o["n_items"], bool) or o["n_items"] != len(ks))): return "corrupt", []
+            if not isinstance(ks, list) or not ks or any(not isinstance(k, str) or not k for k in ks):
+                return "corrupt", []
+            if len(set(ks)) != len(ks) or ("n_items" in o and (isinstance(o["n_items"], bool) or o["n_items"] != len(ks))):
+                return "corrupt", []
             seen_keys.update(ks)
             total_attr += len(ks)
         clean_origs.append(dict(o))
@@ -82,12 +90,15 @@ def validate_item_cache_origins(sdoc: Mapping[str, Any]) -> tuple[str, list[dict
 
 
 def is_partial_outputs(artifacts: ArtifactStore, outputs_map: Mapping[str, Any], *, run_id: str) -> bool:
-    if "results.jsonl" in outputs_map and "summary.json" not in outputs_map: return True
+    if "results.jsonl" in outputs_map and "summary.json" not in outputs_map:
+        return True
     for oname, ent in outputs_map.items():
         if isinstance(ent, Mapping) and (oref := ent.get("artifact_ref")) and str(oname).lower().endswith((".json", ".jsonl")):
             try:
-                if is_partial_output_file(str(oname), artifacts.blob_path(str(oref), run_id=run_id)): return True
-            except Exception: return True
+                if is_partial_output_file(str(oname), artifacts.blob_path(str(oref), run_id=run_id)):
+                    return True
+            except Exception:
+                return True
     return False
 
 
@@ -127,10 +138,13 @@ def _verify_local_producer_job(store: Store, artifacts: ArtifactStore, run_id: s
 def _check_ext_head_changed(ext_key: str, old_head: int, *, kinds_sql: str) -> bool:
     """Fail-closed check whether an external SQLite run (`ext:<db>::<run_id>[::<item>]`) gained new events or disappeared."""
     parts = ext_key[4:].split("::")
-    if len(parts) < 2: return True
-    if int(old_head) == -1: return False
+    if len(parts) < 2:
+        return True
+    if int(old_head) == -1:
+        return False
     db_p, rr, eff_old = Path(parts[0]), parts[1], (-(int(old_head) + 2) if int(old_head) <= -2 else int(old_head))
-    if not db_p.is_file(): return True
+    if not db_p.is_file():
+        return True
     ro: sqlite3.Connection | None = None
     try:
         ro = sqlite3.connect(f"file:{db_p}?mode=ro", uri=True, timeout=5.0)
@@ -140,7 +154,8 @@ def _check_ext_head_changed(ext_key: str, old_head: int, *, kinds_sql: str) -> b
     except Exception:
         return True
     finally:
-        if ro is not None: ro.close()
+        if ro is not None:
+            ro.close()
 
 
 def _has_concurrent_events(store: Store, run_heads: Mapping[str, int], kinds_sql: str) -> bool:
@@ -368,13 +383,15 @@ def fold(
             if orun and ref:
                 retracted_refs.add((orun, ref))
                 for s in sources.values():
-                    if s["origin_run"] == orun and s["ref"] == ref: s["status"] = "RETRACTED"
+                    if s["origin_run"] == orun and s["ref"] == ref:
+                        s["status"] = "RETRACTED"
             elif orun and sid:
                 retracted_sources.add((orun, sid))
                 for s in sources.values():
                     if s["origin_run"] == orun and s["source_id"] == sid:
                         s["status"] = "RETRACTED"
-                        if s.get("ref"): retracted_refs.add((orun, str(s["ref"])))
+                        if s.get("ref"):
+                            retracted_refs.add((orun, str(s["ref"])))
         elif primary_run_id is not None and rid != primary_run_id:
             continue
         elif kind == "message.sent":
@@ -413,20 +430,25 @@ def fold(
             iss, hid = _iss(str(p.get("issue") or "default")), str(p.get("id") or f"hyp:{eid}")
             h = _hyp(iss, hid, eid, text=str(p.get("text") or ""), parent=(str(p["parent"]) if p.get("parent") else None))
             h["last_event"] = eid
-            if p.get("text") and not h["text"]: h["text"] = str(p["text"])
-            if p.get("checkpoint"): h["checkpoint"] = str(p["checkpoint"])
-            if p.get("failure_kind"): h["failure_kind"] = str(p["failure_kind"])
+            if p.get("text") and not h["text"]:
+                h["text"] = str(p["text"])
+            if p.get("checkpoint"):
+                h["checkpoint"] = str(p["checkpoint"])
+            if p.get("failure_kind"):
+                h["failure_kind"] = str(p["failure_kind"])
             rel_low = str(p.get("relation") or "").strip().lower()
             raw_st = str(p.get("status") or {"prune": "DEAD_END", "dead_end": "DEAD_END", "falsified": "FALSIFIED", "superseded": "SUPERSEDED", "leading": "LEADING", "parked": "PARKED"}.get(rel_low) or "").strip().upper()
             if raw_st in ("OPEN", "LEADING", "PARKED", "DEAD_END", "FALSIFIED", "SUPERSEDED"):
                 h["explicit_status"] = raw_st
-                if raw_st in ("DEAD_END", "FALSIFIED") and not h.get("failure_kind"): h["failure_kind"] = "scientific_negative"
+                if raw_st in ("DEAD_END", "FALSIFIED") and not h.get("failure_kind"):
+                    h["failure_kind"] = "scientific_negative"
             if lesson_txt := str(p.get("insight") or p.get("lesson") or (p.get("text") if rel_low in ("insight", "propagate", "prune", "dead_end", "falsified") else "") or "").strip():
                 l_ent = {"event_id": eid, "text": lesson_txt[:200], "refs": list(p.get("refs") or ())}
                 h["lessons"].append(l_ent)
                 if rel_low in ("insight", "propagate") or p.get("propagate_to"):
                     iss["propagated_insights"].append({"hypothesis_id": hid, "parent": h.get("parent"), "target": str(p.get("propagate_to") or "root"), **l_ent})
-            if isinstance(p.get("prediction"), Mapping): h["predictions"].append({**dict(p["prediction"]), "event_id": eid})
+            if isinstance(p.get("prediction"), Mapping):
+                h["predictions"].append({**dict(p["prediction"]), "event_id": eid})
             last_hyp_by_ctx[(rid, str(ev.get("actor") or ""), iss["issue"])] = {"event_id": eid, "id": hid, "relation": p.get("relation"), "text": str(p.get("text") or ""), "refs": list(p.get("refs") or ())}
         elif kind == "observation.recorded":
             iss = _iss(str(p.get("issue") or "default"))
@@ -885,14 +907,18 @@ def verify_external_origin_live(
     ek_self = f"ext:{src_db.resolve()}::{src_run}"
     ek_item = f"{ek_self}::{src_job or src_ref}"
     raw_wm = watermark_event_id if watermark_event_id is not None else (int(external_watermarks[ek_item]) if (external_watermarks and ek_item in external_watermarks) else (int(external_watermarks[ek_self]) if (external_watermarks and ek_self in external_watermarks) else None))
-    if raw_wm == -1: return "UNASSESSED", [f"external_unavailable_at_watermark:{ek_self}"], {ek_item: -1}
+    if raw_wm == -1:
+        return "UNASSESSED", [f"external_unavailable_at_watermark:{ek_self}"], {ek_item: -1}
     if not src_db.is_file() or not (src_db.parent / "objects" / "blobs").is_dir():
-        if raw_wm is not None and raw_wm <= -2: return "RETRACTED", [f"external_retracted_at_watermark:{ek_self}"], {ek_item: raw_wm}
-        if raw_wm is not None and raw_wm >= 0: return "VALID", [], {ek_item: raw_wm}
+        if raw_wm is not None and raw_wm <= -2:
+            return "RETRACTED", [f"external_retracted_at_watermark:{ek_self}"], {ek_item: raw_wm}
+        if raw_wm is not None and raw_wm >= 0:
+            return "VALID", [], {ek_item: raw_wm}
         return "UNASSESSED", [f"external_db_missing:{src_db}"], {ek_item: -1}
     eff_wm = -(raw_wm + 2) if (raw_wm is not None and raw_wm <= -2) else raw_wm
     visit_key, seen = (str(src_db.resolve()), src_run, src_job or src_ref), set(_visited or ())
-    if visit_key in seen: return "UNASSESSED", [f"external_origin_cycle:{visit_key}"], {ek_item: -1}
+    if visit_key in seen:
+        return "UNASSESSED", [f"external_origin_cycle:{visit_key}"], {ek_item: -1}
     seen.add(visit_key)
     ro_conn: sqlite3.Connection | None = None
     def _pack_heads(rstat_v: str, rheads: Mapping[str, Any]) -> dict[str, int]:
@@ -919,9 +945,11 @@ def verify_external_origin_live(
         if not jrow or str(jrow["status"]) != "SUCCEEDED" or (want_skey and str(jrow["science_key"] or "") != want_skey) or not jrow["admission_ref"] or not jrow["completion_ref"]:
             return "UNASSESSED", [f"external_job_invalid:{src_run}:{src_job}"], {ek_item: -1}
         src_adm, src_comp = src_arts.read_json(str(jrow["admission_ref"]), run_id=src_run), src_arts.read_json(str(jrow["completion_ref"]), run_id=src_run)
-        if not isinstance(src_comp, Mapping) or src_comp.get("status") != "SUCCEEDED": return "UNASSESSED", [f"external_completion_invalid:{src_run}:{src_job}"], {ek_item: -1}
+        if not isinstance(src_comp, Mapping) or src_comp.get("status") != "SUCCEEDED":
+            return "UNASSESSED", [f"external_completion_invalid:{src_run}:{src_job}"], {ek_item: -1}
         comp_outs = src_comp.get("outputs") if isinstance(src_comp.get("outputs"), Mapping) else {}
-        if not comp_outs: return "UNASSESSED", [f"external_outputs_empty:{src_run}:{src_job}"], {ek_item: -1}
+        if not comp_outs:
+            return "UNASSESSED", [f"external_outputs_empty:{src_run}:{src_job}"], {ek_item: -1}
         if is_partial_outputs(src_arts, comp_outs, run_id=src_run):
             return "UNASSESSED", [f"external_job_partial:{src_run}:{src_job}"], {ek_item: -1}
         if outs_meta is not None and set(comp_outs.keys()) != set(outs_meta.keys()):
@@ -935,13 +963,17 @@ def verify_external_origin_live(
                     return "UNASSESSED", [f"external_input_blob_tampered:{iref}"], {ek_item: -1}
         actual_out_refs: list[str] = []
         for oname, cent in comp_outs.items():
-            if not isinstance(cent, Mapping): return "UNASSESSED", [f"external_output_corrupt:{oname}"], {ek_item: -1}
+            if not isinstance(cent, Mapping):
+                return "UNASSESSED", [f"external_output_corrupt:{oname}"], {ek_item: -1}
             oref, csha = str(cent.get("artifact_ref") or ""), str(cent.get("sha256") or "")
-            if not oref or not csha: return "UNASSESSED", [f"external_output_corrupt:{oname}"], {ek_item: -1}
+            if not oref or not csha:
+                return "UNASSESSED", [f"external_output_corrupt:{oname}"], {ek_item: -1}
             if outs_meta is not None:
                 om = outs_meta.get(oname)
-                if not isinstance(om, Mapping) or csha != str(om.get("sha256") or ""): return "UNASSESSED", [f"external_output_sha_mismatch:{oname}"], {ek_item: -1}
-            if src_arts.verify(oref, run_id=src_run).sha256 != csha: return "UNASSESSED", [f"external_blob_tampered:{oname}"], {ek_item: -1}
+                if not isinstance(om, Mapping) or csha != str(om.get("sha256") or ""):
+                    return "UNASSESSED", [f"external_output_sha_mismatch:{oname}"], {ek_item: -1}
+            if src_arts.verify(oref, run_id=src_run).sha256 != csha:
+                return "UNASSESSED", [f"external_blob_tampered:{oname}"], {ek_item: -1}
             actual_out_refs.append(oref)
         graph = collect_provenance_graph(src_store, src_arts, [src_run], watermark_event_id=eff_wm, external_watermarks=external_watermarks, _ext_visited=seen)
         r_src, r_ref, d_par, d_row = decode_retraction_graph(fold(graph["all_evs"], watermark_event_id=eff_wm, primary_run_id=src_run, watermark_all_runs=(eff_wm is not None)))
@@ -1383,8 +1415,10 @@ def publish_milestone(
     require_verified: bool = False, op_id: str | None = None, related_stores: Sequence[tuple[Store, str]] = (),
     related_artifacts: Mapping[str, ArtifactStore] | None = None, _retry: int = 0,
 ) -> dict[str, Any]:
-    if not report or not report.strip(): raise SchemaInvalid("publish requires non-empty report")
-    if claim_verdict is not None and claim_verdict not in VALID_VERDICTS: raise SchemaInvalid(f"invalid claim_verdict: {claim_verdict!r}")
+    if not report or not report.strip():
+        raise SchemaInvalid("publish requires non-empty report")
+    if claim_verdict is not None and claim_verdict not in VALID_VERDICTS:
+        raise SchemaInvalid(f"invalid claim_verdict: {claim_verdict!r}")
     graph = collect_provenance_graph(store, artifacts, [run_id], related_stores=related_stores, related_artifacts=related_artifacts)
     primary_evs = graph["primary_evs_by_run"].get(run_id, [])
     watermark_h = int(primary_evs[-1]["event_id"]) if primary_evs else 0
@@ -1393,7 +1427,8 @@ def publish_milestone(
     heads_sha = canonical_sha256(run_heads)
     eff_op = op_id or f"pub:{issue}:{canonical_sha256({'heads': run_heads, 'req': req_sha})[:20]}"
     cur_run_status = store.get_run(run_id)["status"] if (final and actor == "lead") else None
-    if (cached_pub := _lookup_cached_publish(store, artifacts, run_id, eff_op, req_sha, heads_sha, final=final, actor=actor)) is not None: return cached_pub
+    if (cached_pub := _lookup_cached_publish(store, artifacts, run_id, eff_op, req_sha, heads_sha, final=final, actor=actor)) is not None:
+        return cached_pub
     if final and actor == "lead" and cur_run_status != "ACTIVE":
         return {"sealed": False, "status": "BLOCKED", "issue": issue, "claim_verdict": claim_verdict or "INCONCLUSIVE", "verification_tier": "NONE", "blockers": [{"code": "run_already_completed", "run_id": run_id, "run_status": cur_run_status}]}
     board = fold(all_evs, watermark_event_id=watermark_h, primary_run_id=run_id)
@@ -1407,26 +1442,31 @@ def publish_milestone(
             (retracted_obs if obs["retraction_status"] == "RETRACTED" else unassessed_obs).append(obs)
             continue
         if obs.get("output_ref"):
-            try: art_by_run.get(obs["run_id"], artifacts).verify(str(obs["output_ref"]), run_id=obs["run_id"])
+            try:
+                art_by_run.get(obs["run_id"], artifacts).verify(str(obs["output_ref"]), run_id=obs["run_id"])
             except Exception as exc:
                 unassessed_obs.append({**obs, "error": str(exc)})
                 continue
         sci_st, tier = _inspect_job_output(store_by_run.get(obs["run_id"], store), art_by_run.get(obs["run_id"], artifacts), obs["run_id"], job_id=obs.get("job_id"), out_ref=obs.get("output_ref"), out_name=obs.get("output_name"), json_cache=json_cache)
         if not obs.get("output_ref") and not obs.get("job_id") and obs.get("source_edges"):
             for ed in obs.get("source_edges") or ():
-                if not isinstance(ed, Mapping) or not ed.get("ref"): continue
+                if not isinstance(ed, Mapping) or not ed.get("ref"):
+                    continue
                 erun = str(ed.get("origin_run") or obs["run_id"])
                 est, etier = _inspect_job_output(store_by_run.get(erun, store), art_by_run.get(erun, artifacts), erun, job_id=None, out_ref=str(ed["ref"]), out_name=None, json_cache=json_cache)
                 if est == "CONTRADICTED":
                     sci_st, tier = "CONTRADICTED", "INDEPENDENTLY_VERIFIED"
                     break
-                if est == "UNASSESSED": sci_st, tier = "UNASSESSED", "UNASSESSED"
-                elif est == "VERIFIED" and sci_st == "EXPLORATORY": sci_st, tier = "VERIFIED", etier
+                if est == "UNASSESSED":
+                    sci_st, tier = "UNASSESSED", "UNASSESSED"
+                elif est == "VERIFIED" and sci_st == "EXPLORATORY":
+                    sci_st, tier = "VERIFIED", etier
         if obs.get("verdict") == "CONTRADICTED" or sci_st == "CONTRADICTED":
             contradicted_obs.append({**obs, "scientific_status": "CONTRADICTED", "verification_tier": tier})
             for hid in set(obs.get("hypothesis_ids") or ()) | set(obs.get("supports") or ()) | set(obs.get("refutes") or ()):
                 contradicted_by_hyp.add(str(hid))
-                if normalize_relation(obs.get("relation")) != "context": refuting_by_hyp.setdefault(str(hid), []).append(obs["observation_id"])
+                if normalize_relation(obs.get("relation")) != "context":
+                    refuting_by_hyp.setdefault(str(hid), []).append(obs["observation_id"])
             continue
         if obs.get("verdict") == "UNASSESSED" or sci_st == "UNASSESSED":
             unassessed_obs.append({**obs, "scientific_status": "UNASSESSED", "verification_tier": "UNASSESSED"})
@@ -1438,7 +1478,8 @@ def publish_milestone(
             shid, h = str(hid), iss["hypotheses"].get(str(hid))
             if shid in (obs.get("refutes") or ()) or (h and obs["observation_id"] in h["refuting_obs"]):
                 obs_refutes_h.add(shid)
-                if obs["observation_id"] not in refuting_by_hyp.get(shid, ()): refuting_by_hyp.setdefault(shid, []).append(obs["observation_id"])
+                if obs["observation_id"] not in refuting_by_hyp.get(shid, ()):
+                    refuting_by_hyp.setdefault(shid, []).append(obs["observation_id"])
         for hid in dict.fromkeys([*(obs.get("supports") or ()), *(obs.get("hypothesis_ids") or ())]):
             shid, h = str(hid), iss["hypotheses"].get(str(hid))
             if shid not in obs_refutes_h and (shid in (obs.get("supports") or ()) or (h and obs["observation_id"] in h["supporting_obs"])) and enriched not in valid_supporting_by_hyp.get(shid, ()):
@@ -1448,7 +1489,8 @@ def publish_milestone(
     all_audit_refs = list(dict.fromkeys([*(str(r) for r in refs), *(str(cr) for crefs in (claimed_hypothesis_refs or {}).values() for cr in crefs)]))
     cited_evidence: list[dict[str, Any]] = []
     for ref in all_audit_refs:
-        try: art = artifacts.verify(ref, run_id=run_id)
+        try:
+            art = artifacts.verify(ref, run_id=run_id)
         except Exception as exc:
             blockers.append({"code": "cited_ref_invalid", "ref": ref, "detail": str(exc)})
             continue
@@ -1480,18 +1522,23 @@ def publish_milestone(
     )
     valid_derived_global, valid_derived_by_ref, direct_supported_hyps = [c for c in valid_derived_cited if str(c["ref"]) in global_ref_set], {str(c["ref"]): c for c in valid_derived_cited}, set()
     if eff_verdict == "SUPPORTED":
-        if not has_any_support: blockers.append({"code": "no_valid_supporting_evidence", "detail": "affirmative SUPPORTED requires at least one valid supporting observation or artifact"})
+        if not has_any_support:
+            blockers.append({"code": "no_valid_supporting_evidence", "detail": "affirmative SUPPORTED requires at least one valid supporting observation or artifact"})
         for ce in cited_evidence:
-            if ce["retraction_status"] in ("RETRACTED", "UNASSESSED"): blockers.append({"code": f"cited_ref_{ce['retraction_status'].lower()}", "ref": ce["ref"], "sources": ce["retracted_sources"]})
-            elif ce["scientific_status"] in ("CONTRADICTED", "UNASSESSED"): blockers.append({"code": f"cited_ref_{ce['scientific_status'].lower()}", "ref": ce["ref"]})
+            if ce["retraction_status"] in ("RETRACTED", "UNASSESSED"):
+                blockers.append({"code": f"cited_ref_{ce['retraction_status'].lower()}", "ref": ce["ref"], "sources": ce["retracted_sources"]})
+            elif ce["scientific_status"] in ("CONTRADICTED", "UNASSESSED"):
+                blockers.append({"code": f"cited_ref_{ce['scientific_status'].lower()}", "ref": ce["ref"]})
         for hid in claimed_hypothesis_ids:
             shid, sup = str(hid), (valid_supporting_by_hyp.get(str(hid)) or [])
             scoped_refs = list(claimed_hypothesis_refs[shid]) if (claimed_hypothesis_refs is not None and shid in claimed_hypothesis_refs) else None
             cand_direct = [valid_derived_by_ref[str(r)] for r in scoped_refs if str(r) in valid_derived_by_ref] if scoped_refs is not None else valid_derived_global
             allow_direct = bool(cand_direct) and shid not in refuting_by_hyp and shid not in unassessed_by_hyp and shid not in contradicted_by_hyp
-            if not sup and not allow_direct: blockers.append({"code": "claimed_hypothesis_unsupported", "hypothesis_id": shid})
+            if not sup and not allow_direct:
+                blockers.append({"code": "claimed_hypothesis_unsupported", "hypothesis_id": shid})
             else:
-                if allow_direct and not sup: direct_supported_hyps.add(shid)
+                if allow_direct and not sup:
+                    direct_supported_hyps.add(shid)
                 if require_verified and not (any(o["verification_tier"] == "INDEPENDENTLY_VERIFIED" for o in sup) or (allow_direct and any(c["verification_tier"] == "INDEPENDENTLY_VERIFIED" for c in cand_direct))):
                     blockers.append({"code": "claimed_hypothesis_not_independently_verified", "hypothesis_id": shid})
         if require_verified and not (any(o["verification_tier"] == "INDEPENDENTLY_VERIFIED" for o in supporting_valid_obs) or any(c["retraction_status"] == "VALID" and c["verification_tier"] == "INDEPENDENTLY_VERIFIED" for c in cited_evidence)):
@@ -1541,7 +1588,8 @@ def publish_milestone(
             milestone_parent_edges.append({"origin_run": orun, **({"source_id": msid} if msid else {}), **({"ref": mref} if mref else {}), **({"row_id": mrow} if mrow else {})})
     for o in [*valid_obs, *(co for co in contradicted_obs if normalize_relation(co.get("relation")) != "context")]:
         orow_id = str(o.get("row_id") or "")
-        if o.get("output_ref"): _add_m_edge(str(o.get("output_origin_run") or o["run_id"]), str(o["output_ref"]), mrow=orow_id)
+        if o.get("output_ref"):
+            _add_m_edge(str(o.get("output_origin_run") or o["run_id"]), str(o["output_ref"]), mrow=orow_id)
         elif o.get("job_id"):
             jrow_m = store.conn.execute("SELECT run_id FROM jobs WHERE job_id=?", (str(o["job_id"]),)).fetchone()
             _add_m_edge(str(jrow_m["run_id"]) if jrow_m else o["run_id"], f"job:{o['job_id']}:{o['output_name']}" if o.get("output_name") else f"job:{o['job_id']}", mrow=orow_id)
@@ -1549,10 +1597,12 @@ def publish_milestone(
             if isinstance(ed, Mapping) and (ed.get("ref") or ed.get("source_id")):
                 _add_m_edge(str(ed.get("origin_run") or o["run_id"]), str(ed.get("ref") or ""), str(ed.get("source_id") or ""), str(ed.get("row_id") or orow_id))
     for ce in cited_evidence:
-        if ce.get("ref"): _add_m_edge(run_id, str(ce["ref"]))
+        if ce.get("ref"):
+            _add_m_edge(run_id, str(ce["ref"]))
     rep_blob, et_blob, prov_blob = artifacts.prepare_bytes(rendered.encode("utf-8")), artifacts.prepare_bytes(strict_json_dumps(evidence_table).encode("utf-8")), artifacts.prepare_bytes(strict_json_dumps(provenance_doc).encode("utf-8"))
     with store.tx():
-        if (cached_tx := _lookup_cached_publish(store, artifacts, run_id, eff_op, req_sha, heads_sha, final=final, actor=actor)) is not None: return cached_tx
+        if (cached_tx := _lookup_cached_publish(store, artifacts, run_id, eff_op, req_sha, heads_sha, final=final, actor=actor)) is not None:
+            return cached_tx
         if final and actor == "lead" and store.get_run(run_id)["status"] != "ACTIVE":
             return {"sealed": False, "status": "BLOCKED", "issue": issue, "claim_verdict": eff_verdict, "verification_tier": overall_tier, "blockers": [{"code": "run_already_completed", "run_id": run_id}]}
         if not has_concurrent_evidence_change(store, run_heads):

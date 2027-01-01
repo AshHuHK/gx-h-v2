@@ -35,7 +35,16 @@ GX_METHOD_SPEC = {
     "method_card": {
         "family": "evolution_msa",
         "mechanism": "offline_mmseqs2_msa_and_pssm",
-        "applicable_domain": {"inputs": ["fasta", "pdb", "mmcif", "msa", "evolution", "conservation"]},
+        "applicable_domain": {
+            "inputs": [
+                "fasta", "pdb", "mmcif", "msa", "evolution", "conservation",
+                "ppi", "binding", "ddg", "epistasis", "interface", "mutant", "complex", "variants",
+            ],
+        },
+        "contract": {
+            "modes": "fast_uniref30 (~1 min offline 1.8 TB UniRef30, low RAM) or full_colabfold (with environmental DB)",
+            "outputs": "per-chain .a3m files + evolution.json with chain-stratified Neff, site_entropy, and wt_log_odds (separates conserved groove/core anchors from hypervariable loops)",
+        },
     },
     "input_slots": {
         "fasta": {"object_type": "bio.sequence_fasta/1"},

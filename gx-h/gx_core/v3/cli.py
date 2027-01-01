@@ -596,6 +596,8 @@ def _capture_turn_deliverables(workspace: Path, run_id: str, work_dir: Path, out
                     },
                     subject_id=run_id,
                 )
+        from gx_libs.services.study_memory import safe_write_study_card
+        safe_write_study_card(sess.store, sess.artifacts, run_id, work_dir=work_dir, deliverables=deliverables)
     except Exception:
         pass
     finally:

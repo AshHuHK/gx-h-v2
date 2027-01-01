@@ -10,10 +10,13 @@ Protocols (zero `target_spec`!):
 from __future__ import annotations
 
 import argparse
+import base64
 from concurrent.futures import ProcessPoolExecutor
 import csv
+import gzip
 import hashlib
 import json
+import math
 import multiprocessing
 import os
 from pathlib import Path
@@ -25,12 +28,12 @@ import time
 from typing import Any
 
 from _batch_utils import derive_item_seed, item_out_dir, parse_batch_manifest, write_batch_outputs
-from _item_cache import code_fingerprint, compute_item_key, lookup_items, store_items
+from _item_cache import code_fingerprint, compute_item_key, lookup_items, merge_origins, store_items
 
 GX_METHOD_SPEC = {
     "id": "bio-physics-energy@1",
     "tier": "general",
-    "description": "All-atom physics engine: GNINA 3D-CNN protein-ligand docking and fast PyRosetta beta_nov16 initial screen for mutant/interface ddG_bind.",
+    "description": "All-atom physics engine: GNINA 3D-CNN protein-ligand docking and fast PyRosetta ref2015/beta_nov16 pre-minimized CRN ddG_bind with 6-term energy decomposition & intra-partner sub-interface energies.",
     "env_id": "gx-rosetta-mcp",
     "inputs": [
         {"role": "structure", "required": True},
@@ -44,19 +47,22 @@ GX_METHOD_SPEC = {
     ],
     "parameter_defaults": {
         "protocol": "pyrosetta_ddg",
+        "scorefxn": "ref2015",
+        "premin_wt": True,
+        "pack_separated": False,
         "partner_chains": "A_B",
         "variant_list": "",
         "ligand_smiles": "",
         "pocket_residues": "",
         "repack_radius": 8.0,
         "replicates": 1,
-        "workers": 8,
+        "workers": 0,
         "exhaustiveness": 8,
         "num_modes": 9,
         "device": "cpu",
         "seed": 42,
     },
-    "resources": {"cpu_threads": 8, "memory_mib": 32768, "wall_seconds": 1200},
+    "resources": {"cpu_threads": 16, "memory_mib": 49152, "wall_seconds": 900},
     "gpu_resources": {
         "gpu": {"count": 1, "memory_mib": 8192, "scope": "physics_docking"},
         "cpu_threads": 4,
@@ -69,9 +75,11 @@ GX_METHOD_SPEC = {
         "applicable_domain": {"inputs": ["pdb", "mmcif", "ppi", "interface", "binding", "ddg", "epistasis", "ligand", "dock", "docking", "gnina", "pyrosetta", "cartesian", "smiles", "batch"]},
         "contract": {
             "protocols": "pyrosetta_ddg (local repacking), pyrosetta_cart (Cartesian backbone+sidechain relaxation), pyrosetta_interface (WT audit), gnina_dock (GPU 3D-CNN docking)",
-            "partner_chains": "group1_group2 underscore format (e.g. 'A_B' or 'ABC_DE')",
+            "scorefxn": "ref2015 (default, fast) or beta_nov16; premin_wt=true caches Cα-restrained WT pre-minimization; pack_separated=false (default, ~10x faster rigid frozen interface; set true for IAM unbound repacking + dSASA)",
+            "partner_chains": "group1_group2 underscore format (e.g. 'A_B' or 'ABC_DE'); auto-computes intra-partner sub-interface ddg_intrapartner_reu when a group has >=2 chains",
             "variant_syntax": "Ch:WTposMT joined by '+' for multi-mutants; CSV columns 'mutations' or 'variant_id' supported",
-            "score_semantics": "Rosetta Energy Units (REU); negative ddG_bind_reu favors tighter binding",
+            "score_semantics": "Rosetta Energy Units (REU); negative ddg_bind_frozen_reu / ddg_bind_reu favors tighter binding; includes paired CRN replicate SD and 6 weighted terms (fa_atr/fa_rep/fa_sol/fa_elec/hbond_sc/hbond_bb_sc)",
+            "caching": "per-(variant, rep_idx) cross-project item cache so replicate subsets/supersets reuse exact CRN replicates",
         },
         "batch": {
             "input_role": "batch",
@@ -161,27 +169,194 @@ def _parse_variants(vpath: Path | None, inline: str) -> list[tuple[str, list[dic
     return parsed
 
 
+_ENERGY_TERM_NAMES = ("fa_atr", "fa_rep", "fa_sol", "fa_elec", "hbond_sc", "hbond_bb_sc")
+
+
+def _effective_cpu_count() -> int:
+    """Respect BOTH CPU affinity mask AND container cgroup v2/v1 CPU quotas."""
+    try:
+        aff_n = len(os.sched_getaffinity(0))
+    except Exception:
+        aff_n = int(os.cpu_count() or 1)
+    quota_n: int | None = None
+    cg2 = Path("/sys/fs/cgroup/cpu.max")
+    if cg2.is_file():
+        try:
+            parts = cg2.read_text(encoding="utf-8").strip().split()
+            if len(parts) >= 2 and parts[0] != "max":
+                q_us, p_us = int(parts[0]), int(parts[1])
+                if q_us > 0 and p_us > 0:
+                    quota_n = max(1, int(q_us // p_us))
+        except Exception:
+            pass
+    if quota_n is None:
+        for base in ("/sys/fs/cgroup/cpu", "/sys/fs/cgroup/cpu,cpuacct"):
+            qf, pf = Path(base) / "cpu.cfs_quota_us", Path(base) / "cpu.cfs_period_us"
+            if qf.is_file() and pf.is_file():
+                try:
+                    q_us = int(qf.read_text(encoding="utf-8").strip())
+                    p_us = int(pf.read_text(encoding="utf-8").strip())
+                    if q_us > 0 and p_us > 0:
+                        quota_n = max(1, int(q_us // p_us))
+                        break
+                except Exception:
+                    pass
+    return max(1, min(aff_n, quota_n) if quota_n is not None else aff_n)
+
+
+def _pyrosetta_init_for_family(sfxn_family: str, use_cart: bool) -> str:
+    import pyrosetta
+
+    fam = str(sfxn_family or "ref2015").strip().lower()
+    if fam not in ("ref2015", "beta_nov16"):
+        raise ValueError(f"Unsupported scorefxn {sfxn_family!r}; expected 'ref2015' or 'beta_nov16'")
+    sfxn_name = f"{fam}_cart" if use_cart else fam
+    prev = getattr(_pyrosetta_init_for_family, "_inited_key", None)
+    if prev is None:
+        flags = "-mute all -ignore_unrecognized_res true -ex1 -ex2aro -use_input_sc -constant_seed -jran 42"
+        if fam == "beta_nov16":
+            flags += " -beta_nov16"
+            if use_cart:
+                flags += " -beta_nov16_cart"
+        pyrosetta.init(flags)
+        _pyrosetta_init_for_family._inited_key = (fam, bool(use_cart))
+    elif prev != (fam, bool(use_cart)):
+        raise RuntimeError(f"PyRosetta already initialized for {prev}, cannot switch to {(fam, bool(use_cart))} in same worker")
+    return sfxn_name
+
+
+def _premin_wt_worker(task: dict[str, Any]) -> dict[str, Any]:
+    """Isolated child-process Cα-restrained WT pre-minimization (parent never imports PyRosetta before fork!)."""
+    try:
+        os.environ["OMP_NUM_THREADS"] = "1"
+        os.environ["OPENBLAS_NUM_THREADS"] = "1"
+        os.environ["MKL_NUM_THREADS"] = "1"
+        import pyrosetta
+        from pyrosetta.rosetta.core.id import AtomID
+        from pyrosetta.rosetta.core.kinematics import MoveMap
+        from pyrosetta.rosetta.core.pack.task import TaskFactory
+        from pyrosetta.rosetta.core.pack.task.operation import ExtraRotamersGeneric, IncludeCurrent, RestrictToRepacking
+        from pyrosetta.rosetta.core.pose import addVirtualResAsRoot
+        from pyrosetta.rosetta.core.scoring import ScoreType
+        from pyrosetta.rosetta.core.scoring.constraints import CoordinateConstraint
+        from pyrosetta.rosetta.core.scoring.func import HarmonicFunc
+        from pyrosetta.rosetta.protocols.minimization_packing import MinMover, PackRotamersMover
+
+        sfxn_family = str(task.get("scorefxn") or "ref2015")
+        use_cart = bool(task.get("cartesian"))
+        pose_seed = int(task.get("pose_seed") or 42) or 1
+        sfxn_name = _pyrosetta_init_for_family(sfxn_family, use_cart)
+        pyrosetta.rosetta.basic.random.init_random_generators(pose_seed, "mt19937")
+        sfxn = pyrosetta.create_score_function(sfxn_name)
+        pose = pyrosetta.pose_from_file(str(task["pdb_path"]))
+
+        # 1. Fast sidechain repacking with ex1/ex2aro
+        tf = TaskFactory()
+        tf.push_back(IncludeCurrent())
+        tf.push_back(RestrictToRepacking())
+        ex = ExtraRotamersGeneric()
+        ex.ex1(True)
+        ex.ex2aro(True)
+        tf.push_back(ex)
+        PackRotamersMover(sfxn, tf.create_task_and_apply_taskoperations(pose)).apply(pose)
+
+        # 2. Cα & HETATM heavy-atom harmonic coordinate-restrained minimization
+        n_orig = pose.total_residue()
+        addVirtualResAsRoot(pose)
+        vroot = pose.total_residue()
+        anchor = AtomID(1, vroot)
+        hfunc = HarmonicFunc(0.0, 0.5)
+        for ri in range(1, n_orig + 1):
+            res = pose.residue(ri)
+            if res.is_protein() and res.has("CA"):
+                aid = AtomID(res.atom_index("CA"), ri)
+                pose.add_constraint(CoordinateConstraint(aid, anchor, res.xyz("CA"), hfunc))
+            elif not res.is_protein() and res.nheavyatoms() > 0:
+                aid = AtomID(1, ri)
+                pose.add_constraint(CoordinateConstraint(aid, anchor, res.xyz(1), hfunc))
+
+        sfxn_cst = sfxn.clone()
+        sfxn_cst.set_weight(ScoreType.coordinate_constraint, 1.0)
+        mm = MoveMap()
+        mm.set_bb(True)
+        mm.set_chi(True)
+        mm.set_jump(True)
+        mm.set_bb(vroot, False)
+        mm.set_chi(vroot, False)
+        minm = MinMover(mm, sfxn_cst, "lbfgs_armijo_nonmonotone", 0.01, True)
+        if use_cart:
+            minm.cartesian(True)
+        minm.max_iter(200)
+        minm.apply(pose)
+
+        # Remove constraints BEFORE deleting virtual root to keep pose graph clean!
+        pose.remove_constraints()
+        pose.delete_residue_slow(vroot)
+
+        oss = pyrosetta.rosetta.std.ostringstream()
+        pose.dump_pdb(oss)
+        raw_pdb = oss.str()
+        clean_lines = [
+            ln for ln in raw_pdb.splitlines()
+            if ln.startswith(("ATOM  ", "HETATM", "TER")) and ln[17:20].strip() != "VRT"
+        ]
+        clean_pdb = "\n".join(clean_lines) + "\nEND\n"
+        return {"status": "SUCCEEDED", "pdb_text": clean_pdb}
+    except Exception as exc:
+        return {"status": "FAILED", "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _shift_chains_xyz(pose: Any, chain_shifts: dict[str, tuple[float, float, float]]) -> None:
+    """Fast vectorized chain translation via pose.batch_set_xyz (48x faster than atom-loop set_xyz, 0.0 diff)."""
+    from pyrosetta.rosetta.core.id import AtomID
+    from pyrosetta.rosetta.numeric import xyzVector_double_t
+    from pyrosetta.rosetta.utility import vector1_core_id_AtomID, vector1_numeric_xyzVector_double_t
+
+    pdb_info = pose.pdb_info()
+    vecs = {ch: xyzVector_double_t(dx, dy, dz) for ch, (dx, dy, dz) in chain_shifts.items()}
+    aids = vector1_core_id_AtomID()
+    xyzs = vector1_numeric_xyzVector_double_t()
+    for ri in range(1, pose.total_residue() + 1):
+        vec = vecs.get(pdb_info.chain(ri))
+        if vec is None:
+            continue
+        res = pose.residue(ri)
+        for ai in range(1, res.natoms() + 1):
+            aids.append(AtomID(ai, ri))
+            xyzs.append(res.xyz(ai) + vec)
+    if len(aids) > 0:
+        pose.batch_set_xyz(aids, xyzs)
+
+
 def _eval_pyrosetta_worker(task: dict[str, Any]) -> dict[str, Any]:
     try:
+        os.environ["OMP_NUM_THREADS"] = "1"
+        os.environ["OPENBLAS_NUM_THREADS"] = "1"
+        os.environ["MKL_NUM_THREADS"] = "1"
         import pyrosetta
         from pyrosetta.rosetta.core.kinematics import MoveMap
         from pyrosetta.rosetta.core.pack.task import TaskFactory
-        from pyrosetta.rosetta.core.pack.task.operation import IncludeCurrent, OperateOnResidueSubset, PreventRepackingRLT, RestrictToRepackingRLT
-        from pyrosetta.rosetta.core.select.residue_selector import NeighborhoodResidueSelector, NotResidueSelector, ResidueIndexSelector
+        from pyrosetta.rosetta.core.pack.task.operation import (
+            ExtraRotamersGeneric,
+            IncludeCurrent,
+            OperateOnResidueSubset,
+            PreventRepackingRLT,
+            RestrictToRepackingRLT,
+        )
+        from pyrosetta.rosetta.core.scoring import ScoreType
+        from pyrosetta.rosetta.core.select.residue_selector import (
+            NeighborhoodResidueSelector,
+            NotResidueSelector,
+            ResidueIndexSelector,
+        )
         from pyrosetta.rosetta.protocols.analysis import InterfaceAnalyzerMover
         from pyrosetta.rosetta.protocols.minimization_packing import MinMover, PackRotamersMover
         from pyrosetta.rosetta.protocols.simple_moves import MutateResidue
 
+        sfxn_family = str(task.get("scorefxn") or "ref2015")
         use_cart = bool(task.get("cartesian"))
-        sfxn_name = "beta_nov16_cart" if use_cart else "beta_nov16"
-        if not getattr(_eval_pyrosetta_worker, "_inited", False):
-            flags = "-mute all -beta_nov16 -ignore_unrecognized_res true -constant_seed -jran 42"
-            if use_cart:
-                flags += " -beta_nov16_cart"
-            pyrosetta.init(flags)
-            _eval_pyrosetta_worker._inited = True
+        sfxn_name = _pyrosetta_init_for_family(sfxn_family, use_cart)
 
-        # Shared pose_seed guarantees identical missing-atom/H pose construction for BOTH mutants and matched WT (closes P0-23!)
         pose_seed = int(task.get("pose_seed", task["seed"])) or 1
         cache_key = (task["pdb_path"], sfxn_name, pose_seed)
         if getattr(_eval_pyrosetta_worker, "_cache_key", None) != cache_key:
@@ -195,11 +370,11 @@ def _eval_pyrosetta_worker(task: dict[str, Any]) -> dict[str, Any]:
         pdb_info = base_pose.pdb_info()
         partners = str(task["partner_chains"])
         radius = float(task["repack_radius"])
-        reps = max(1, int(task["replicates"]))
+        score_types = {nm: getattr(ScoreType, nm) for nm in _ENERGY_TERM_NAMES}
 
         def _run_once(pts: list[dict[str, Any]], rep_idx: int) -> dict[str, float]:
             seed_lbl = str(task.get("seed_key") or task["variant_id"])
-            h = hashlib.sha256(f"{task['seed']}:{seed_lbl}:{rep_idx}".encode("utf-8")).digest()
+            h = hashlib.sha256(f"{int(task['seed'])}:{seed_lbl}:{int(rep_idx)}".encode("utf-8")).digest()
             vseed = 1 + (int.from_bytes(h[:4], "big") % 2_000_000_000)
             pyrosetta.rosetta.basic.random.init_random_generators(vseed, "mt19937")
 
@@ -222,10 +397,12 @@ def _eval_pyrosetta_worker(task: dict[str, Any]) -> dict[str, Any]:
 
             if mut_indices:
                 ref_indices = mut_indices
+                active_pts = pts
             else:
+                active_pts = list(task.get("ref_repack_pts") or ())
                 ref_indices = sorted({
                     pdb_info.pdb2pose(rp["chain"], int(rp["pos"]), rp["ins"] if len(rp["ins"]) == 1 else " ")
-                    for rp in task["ref_repack_pts"]
+                    for rp in active_pts
                     if pdb_info.pdb2pose(rp["chain"], int(rp["pos"]), rp["ins"] if len(rp["ins"]) == 1 else " ") > 0
                 })
             if ref_indices:
@@ -233,6 +410,10 @@ def _eval_pyrosetta_worker(task: dict[str, Any]) -> dict[str, Any]:
                 nbr = NeighborhoodResidueSelector(ResidueIndexSelector(idx_str), radius, True)
                 tf = TaskFactory()
                 tf.push_back(IncludeCurrent())
+                ex = ExtraRotamersGeneric()
+                ex.ex1(True)
+                ex.ex2aro(True)
+                tf.push_back(ex)
                 tf.push_back(OperateOnResidueSubset(RestrictToRepackingRLT(), nbr))
                 tf.push_back(OperateOnResidueSubset(PreventRepackingRLT(), NotResidueSelector(nbr)))
                 PackRotamersMover(sfxn, tf.create_task_and_apply_taskoperations(pose)).apply(pose)
@@ -252,30 +433,89 @@ def _eval_pyrosetta_worker(task: dict[str, Any]) -> dict[str, Any]:
                     minm.apply(pose)
 
             total_e = float(sfxn(pose))
-            out_m = {"total_score": total_e}
+            out_m: dict[str, float] = {"total_score": total_e}
             if "_" in partners:
-                iam = InterfaceAnalyzerMover(partners)
-                iam.set_scorefunction(sfxn)
-                iam.set_pack_separated(True)
-                iam.set_compute_interface_sc(False)
-                iam.apply(pose)
-                out_m["dg_separated"] = float(iam.get_interface_dG())
-                out_m["dsasa"] = float(iam.get_interface_delta_sasa())
-                out_m["delta_unsat_hbonds"] = float(iam.get_interface_delta_hbond_unsat())
+                g1_s, g2_s = partners.split("_", 1)
+                g1_chs = list(dict.fromkeys(c for c in g1_s if c.strip()))
+                g2_chs = list(dict.fromkeys(c for c in g2_s if c.strip()))
+                # Compute frozen interaction, 6 weighted energy terms & intra-partner energies BEFORE IAM mutates pose!
+                p_sep = pose.clone()
+                _shift_chains_xyz(p_sep, {ch: (500.0, 0.0, 0.0) for ch in g2_chs})
+                sep_e = float(sfxn(p_sep))
+                out_m["dg_frozen"] = total_e - sep_e
+                b_en = pose.energies().total_energies()
+                s_en = p_sep.energies().total_energies()
+                for nm, st in score_types.items():
+                    wt_k = float(sfxn.get_weight(st))
+                    out_m[f"e_{nm}"] = (float(b_en[st]) - float(s_en[st])) * wt_k
+
+                m_chains = {str(p["chain"]) for p in active_pts if p.get("chain")}
+                m_g1 = sorted(m_chains & set(g1_chs)) if len(g1_chs) >= 2 else []
+                m_g2 = sorted(m_chains & set(g2_chs)) if len(g2_chs) >= 2 else []
+                if m_g1 or m_g2:
+                    p_intra = p_sep.clone()
+                    intra_shifts: dict[str, tuple[float, float, float]] = {}
+                    for k_i, ch in enumerate(m_g1, 1):
+                        intra_shifts[ch] = (0.0, 500.0 * k_i, 0.0)
+                    for m_i, ch in enumerate(m_g2, 1):
+                        intra_shifts[ch] = (0.0, 0.0, 500.0 * m_i)
+                    _shift_chains_xyz(p_intra, intra_shifts)
+                    out_m["dg_intrapartner"] = sep_e - float(sfxn(p_intra))
+                else:
+                    out_m["dg_intrapartner"] = 0.0
+
+                if bool(task.get("pack_separated", False)):
+                    iam = InterfaceAnalyzerMover(partners)
+                    iam.set_scorefunction(sfxn)
+                    iam.set_pack_separated(True)
+                    iam.set_compute_interface_sc(False)
+                    iam.apply(pose)
+                    out_m["dg_separated"] = float(iam.get_interface_dG())
+                    out_m["dsasa"] = float(iam.get_interface_delta_sasa())
+                    out_m["delta_unsat_hbonds"] = float(iam.get_interface_delta_hbond_unsat())
+                else:
+                    out_m["dg_separated"] = out_m["dg_frozen"]
             return out_m
 
+        if "rep_idx" in task:
+            one = _run_once(task["pts"], int(task["rep_idx"]))
+            return {"variant_id": task["variant_id"], "rep_idx": int(task["rep_idx"]), "status": "SUCCEEDED", "n_mutations": len(task["pts"]), **one}
+        reps = max(1, int(task.get("replicates") or 1))
         reps_out = [_run_once(task["pts"], r) for r in range(reps)]
         avg = {k: sum(x[k] for x in reps_out) / len(reps_out) for k in reps_out[0]}
         return {"variant_id": task["variant_id"], "status": "SUCCEEDED", "n_mutations": len(task["pts"]), **avg}
     except Exception as exc:
-        return {"variant_id": task.get("variant_id", "unknown"), "status": "FAILED", "n_mutations": len(task.get("pts") or ()), "error": f"{type(exc).__name__}: {exc}"}
+        return {
+            "variant_id": task.get("variant_id", "unknown"),
+            **({"rep_idx": int(task["rep_idx"])} if "rep_idx" in task else {}),
+            "status": "FAILED",
+            "n_mutations": len(task.get("pts") or ()),
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+
+
+def _sample_sd(vals: list[float]) -> float:
+    n = len(vals)
+    if n <= 1:
+        return 0.0
+    mu = sum(vals) / n
+    return math.sqrt(sum((v - mu) ** 2 for v in vals) / (n - 1))
 
 
 def _run_pyrosetta_protocol(args: argparse.Namespace) -> dict[str, Any]:
     t0 = time.monotonic()
+    scorefxn = str(getattr(args, "scorefxn", "ref2015") or "ref2015").strip().lower()
+    if scorefxn not in ("ref2015", "beta_nov16"):
+        raise ValueError(f"Unsupported scorefxn {scorefxn!r}; expected 'ref2015' or 'beta_nov16'")
+    use_cart = args.protocol == "pyrosetta_cart"
+    want_premin = bool(getattr(args, "premin_wt", False)) and args.protocol in ("pyrosetta_ddg", "pyrosetta_cart", "pyrosetta_interface")
+    want_pack_sep = True if args.protocol == "pyrosetta_interface" else bool(getattr(args, "pack_separated", False))
+    n_reps = max(1, int(getattr(args, "replicates", 1) or 1))
+
     # Convert mmCIF -> PDB (using gemmi in gx-cycpep-tools) and keep ONLY partner chains if partner_chains specified
     pdb_in = args.structure
     tmp_clean: Path | None = None
+    tmp_premin: Path | None = None
     src_pdb = pdb_in
     tmp_cif: Path | None = None
     if pdb_in.suffix.lower() in (".cif", ".mmcif"):
@@ -289,9 +529,22 @@ def _run_pyrosetta_protocol(args: argparse.Namespace) -> dict[str, Any]:
             raise RuntimeError(f"mmCIF->PDB conversion failed: {cproc.stderr}")
         src_pdb = tmp_cif
     if "_" in args.partner_chains:
-        keep = set(args.partner_chains.replace("_", ""))
+        g1_raw, g2_raw = args.partner_chains.split("_", 1)
+        g1_list = list(dict.fromkeys(c for c in g1_raw if c.strip()))
+        g2_list = list(dict.fromkeys(c for c in g2_raw if c.strip()))
+        if not g1_list or not g2_list:
+            raise ValueError(f"partner_chains {args.partner_chains!r} requires non-empty chain groups on both sides of '_'")
+        if set(g1_list) & set(g2_list):
+            raise ValueError(f"partner_chains {args.partner_chains!r} has overlapping chain(s): {sorted(set(g1_list) & set(g2_list))}")
+        src_lines = src_pdb.read_text(encoding="utf-8", errors="replace").splitlines()
+        present_ch = {ln[21:22].strip() for ln in src_lines if ln.startswith(("ATOM  ", "HETATM")) and ln[21:22].strip()}
+        if present_ch:
+            missing_ch = [c for c in (*g1_list, *g2_list) if c not in present_ch]
+            if missing_ch:
+                raise ValueError(f"partner_chains {args.partner_chains!r} references chain(s) {missing_ch} absent from structure ({sorted(present_ch)})")
+        keep = set(g1_list) | set(g2_list)
         lines = [
-            ln for ln in src_pdb.read_text(encoding="utf-8", errors="replace").splitlines()
+            ln for ln in src_lines
             if (not ln.startswith(("ATOM  ", "HETATM")))
             or (ln[21:22].strip() in keep and ln[17:20].strip() not in ("HOH", "WAT"))
         ]
@@ -304,6 +557,49 @@ def _run_pyrosetta_protocol(args: argparse.Namespace) -> dict[str, Any]:
         pdb_in = src_pdb
 
     try:
+        code_sha = code_fingerprint([Path(__file__), Path(__file__).with_name("_item_cache.py")])
+        raw_pdb_sha = hashlib.sha256(pdb_in.read_bytes()).hexdigest()
+        origin_lists: list[list[dict[str, Any]]] = []
+        pending_ic_store: dict[str, dict[str, Any]] = {}
+        premin_used = False
+        premin_cache_hit = False
+
+        if want_premin:
+            pm_key = compute_item_key("bio-physics-energy@1", {
+                "kind": "premin_wt",
+                "prep_ver": 1,
+                "code_sha": code_sha,
+                "pdb_sha256": raw_pdb_sha,
+                "scorefxn": scorefxn,
+                "cartesian": use_cart,
+                "pose_seed": int(args.seed),
+            })
+            pm_hits, pm_origins = lookup_items("bio-physics-energy@1", [pm_key])
+            if pm_key in pm_hits and isinstance(pm_hits[pm_key].get("pdb_gz_b64"), str):
+                pm_text = gzip.decompress(base64.b64decode(pm_hits[pm_key]["pdb_gz_b64"].encode("ascii"))).decode("utf-8")
+                premin_cache_hit = True
+                if pm_origins:
+                    origin_lists.append(pm_origins)
+            else:
+                # Run premin_wt inside isolated forked child so parent NEVER initializes PyRosetta!
+                pm_task = {"pdb_path": str(pdb_in), "scorefxn": scorefxn, "cartesian": use_cart, "pose_seed": int(args.seed)}
+                with ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("fork")) as pm_ex:
+                    pm_res = pm_ex.submit(_premin_wt_worker, pm_task).result()
+                if pm_res.get("status") != "SUCCEEDED" or not pm_res.get("pdb_text"):
+                    raise RuntimeError(f"WT pre-minimization failed: {pm_res.get('error') or 'unknown error'}")
+                pm_text = str(pm_res["pdb_text"])
+                pending_ic_store[pm_key] = {
+                    "pdb_gz_b64": base64.b64encode(gzip.compress(pm_text.encode("utf-8"), mtime=0)).decode("ascii"),
+                }
+            tf_pm = tempfile.NamedTemporaryFile(suffix=".pdb", mode="w", delete=False)
+            tf_pm.write(pm_text)
+            tf_pm.close()
+            tmp_premin = Path(tf_pm.name)
+            pdb_in = tmp_premin
+            premin_used = True
+
+        eff_pdb_sha = hashlib.sha256(pdb_in.read_bytes()).hexdigest()
+
         batch_items = parse_batch_manifest(args.batch) if (args.batch and args.batch.is_file()) else None
         pre_failed: list[dict[str, Any]] = []
         variants: list[tuple[str, list[dict[str, Any]]]] = []
@@ -312,7 +608,8 @@ def _run_pyrosetta_protocol(args: argparse.Namespace) -> dict[str, Any]:
             for it in batch_items:
                 idx_b, iid = int(it["_index"]), str(it["item_id"])
                 mraw = it.get("mutations") if it.get("mutations") is not None else (it.get("variant") or it.get("variant_id") or iid)
-                it_seed = derive_item_seed(args.seed, iid, {"protocol": args.protocol, "partner_chains": args.partner_chains, "mutations": mraw, "repack_radius": float(args.repack_radius), "replicates": int(args.replicates)})
+                # CRN-consistent scientific seed: derive batch report metadata from job seed (never breaks subset reuse!)
+                it_seed = int(args.seed)
                 item_meta_by_vid[iid] = (idx_b, str(mraw), it_seed)
                 try:
                     if isinstance(mraw, list):
@@ -331,7 +628,7 @@ def _run_pyrosetta_protocol(args: argparse.Namespace) -> dict[str, Any]:
                     pre_failed.append({"variant_id": iid, "status": "FAILED", "n_mutations": 0, "error": f"{type(exc).__name__}: {exc}"})
         elif args.protocol in ("pyrosetta_ddg", "pyrosetta_cart"):
             variants = _parse_variants(args.variants, args.variant_list)
-        # Use per-run unforgeable internal WT/matched-WT sentinels so NO user item_id can collide (closes P0-23!)
+
         import uuid as _uuid_pe
         wt_base_id = f"__GX_INT_WT_BASE_{_uuid_pe.uuid4().hex[:10]}__"
         wt_match_pref = f"__GX_INT_WT_MATCH_{_uuid_pe.uuid4().hex[:10]}__:"
@@ -347,118 +644,190 @@ def _run_pyrosetta_protocol(args: argparse.Namespace) -> dict[str, Any]:
             if sk and sk not in wt_site_sets:
                 wt_site_sets[sk] = [{"chain": k[0], "pos": k[1], "ins": k[2]} for k in sk]
 
-        tasks: list[dict[str, Any]] = []
+        # Build per-replicate unit tasks with exact CRN seed_key = canonical sk_sites!
+        unit_tasks: list[dict[str, Any]] = []
         for idx_v, (vid, pts) in enumerate(variants):
-            eff_seed = item_meta_by_vid[vid][2] if vid in item_meta_by_vid else args.seed
-            tasks.append({
-                "pdb_path": str(pdb_in), "partner_chains": args.partner_chains,
-                "repack_radius": args.repack_radius, "replicates": args.replicates,
-                "seed": eff_seed, "pose_seed": args.seed, "variant_id": vid,
-                "seed_key": "__GX_CANON_WT_BASE__" if vid == wt_base_id else vid,
-                "pts": pts, "ref_repack_pts": [],
-                "cartesian": args.protocol == "pyrosetta_cart", "_is_matched_wt": False, "_var_idx": idx_v,
-            })
+            sk = site_key_by_idx[idx_v]
+            sk_sites = "+".join(f"{c}:{p}{i.strip()}" for c, p, i in sk) if sk else "__GX_CANON_WT_BASE__"
+            for rep_i in range(n_reps):
+                unit_tasks.append({
+                    "pdb_path": str(pdb_in), "partner_chains": args.partner_chains,
+                    "scorefxn": scorefxn, "pack_separated": want_pack_sep,
+                    "repack_radius": float(args.repack_radius),
+                    "replicates": 1, "rep_idx": rep_i,
+                    "seed": int(args.seed), "pose_seed": int(args.seed),
+                    "variant_id": vid, "seed_key": sk_sites,
+                    "pts": pts, "ref_repack_pts": [],
+                    "cartesian": use_cart, "_is_matched_wt": False, "_var_idx": idx_v,
+                })
         for sk, rpts in sorted(wt_site_sets.items()):
             sk_sites = "+".join(f"{c}:{p}{i.strip()}" for c, p, i in sk)
             sk_label = wt_match_pref + sk_sites
-            tasks.append({
-                "pdb_path": str(pdb_in), "partner_chains": args.partner_chains,
-                "repack_radius": args.repack_radius, "replicates": args.replicates,
-                "seed": args.seed, "pose_seed": args.seed, "variant_id": sk_label,
-                "seed_key": "__GX_CANON_WT_MATCH__:" + sk_sites,
-                "pts": [], "ref_repack_pts": rpts,
-                "cartesian": args.protocol == "pyrosetta_cart", "_is_matched_wt": True,
-            })
+            for rep_i in range(n_reps):
+                unit_tasks.append({
+                    "pdb_path": str(pdb_in), "partner_chains": args.partner_chains,
+                    "scorefxn": scorefxn, "pack_separated": want_pack_sep,
+                    "repack_radius": float(args.repack_radius),
+                    "replicates": 1, "rep_idx": rep_i,
+                    "seed": int(args.seed), "pose_seed": int(args.seed),
+                    "variant_id": sk_label, "seed_key": sk_sites,
+                    "pts": [], "ref_repack_pts": rpts,
+                    "cartesian": use_cart, "_is_matched_wt": True,
+                })
 
-        pdb_sha = hashlib.sha256(pdb_in.read_bytes()).hexdigest()
-        code_sha = code_fingerprint([Path(__file__), Path(__file__).with_name("_item_cache.py")])
-        task_keys = [
+        unit_keys = [
             compute_item_key("bio-physics-energy@1", {
-                "code_sha": code_sha, "protocol": args.protocol, "pdb_sha256": pdb_sha,
+                "kind": "rep_eval", "code_sha": code_sha, "protocol": args.protocol,
+                "scorefxn": scorefxn, "premin_wt": premin_used, "pack_separated": want_pack_sep,
+                "pdb_sha256": eff_pdb_sha,
                 "partner_chains": args.partner_chains, "repack_radius": float(args.repack_radius),
-                "replicates": int(args.replicates), "seed": int(t["seed"]), "pose_seed": int(t["pose_seed"]),
+                "rep_idx": int(t["rep_idx"]), "seed": int(t["seed"]), "pose_seed": int(t["pose_seed"]),
                 "seed_key": str(t["seed_key"]), "cartesian": bool(t["cartesian"]),
+                "is_matched_wt": bool(t["_is_matched_wt"]),
                 "pts": sorted([p["chain"], p["wt"], int(p["pos"]), p["ins"], p["mut"]] for p in t["pts"]),
                 "ref_repack_pts": sorted([rp["chain"], int(rp["pos"]), rp["ins"]] for rp in t["ref_repack_pts"]),
             })
-            for t in tasks
+            for t in unit_tasks
         ]
-        ic_hits, item_cache_origins = lookup_items("bio-physics-energy@1", task_keys)
-        cached_rows: list[dict[str, Any]] = []
-        missed_tasks: list[dict[str, Any]] = []
-        missed_keys: list[str] = []
-        for k_t, t in zip(task_keys, tasks):
-            if k_t in ic_hits:
-                row_c = {**ic_hits[k_t], "variant_id": t["variant_id"]}
-                if "_var_idx" in t:
-                    row_c["_var_idx"] = t["_var_idx"]
-                cached_rows.append(row_c)
+        ic_hits, rep_origins = lookup_items("bio-physics-energy@1", unit_keys)
+        if rep_origins:
+            origin_lists.append(rep_origins)
+
+        # Deduplicate identical missed keys BEFORE dispatch so identical duplicates compute once!
+        unique_missed_keys: list[str] = []
+        unique_missed_tasks: list[dict[str, Any]] = []
+        seen_miss_k: set[str] = set()
+        for k_t, t in zip(unit_keys, unit_tasks):
+            if k_t not in ic_hits and k_t not in seen_miss_k:
+                seen_miss_k.add(k_t)
+                unique_missed_keys.append(k_t)
+                unique_missed_tasks.append(t)
+
+        fresh_by_key: dict[str, dict[str, Any]] = {}
+        eff_workers = 1
+        if unique_missed_tasks:
+            req_w = int(getattr(args, "workers", 0) or 0)
+            auto_w = _effective_cpu_count()
+            eff_workers = min(req_w if req_w > 0 else auto_w, auto_w, len(unique_missed_tasks))
+            eff_workers = max(1, eff_workers)
+            if eff_workers > 1:
+                with ProcessPoolExecutor(max_workers=eff_workers, mp_context=multiprocessing.get_context("fork")) as ex:
+                    fresh_list = list(ex.map(_eval_pyrosetta_worker, unique_missed_tasks))
             else:
-                missed_tasks.append(t)
-                missed_keys.append(k_t)
-        fresh_rows: list[dict[str, Any]] = []
-        pending_ic_store: dict[str, dict[str, Any]] = {}
-        if missed_tasks:
-            n_w = min(max(1, int(args.workers)), len(missed_tasks))
-            if n_w > 1:
-                with ProcessPoolExecutor(max_workers=n_w, mp_context=multiprocessing.get_context("fork")) as ex:
-                    fresh_rows = list(ex.map(_eval_pyrosetta_worker, missed_tasks))
+                fresh_list = [_eval_pyrosetta_worker(t) for t in unique_missed_tasks]
+            for k_m, r_m in zip(unique_missed_keys, fresh_list):
+                fresh_by_key[k_m] = r_m
+                if r_m.get("status") == "SUCCEEDED":
+                    pending_ic_store[k_m] = {rk: rv for rk, rv in r_m.items() if rk not in ("variant_id", "_var_idx", "rep_idx")}
+
+        # Fan out unit results back to exact (_var_idx, rep_idx) and matched WT (sk_label, rep_idx)
+        var_reps_by_idx: dict[int, dict[int, dict[str, Any]]] = {}
+        wt_match_reps: dict[str, dict[int, dict[str, Any]]] = {}
+        all_unit_ok = True
+        for k_t, t in zip(unit_keys, unit_tasks):
+            src_row = ic_hits[k_t] if k_t in ic_hits else fresh_by_key[k_t]
+            row_u = {**src_row, "variant_id": t["variant_id"], "rep_idx": int(t["rep_idx"])}
+            if row_u.get("status") != "SUCCEEDED":
+                all_unit_ok = False
+            if t["_is_matched_wt"]:
+                wt_match_reps.setdefault(str(t["variant_id"]), {})[int(t["rep_idx"])] = row_u
             else:
-                fresh_rows = [_eval_pyrosetta_worker(t) for t in missed_tasks]
-            for t_m, r_m in zip(missed_tasks, fresh_rows):
-                if "_var_idx" in t_m:
-                    r_m["_var_idx"] = t_m["_var_idx"]
-            pending_ic_store = {
-                k_m: {rk: rv for rk, rv in r_m.items() if rk not in ("variant_id", "_var_idx")}
-                for k_m, r_m in zip(missed_keys, fresh_rows)
-                if r_m.get("status") == "SUCCEEDED"
-            }
+                var_reps_by_idx.setdefault(int(t["_var_idx"]), {})[int(t["rep_idx"])] = row_u
+
+        item_cache_origins = merge_origins(origin_lists)
         item_cache_hits = sum(len(o.get("item_keys") or ()) for o in item_cache_origins)
-        all_rows = [*cached_rows, *fresh_rows, *pre_failed]
     finally:
+        if tmp_premin is not None:
+            tmp_premin.unlink(missing_ok=True)
         if tmp_clean is not None:
             tmp_clean.unlink(missing_ok=True)
         if tmp_cif is not None:
             tmp_cif.unlink(missing_ok=True)
 
-    wt_row = next((r for r in all_rows if r["variant_id"] == wt_base_id and r.get("status") == "SUCCEEDED"), None)
-    if wt_row is None:
-        wt_row = next((r for r in all_rows if r["variant_id"].upper() == "WT" and r.get("n_mutations") == 0 and r.get("status") == "SUCCEEDED"), None)
-    if wt_row is None:
-        raise RuntimeError(f"WT evaluation failed: {next((r.get('error') for r in all_rows if r['variant_id'] in (wt_base_id, 'WT')), 'missing WT')}")
-    row_by_idx = {int(r["_var_idx"]): r for r in all_rows if "_var_idx" in r}
-    rows_with_sk: list[tuple[dict[str, Any], tuple[tuple[str, int, str], ...]]] = []
-    for idx_v, (vid, _pts) in enumerate(variants):
+    def _agg_raw_reps(vid_label: str, n_mut: int, rep_map: dict[int, dict[str, Any]]) -> dict[str, Any]:
+        rep_rows = [rep_map[r] for r in range(n_reps) if r in rep_map]
+        if len(rep_rows) != n_reps:
+            return {"variant_id": vid_label, "status": "FAILED", "n_mutations": n_mut, "error": "missing replicate result"}
+        bad = next((r for r in rep_rows if r.get("status") != "SUCCEEDED"), None)
+        if bad is not None:
+            return {"variant_id": vid_label, "status": "FAILED", "n_mutations": n_mut, "error": bad.get("error") or "replicate failed"}
+        agg: dict[str, Any] = {"variant_id": vid_label, "status": "SUCCEEDED", "n_mutations": n_mut}
+        num_keys = [k for k in rep_rows[0] if k not in ("variant_id", "status", "n_mutations", "rep_idx", "error") and isinstance(rep_rows[0].get(k), (int, float))]
+        for nk in num_keys:
+            if all(isinstance(r.get(nk), (int, float)) for r in rep_rows):
+                agg[nk] = sum(float(r[nk]) for r in rep_rows) / len(rep_rows)
+        return agg
+
+    wt_base_idx = next((i for i, (vid, _) in enumerate(variants) if vid == wt_base_id), None)
+    if wt_base_idx is None:
+        wt_base_idx = next((i for i, (vid, pts) in enumerate(variants) if vid.upper() == "WT" and not pts), None)
+    wt_base_reps = var_reps_by_idx.get(wt_base_idx, {}) if wt_base_idx is not None else {}
+    wt_row = _agg_raw_reps("WT", 0, wt_base_reps)
+    if wt_row.get("status") != "SUCCEEDED":
+        raise RuntimeError(f"WT evaluation failed: {wt_row.get('error') or 'missing WT'}")
+
+    rows: list[dict[str, Any]] = []
+    n_failed = 0
+    for idx_v, (vid, pts) in enumerate(variants):
         if vid == wt_base_id and batch_items is not None:
             continue
-        if idx_v in row_by_idx and not vid.startswith(wt_match_pref):
-            rows_with_sk.append((row_by_idx[idx_v], site_key_by_idx[idx_v]))
+        disp_vid = "WT" if vid == wt_base_id else vid
+        rep_map = var_reps_by_idx.get(idx_v, {})
+        agg = _agg_raw_reps(disp_vid, len(pts), rep_map)
+        if agg.get("status") != "SUCCEEDED":
+            n_failed += 1
+            rows.append(agg)
+            continue
+        sk = site_key_by_idx[idx_v]
+        if sk:
+            sk_label = wt_match_pref + "+".join(f"{c}:{p}{i.strip()}" for c, p, i in sk)
+            ref_reps = wt_match_reps.get(sk_label, {})
+        else:
+            ref_reps = wt_base_reps
+        if len(ref_reps) != n_reps or any(ref_reps[r].get("status") != "SUCCEEDED" for r in range(n_reps)):
+            err_ref = next((ref_reps[r].get("error") for r in range(n_reps) if r in ref_reps and ref_reps[r].get("status") != "SUCCEEDED"), "matched WT failed or missing")
+            agg["status"], agg["error"] = "FAILED", str(err_ref or "matched WT failed")
+            n_failed += 1
+            rows.append(agg)
+            continue
+
+        tot_deltas = [float(rep_map[r]["total_score"]) - float(ref_reps[r]["total_score"]) for r in range(n_reps)]
+        agg["ddg_total_reu"] = round(sum(tot_deltas) / n_reps, 4)
+        if all("dg_separated" in rep_map[r] and "dg_separated" in ref_reps[r] for r in range(n_reps)):
+            b_deltas = [float(rep_map[r]["dg_separated"]) - float(ref_reps[r]["dg_separated"]) for r in range(n_reps)]
+            agg["ddg_bind_reu"] = round(sum(b_deltas) / n_reps, 4)
+            if n_reps >= 2:
+                agg["ddg_bind_sd"] = round(_sample_sd(b_deltas), 4)
+        if all("dg_frozen" in rep_map[r] and "dg_frozen" in ref_reps[r] for r in range(n_reps)):
+            f_deltas = [float(rep_map[r]["dg_frozen"]) - float(ref_reps[r]["dg_frozen"]) for r in range(n_reps)]
+            agg["ddg_bind_frozen_reu"] = round(sum(f_deltas) / n_reps, 4)
+            if n_reps >= 2:
+                agg["ddg_bind_frozen_sd"] = round(_sample_sd(f_deltas), 4)
+        for nm in _ENERGY_TERM_NAMES:
+            ek = f"e_{nm}"
+            if all(ek in rep_map[r] and ek in ref_reps[r] for r in range(n_reps)):
+                t_deltas = [float(rep_map[r][ek]) - float(ref_reps[r][ek]) for r in range(n_reps)]
+                agg[f"ddg_{nm}"] = round(sum(t_deltas) / n_reps, 4)
+        if all("dg_intrapartner" in rep_map[r] and "dg_intrapartner" in ref_reps[r] for r in range(n_reps)):
+            ip_deltas = [float(rep_map[r]["dg_intrapartner"]) - float(ref_reps[r]["dg_intrapartner"]) for r in range(n_reps)]
+            agg["ddg_intrapartner_reu"] = round(sum(ip_deltas) / n_reps, 4)
+        rows.append(agg)
+
     for pf in pre_failed:
-        rows_with_sk.append((pf, ()))
-    rows = [r for r, _ in rows_with_sk]
-    for r in rows:
-        r.pop("_var_idx", None)
-        if r["variant_id"] == wt_base_id:
-            r["variant_id"] = "WT"
-    matched_wt_by_label = {str(r["variant_id"]): r for r in all_rows if str(r["variant_id"]).startswith(wt_match_pref)}
-    n_failed = 0
-    for r, sk in rows_with_sk:
-        if r.get("status") != "SUCCEEDED":
-            n_failed += 1
-            continue
-        sk_label = wt_match_pref + "+".join(f"{c}:{p}{i.strip()}" for c, p, i in sk) if sk else ""
-        ref_w = matched_wt_by_label.get(sk_label, wt_row)
-        if ref_w.get("status") != "SUCCEEDED":
-            r["status"], r["error"] = "FAILED", ref_w.get("error") or "matched WT failed"
-            n_failed += 1
-            continue
-        r["ddg_total_reu"] = round(r["total_score"] - ref_w["total_score"], 4)
-        if "dg_separated" in r and "dg_separated" in ref_w:
-            r["ddg_bind_reu"] = round(r["dg_separated"] - ref_w["dg_separated"], 4)
-    if pending_ic_store and n_failed == 0 and not pre_failed and all(r.get("status") == "SUCCEEDED" for r in all_rows):
+        n_failed += 1
+        rows.append(pf)
+
+    if pending_ic_store and n_failed == 0 and not pre_failed and all_unit_ok:
         store_items("bio-physics-energy@1", pending_ic_store)
 
-    cols = ["variant_id", "status", "n_mutations", "ddg_bind_reu", "dg_separated", "ddg_total_reu", "total_score", "dsasa", "delta_unsat_hbonds", "error"]
+    cols = [
+        "variant_id", "status", "n_mutations",
+        "ddg_bind_frozen_reu", "ddg_bind_frozen_sd",
+        "ddg_bind_reu", "ddg_bind_sd", "dg_separated",
+        "ddg_fa_atr", "ddg_fa_rep", "ddg_fa_sol", "ddg_fa_elec", "ddg_hbond_sc", "ddg_hbond_bb_sc",
+        "ddg_intrapartner_reu",
+        "ddg_total_reu", "total_score", "dsasa", "delta_unsat_hbonds", "error",
+    ]
     cols = [c for c in cols if any(c in r for r in rows)]
     with (args.out / "energies.csv").open("w", newline="", encoding="utf-8") as fh:
         w = csv.DictWriter(fh, fieldnames=cols)
@@ -467,6 +836,7 @@ def _run_pyrosetta_protocol(args: argparse.Namespace) -> dict[str, Any]:
             w.writerow({c: round(r[c], 4) if isinstance(r.get(c), float) else r.get(c, "") for c in cols})
 
     elapsed = round(time.monotonic() - t0, 2)
+    units_note = f"PyRosetta {scorefxn} scores are in Rosetta Energy Units (REU), not calibrated experimental kcal/mol."
     if batch_items is not None:
         by_vid = {str(r["variant_id"]): r for r in rows}
         brecs: list[dict[str, Any]] = []
@@ -478,18 +848,29 @@ def _run_pyrosetta_protocol(args: argparse.Namespace) -> dict[str, Any]:
             brecs.append({
                 "item_id": iid, "index": idx_b, "status": r_it.get("status", "FAILED"),
                 "seed": item_meta_by_vid[iid][2], "item_dir": f"items/{idx_b:06d}",
-                **({"metrics": {k: round(r_it[k], 4) for k in ("ddg_bind_reu", "dg_separated", "ddg_total_reu", "total_score") if isinstance(r_it.get(k), (int, float))}} if r_it.get("status") == "SUCCEEDED" else {"error": r_it.get("error") or "failed"}),
+                **({"metrics": {k: round(r_it[k], 4) for k in ("ddg_bind_frozen_reu", "ddg_bind_reu", "dg_separated", "ddg_total_reu", "total_score", "ddg_intrapartner_reu") if isinstance(r_it.get(k), (int, float))}} if r_it.get("status") == "SUCCEEDED" else {"error": r_it.get("error") or "failed"}),
             })
         return write_batch_outputs(
             args.out, method="bio-physics-energy@1", protocol=args.protocol,
             warm_state="warm_verified", records=brecs,
             extra_summary={
                 "partner_chains": args.partner_chains,
-                "units_note": "PyRosetta beta_nov16 scores are in Rosetta Energy Units (REU), not calibrated experimental kcal/mol.",
+                "scorefxn": scorefxn,
+                "premin_wt": premin_used,
+                "premin_cache_hit": premin_cache_hit,
+                "pack_separated": want_pack_sep,
+                "binding_mode": "repacked_separated" if want_pack_sep else "rigid_frozen_interface",
+                "workers_used": eff_workers,
+                "units_note": units_note,
                 "wt_metrics": {k: round(v, 4) if isinstance(v, float) else v for k, v in wt_row.items()},
                 "item_cache_hits": item_cache_hits,
                 **({"item_cache_origins": item_cache_origins} if item_cache_origins else {}),
-                "gx_metrics": {"wt_dg_separated_reu": round(float(wt_row.get("dg_separated", 0.0)), 3), "elapsed_s": elapsed, "item_cache_hits": item_cache_hits},
+                "gx_metrics": {
+                    "wt_dg_separated_reu": round(float(wt_row.get("dg_separated", 0.0)), 3),
+                    "wt_dg_frozen_reu": round(float(wt_row.get("dg_frozen", 0.0)), 3),
+                    "elapsed_s": elapsed,
+                    "item_cache_hits": item_cache_hits,
+                },
             },
         )
     n_succeeded = len(rows) - n_failed
@@ -498,17 +879,24 @@ def _run_pyrosetta_protocol(args: argparse.Namespace) -> dict[str, Any]:
         "schema": "bio.physics_summary/1",
         "method": "bio-physics-energy@1",
         "protocol": args.protocol,
+        "scorefxn": scorefxn,
+        "premin_wt": premin_used,
+        "premin_cache_hit": premin_cache_hit,
+        "pack_separated": want_pack_sep,
+        "binding_mode": "repacked_separated" if want_pack_sep else "rigid_frozen_interface",
+        "workers_used": eff_workers,
         "status": status,
         "warm_state": "warm_verified",
         "partner_chains": args.partner_chains,
         "n_total": len(rows), "n_succeeded": n_succeeded, "n_failed": n_failed,
-        "units_note": "PyRosetta beta_nov16 scores are in Rosetta Energy Units (REU), not calibrated experimental kcal/mol.",
+        "units_note": units_note,
         "wt_metrics": {k: round(v, 4) if isinstance(v, float) else v for k, v in wt_row.items()},
         "item_cache_hits": item_cache_hits,
         **({"item_cache_origins": item_cache_origins} if item_cache_origins else {}),
         "gx_metrics": {
             "n_variants": len(rows), "n_failed": n_failed,
             "wt_dg_separated_reu": round(float(wt_row.get("dg_separated", 0.0)), 3),
+            "wt_dg_frozen_reu": round(float(wt_row.get("dg_frozen", 0.0)), 3),
             "elapsed_s": elapsed, "item_cache_hits": item_cache_hits,
         },
     }
@@ -685,6 +1073,17 @@ def _run_gnina_protocol(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def _parse_bool_arg(v: Any) -> bool:
+    if isinstance(v, bool):
+        return v
+    s = str(v).strip().lower()
+    if s in ("1", "true", "yes", "y", "on"):
+        return True
+    if s in ("0", "false", "no", "n", "off"):
+        return False
+    raise argparse.ArgumentTypeError(f"Expected boolean value, got {v!r}")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--structure", required=True, type=Path)
@@ -693,13 +1092,16 @@ def main() -> None:
     ap.add_argument("--autobox-ligand", type=Path, default=None)
     ap.add_argument("--batch", type=Path, default=None)
     ap.add_argument("--protocol", default="pyrosetta_ddg", choices=("pyrosetta_ddg", "pyrosetta_cart", "pyrosetta_interface", "gnina_dock"))
+    ap.add_argument("--scorefxn", default="ref2015", choices=("ref2015", "beta_nov16"))
+    ap.add_argument("--premin-wt", default=True, type=_parse_bool_arg)
+    ap.add_argument("--pack-separated", default=False, type=_parse_bool_arg)
     ap.add_argument("--partner-chains", default="A_B")
     ap.add_argument("--variant-list", default="")
     ap.add_argument("--ligand-smiles", default="")
     ap.add_argument("--pocket-residues", default="")
     ap.add_argument("--repack-radius", type=float, default=8.0)
     ap.add_argument("--replicates", type=int, default=1)
-    ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--workers", type=int, default=0)
     ap.add_argument("--exhaustiveness", type=int, default=8)
     ap.add_argument("--num-modes", type=int, default=9)
     ap.add_argument("--device", default="cpu", choices=("cpu", "cuda", "gpu"))

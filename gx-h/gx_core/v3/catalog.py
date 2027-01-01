@@ -1301,7 +1301,7 @@ def build_ambient_station_snapshot(catalog: UnifiedCatalog, *, gpu_allocator: An
         if not sp.resources.get("gpu") and sp.gpu_resources:
             g_txt = f"CUDA {g_txt} opt"
         b_tag = " | batch" if isinstance((sp.method_card or {}).get("batch"), Mapping) else ""
-        return f"- {sp.method_id} ({g_txt}{b_tag}): {_short_desc(sp.description, 88)}"
+        return f"- {sp.method_id} ({g_txt}{b_tag}): {_short_desc(sp.description, 68)}"
 
     env_line = ""
     try:

@@ -7,6 +7,7 @@ import math
 from pathlib import Path
 import sqlite3
 from typing import Any
+from urllib.parse import quote as _url_quote
 
 from ..errors import IdempotencyConflict, SchemaInvalid
 from ..v2.artifacts import ArtifactStore
@@ -890,6 +891,26 @@ def _collect_job_provenance(
     return derived, referenced_runs, job_inputs_only
 
 
+def descendant_runs(conn: sqlite3.Connection, root_run: str) -> list[str]:
+    """Transitive continuation descendants via `runs.pins_json.continued_from`."""
+    kids: dict[str, list[str]] = {}
+    for row in conn.execute("SELECT run_id, pins_json FROM runs WHERE pins_json LIKE '%continued_from%'").fetchall():
+        try:
+            cf = str(strict_json_loads(row["pins_json"], require_object=True).get("continued_from") or "").strip()
+        except Exception:
+            continue
+        if cf:
+            kids.setdefault(cf, []).append(str(row["run_id"]))
+    seen_d, q, desc = {root_run}, deque([root_run]), []
+    while q:
+        for nxt in kids.get(q.popleft(), ()):
+            if nxt not in seen_d:
+                seen_d.add(nxt)
+                desc.append(nxt)
+                q.append(nxt)
+    return desc
+
+
 def verify_external_origin_live(
     meta: Mapping[str, Any], *, require_job: bool = False, watermark_event_id: int | None = None,
     external_watermarks: Mapping[str, int] | None = None, _visited: set[tuple[str, str, str]] | None = None,
@@ -931,13 +952,14 @@ def verify_external_origin_live(
         out_h[ek_item] = -1 if rstat_v == "UNASSESSED" else (-(own_h + 2) if rstat_v == "RETRACTED" else own_h)
         return out_h
     try:
-        ro_conn = sqlite3.connect(f"file:{src_db}?mode=ro", uri=True, timeout=5.0)
+        ro_conn = sqlite3.connect(f"file:{_url_quote(str(src_db), safe='/')}?mode=ro", uri=True, timeout=5.0)
         ro_conn.row_factory = sqlite3.Row
         src_store = Store(src_db, ro_conn)
         src_arts = ArtifactStore(src_store, src_db.parent / "objects")
+        ext_seeds = [src_run, *descendant_runs(ro_conn, src_run)] if eff_wm is None else [src_run]
         if is_ref_origin:
             src_arts.verify(src_ref, run_id=src_run)
-            graph = collect_provenance_graph(src_store, src_arts, [src_run], watermark_event_id=eff_wm, external_watermarks=external_watermarks, _ext_visited=seen)
+            graph = collect_provenance_graph(src_store, src_arts, ext_seeds, watermark_event_id=eff_wm, external_watermarks=external_watermarks, _ext_visited=seen)
             r_src, r_ref, d_par, d_row = decode_retraction_graph(fold(graph["all_evs"], watermark_event_id=eff_wm, primary_run_id=src_run, watermark_all_runs=(eff_wm is not None)))
             rstat, rreasons = resolve_retraction([{"origin_run": src_run, "ref": src_ref}], r_src, r_ref, d_par, derived_row_parents=d_row)
             return rstat, rreasons, _pack_heads(rstat, graph.get("run_heads") or {})
@@ -975,9 +997,9 @@ def verify_external_origin_live(
             if src_arts.verify(oref, run_id=src_run).sha256 != csha:
                 return "UNASSESSED", [f"external_blob_tampered:{oname}"], {ek_item: -1}
             actual_out_refs.append(oref)
-        graph = collect_provenance_graph(src_store, src_arts, [src_run], watermark_event_id=eff_wm, external_watermarks=external_watermarks, _ext_visited=seen)
+        graph = collect_provenance_graph(src_store, src_arts, ext_seeds, watermark_event_id=eff_wm, external_watermarks=external_watermarks, _ext_visited=seen)
         r_src, r_ref, d_par, d_row = decode_retraction_graph(fold(graph["all_evs"], watermark_event_id=eff_wm, primary_run_id=src_run, watermark_all_runs=(eff_wm is not None)))
-        check_edges = [{"origin_run": src_run, "ref": str(inp["artifact_ref"])} for inp in ((src_adm.get("inputs") or ()) if isinstance(src_adm, Mapping) else ()) if isinstance(inp, Mapping) and inp.get("artifact_ref")] + [{"origin_run": src_run, "ref": oref} for oref in actual_out_refs]
+        check_edges = [{"origin_run": str(inp.get("origin_run") or src_run), "ref": str(inp["artifact_ref"])} for inp in ((src_adm.get("inputs") or ()) if isinstance(src_adm, Mapping) else ()) if isinstance(inp, Mapping) and inp.get("artifact_ref")] + [{"origin_run": src_run, "ref": oref} for oref in actual_out_refs]
         rstat, rreasons = resolve_retraction(check_edges, r_src, r_ref, d_par, derived_row_parents=d_row)
         return rstat, rreasons, _pack_heads(rstat, graph.get("run_heads") or {})
     except Exception as exc:

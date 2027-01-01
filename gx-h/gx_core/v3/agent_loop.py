@@ -26,7 +26,8 @@ SYSTEM_PROMPT_LEAD = (
     "only when relevant validation supports the weighting. "
     "Think like a rigorous scientist: test rival hypotheses, inspect data/units/denominators directly, "
     "preserve cross-model disagreements, and never fabricate results. "
-    "Optional gx_delegate(base='.'|'cp_...', session='resume'|'fork:<seat>') gives isolated branch workspaces, recoverable checkpoints, and warm continuation."
+    "Optional gx_delegate(base='.'|'cp_...', session='resume'|'fork:<seat>') gives isolated branch workspaces, recoverable checkpoints, and warm continuation. "
+    "While detached compute runs (wait=False), you may optionally overlap blind=True audits or background competing branches and join via gx_run('wait', params={'mode':'all'})."
 )
 
 SYSTEM_PROMPT_BLIND = (

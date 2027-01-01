@@ -32,6 +32,7 @@ class HotWeightsClient:
         self.requested_socket_path = Path(socket_path).resolve()
         self.socket_path = normalize_socket_path(socket_path)
         self.lock_path = Path(f"{self.socket_path}.lock")
+        self.meta_path = Path(f"{self.socket_path}.meta.json")
         self.start_lock_path = Path(f"{self.socket_path}.start.lock")
         self.service_name = service_name
         self.handler = handler
@@ -89,24 +90,64 @@ class HotWeightsClient:
             self._reap_proc()
             return False
 
-    def ensure_started(self, *, startup_timeout: float = 15.0) -> dict[str, Any]:
+    def _read_meta(self) -> dict[str, Any]:
+        if not self.meta_path.is_file():
+            return {}
+        try:
+            doc = json.loads(self.meta_path.read_text(encoding="utf-8"))
+            if not isinstance(doc, dict):
+                return {}
+            pid = doc.get("pid")
+            if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+                return {}
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                return {}
+            return doc
+        except Exception:
+            return {}
+
+    def ensure_started(self, *, startup_timeout: float = 15.0, expected_fingerprint: str | None = None) -> dict[str, Any]:
         self.socket_path.parent.mkdir(parents=True, exist_ok=True)
         with self.start_lock_path.open("a+") as sfh:
             fcntl.flock(sfh.fileno(), fcntl.LOCK_EX)
             try:
                 if self._daemon_lock_held():
-                    # Daemon is already live (possibly busy serving a long infer); wait for socket readiness, NEVER duplicate!
+                    # Wait up to startup_timeout for an initializing daemon to bind & publish meta; try fast status RPC first!
                     deadline_live = time.monotonic() + float(startup_timeout)
+                    live_st: dict[str, Any] | None = None
                     while time.monotonic() < deadline_live:
+                        if not self._daemon_lock_held():
+                            break
                         if self.socket_path.exists():
                             try:
-                                return self._rpc({"op": "status"}, timeout=min(5.0, max(0.5, deadline_live - time.monotonic())))
+                                live_st = self._rpc({"op": "status"}, timeout=0.6)
+                                break
                             except OSError:
-                                if not self._daemon_lock_held():
+                                meta_live = self._read_meta()
+                                if meta_live.get("ok"):
+                                    live_st = {**meta_live, "busy": True}
                                     break
                         time.sleep(0.05)
-                    if self._daemon_lock_held():
-                        return {"ok": True, "service": self.service_name, "busy": True}
+                    if live_st is None and self._daemon_lock_held():
+                        meta_live = self._read_meta()
+                        live_st = {"ok": True, "service": self.service_name, "busy": True, **{k: v for k, v in meta_live.items() if k in ("gpu_uuid", "device", "bf16_supported", "handler_fp", "pid")}}
+                    if live_st is not None and self._daemon_lock_held():
+                        if expected_fingerprint and live_st.get("handler_fp") != expected_fingerprint:
+                            if live_st.get("busy"):
+                                return {"ok": False, "error": "stale_busy_daemon"}
+                            try:
+                                self._rpc({"op": "shutdown"}, timeout=2.0)
+                            except OSError:
+                                pass
+                            stop_dl = time.monotonic() + 5.0
+                            while self._daemon_lock_held() and time.monotonic() < stop_dl:
+                                time.sleep(0.05)
+                            if self._daemon_lock_held():
+                                return {"ok": False, "error": "stale_daemon_shutdown_timeout"}
+                        else:
+                            return live_st
                 hroot = str(Path(__file__).resolve().parents[3])
                 env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": f"{hroot}:{os.environ.get('PYTHONPATH', '')}".rstrip(":")}
                 cmd = [
@@ -136,6 +177,21 @@ class HotWeightsClient:
                             try:
                                 st = self._rpc({"op": "status"}, timeout=2.0)
                                 if st.get("ok"):
+                                    if expected_fingerprint and st.get("handler_fp") != expected_fingerprint:
+                                        try:
+                                            self._rpc({"op": "shutdown"}, timeout=2.0)
+                                        except OSError:
+                                            pass
+                                        try:
+                                            proc.wait(timeout=3.0)
+                                        except Exception:
+                                            try:
+                                                proc.terminate()
+                                                proc.wait(timeout=2.0)
+                                            except Exception:
+                                                pass
+                                        self._reap_proc()
+                                        return {"ok": False, "error": "restarted_daemon_fingerprint_mismatch"}
                                     return st
                             except OSError:
                                 pass
@@ -183,3 +239,86 @@ class HotWeightsClient:
                 pass
             self._reap_proc()
         return res
+
+
+def connect_station_hot_weights(
+    service_name: str = "bio_score_variants",
+    *,
+    station_home: Path | str | None = None,
+    socket_path: Path | str | None = None,
+    auto_start: bool = False,
+) -> HotWeightsClient | None:
+    """Connect to a live station-owned HotWeightsServer if available (auto_start=False by default)."""
+    if os.environ.get("GX_HOT_WEIGHTS") == "0":
+        return None
+    sock: Path | None = None
+    if socket_path is not None and str(socket_path).strip():
+        sock = Path(socket_path)
+    elif env_sock := (os.environ.get("GX_HOT_WEIGHTS_SOCKET") or "").strip():
+        sock = Path(env_sock)
+    else:
+        st_raw = str(station_home) if station_home is not None else (os.environ.get("GX_STATION_HOME") or "")
+        if st_raw.strip():
+            sock = Path(st_raw).expanduser().resolve() / "hot_weights" / f"{service_name}.sock"
+    if sock is None:
+        return None
+    cli = HotWeightsClient(sock, service_name=service_name, use_gpu=True, auto_start=bool(auto_start))
+    return cli if cli.is_alive() else None
+
+
+def ensure_method_hot_weights(
+    *,
+    station_home: str,
+    hw_cfg: Mapping[str, Any],
+    method_id: str,
+    worker_gpu_mib: int,
+    gpu_allocator: Any = None,
+    python_exe: str | None = None,
+) -> dict[str, Any] | None:
+    """Peripheral host-owned startup with VRAM co-tenancy check (avoids 24-32 GiB self-preemption)."""
+    need_mib = int(hw_cfg.get("need_mib") or 10240)
+    # Co-tenancy safety: skip daemon spawn on GPUs too small to hold daemon + worker + 8 GiB reserve cleanly
+    if gpu_allocator is not None:
+        try:
+            probe_fn = getattr(gpu_allocator, "_device_probe", None)
+            raw = probe_fn(1.5) if callable(probe_fn) else None
+            devs = list(raw.get("devices") or ()) if isinstance(raw, Mapping) and raw.get("ok") is True else []
+            if devs:
+                max_total = max(int(d.get("memory_total_mib") or d.get("total_mib") or 0) for d in devs if isinstance(d, Mapping))
+                if max_total > 0 and max_total < (need_mib + int(worker_gpu_mib) + 8192):
+                    return None
+        except Exception:
+            pass
+    svc_name = str(hw_cfg.get("service_name") or method_id.replace("@", "_")).strip()
+    sock_p = Path(station_home).expanduser().resolve() / "hot_weights" / f"{svc_name}.sock"
+    gpu_db = (
+        str(gpu_allocator.path.resolve())
+        if (gpu_allocator is not None and getattr(gpu_allocator, "path", None))
+        else (os.environ.get("GX_GPU_LOCK_DB") or "/tmp/gx_v3_gpu_slots.db")
+    )
+    idle_s = float(os.environ.get("GX_HOT_WEIGHTS_IDLE_SECONDS") or hw_cfg.get("idle_seconds") or 1800.0)
+    expected_fp: str | None = None
+    fp_spec = str(hw_cfg.get("fingerprint_fn") or "").strip()
+    if ":" in fp_spec:
+        try:
+            import importlib
+            mod_n, fn_n = fp_spec.split(":", 1)
+            expected_fp = str(getattr(importlib.import_module(mod_n), fn_n)() or "") or None
+        except Exception:
+            expected_fp = None
+    cli = HotWeightsClient(
+        sock_p,
+        service_name=svc_name,
+        handler=str(hw_cfg["handler"]),
+        idle_seconds=idle_s,
+        gpu_slots_db=gpu_db,
+        need_mib=need_mib,
+        use_gpu=True,
+        python_exe=python_exe or sys.executable,
+    )
+    st = cli.ensure_started(startup_timeout=30.0, expected_fingerprint=expected_fp)
+    if not st.get("ok"):
+        return None
+    if st.get("device") not in ("cuda", None):
+        return None
+    return {"socket": str(cli.socket_path), "gpu_uuid": st.get("gpu_uuid")}

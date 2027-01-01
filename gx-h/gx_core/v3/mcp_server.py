@@ -150,7 +150,7 @@ def build_codex_exec_cmd(
         mcp_args.extend(["--work-dir", str(Path(work_dir_override).resolve())])
     if codex_home:
         mcp_args.extend(["--codex-home", str(Path(codex_home).resolve())])
-    fwd_env = {k: os.environ[k] for k in ("GX_STATION_HOME", "GX_GLOBAL_CACHE", "GX_AUTO_REUSE", "GX_HOT_WEIGHTS", "GX_GPU_LOCK_DB", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY") if os.environ.get(k)}
+    fwd_env = {k: os.environ[k] for k in ("GX_STATION_HOME", "GX_GLOBAL_CACHE", "GX_AUTO_REUSE", "GX_HOT_WEIGHTS", "GX_STUDY_MEMORY", "GX_HELDOUT_RUN", "GX_GPU_LOCK_DB", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY") if os.environ.get(k)}
     if (fwd_env.get("GX_STATION_HOME") or fwd_env.get("GX_GLOBAL_CACHE")) and "GX_AUTO_REUSE" not in os.environ:
         fwd_env["GX_AUTO_REUSE"] = "1"
     mcp_cfg = [

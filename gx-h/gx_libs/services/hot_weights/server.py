@@ -81,9 +81,44 @@ class HotWeightsServer:
         )
         self.job_id = f"svc:{service_name}:{os.getpid()}"
         self.gpu_lease: dict[str, Any] | None = None
+        self.meta_path = Path(f"{self.socket_path}.meta.json")
+        self._device: str = "cpu"
+        self._bf16_supported: bool = False
+        self._handler_fp: str | None = None
         self._stop = False
         self._last_active = time.monotonic()
         self._req_count = 0
+
+    def _detect_device_caps(self) -> None:
+        if not self.use_gpu:
+            self._device = "cpu"
+            self._bf16_supported = False
+            return
+        try:
+            import torch  # type: ignore
+            if torch.cuda.is_available():
+                self._device = "cuda"
+                self._bf16_supported = bool(torch.cuda.is_bf16_supported())
+                return
+        except Exception:
+            pass
+        self._device = "cpu"
+        self._bf16_supported = False
+
+    def _status_payload(self) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "service": self.service_name,
+            "pid": os.getpid(),
+            "job_id": self.job_id,
+            "gpu_uuid": (self.gpu_lease or {}).get("uuid"),
+            "device": self._device,
+            "bf16_supported": self._bf16_supported,
+            **({"handler_fp": self._handler_fp} if self._handler_fp else {}),
+            "requests": self._req_count,
+            "idle_seconds": round(time.monotonic() - self._last_active, 3),
+            "idle_limit": self.idle_seconds,
+        }
 
     def _acquire_gpu(self) -> None:
         if not self.use_gpu or self.allocator is None:
@@ -161,13 +196,17 @@ class HotWeightsServer:
     def _handle_req(self, req: Mapping[str, Any]) -> dict[str, Any]:
         op = str(req.get("op") or "infer").strip().lower()
         if op == "health":
-            return {"ok": True, "service": self.service_name, "pid": os.getpid(), "gpu_uuid": (self.gpu_lease or {}).get("uuid")}
-        if op == "status":
             return {
-                "ok": True, "service": self.service_name, "pid": os.getpid(), "job_id": self.job_id,
-                "gpu_uuid": (self.gpu_lease or {}).get("uuid"), "requests": self._req_count,
-                "idle_seconds": round(time.monotonic() - self._last_active, 3), "idle_limit": self.idle_seconds,
+                "ok": True,
+                "service": self.service_name,
+                "pid": os.getpid(),
+                "gpu_uuid": (self.gpu_lease or {}).get("uuid"),
+                "device": self._device,
+                "bf16_supported": self._bf16_supported,
+                **({"handler_fp": self._handler_fp} if self._handler_fp else {}),
             }
+        if op == "status":
+            return self._status_payload()
         if op in ("unload", "shutdown"):
             self._stop = True
             return {"ok": True, "stopping": True}
@@ -183,6 +222,35 @@ class HotWeightsServer:
                 self._last_active = time.monotonic()
             return {"ok": True, "result": res}
         return {"ok": False, "error": f"unknown op: {op!r}"}
+
+    def _serve_one(self, conn: socket.socket) -> None:
+        """Handle a single connection in an isolated stack frame so idle server never retains req/resp refs."""
+        with conn:
+            try:
+                conn.settimeout(10.0)
+                chunks: list[bytes] = []
+                while True:
+                    data = conn.recv(65536)
+                    if not data:
+                        break
+                    chunks.append(data)
+                    if b"\n" in data:
+                        break
+                raw = b"".join(chunks).strip()
+                if not raw:
+                    return
+                try:
+                    req = json.loads(raw.decode("utf-8"))
+                    resp = self._handle_req(req if isinstance(req, Mapping) else {})
+                except Exception as exc:
+                    resp = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+                try:
+                    wire = (json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8")
+                except Exception as exc:
+                    wire = (json.dumps({"ok": False, "error": f"response_encode_error:{type(exc).__name__}: {exc}"}) + "\n").encode("utf-8")
+                conn.sendall(wire)
+            except OSError:
+                return
 
     def serve_forever(self) -> int:
         self.socket_path.parent.mkdir(parents=True, exist_ok=True)
@@ -202,14 +270,30 @@ class HotWeightsServer:
             self._stop = True
 
         try:
+            # Immediately remove any stale socket/meta left by a prior SIGKILL before GPU/model init!
+            try:
+                self.meta_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            try:
+                self.socket_path.unlink(missing_ok=True)
+            except OSError:
+                pass
             if threading.current_thread() is threading.main_thread():
                 prev_term = signal.signal(signal.SIGTERM, _on_sig)
                 prev_int = signal.signal(signal.SIGINT, _on_sig)
                 sigs_installed = True
             # 1. Allocate GPU & assign CUDA_VISIBLE_DEVICES BEFORE constructing/loading model handler!
             self._acquire_gpu()
+            self._detect_device_caps()
             if self.handler is None and self._handler_factory is not None:
                 self.handler = self._handler_factory()
+            fp_fn = getattr(self.handler, "fingerprint", None)
+            if callable(fp_fn):
+                try:
+                    self._handler_fp = str(fp_fn() or "") or None
+                except Exception:
+                    self._handler_fp = None
             # 2. Bind local 0600 Unix socket while holding exclusive per-socket lockfile
             if self.socket_path.exists():
                 self.socket_path.unlink(missing_ok=True)
@@ -218,6 +302,13 @@ class HotWeightsServer:
             os.chmod(self.socket_path, 0o600)
             srv.listen(16)
             srv.setblocking(False)
+            try:
+                tmp_m = Path(f"{self.meta_path}.{os.getpid()}.tmp")
+                tmp_m.write_text(json.dumps(self._status_payload(), ensure_ascii=False) + "\n", encoding="utf-8")
+                os.chmod(tmp_m, 0o600)
+                os.replace(tmp_m, self.meta_path)
+            except OSError:
+                pass
             sel = selectors.DefaultSelector()
             sel.register(srv, selectors.EVENT_READ)
             self._last_active = time.monotonic()
@@ -231,33 +322,7 @@ class HotWeightsServer:
                         conn, _ = srv.accept()
                     except OSError:
                         continue
-                    with conn:
-                        try:
-                            conn.settimeout(10.0)
-                            chunks: list[bytes] = []
-                            while True:
-                                data = conn.recv(65536)
-                                if not data:
-                                    break
-                                chunks.append(data)
-                                if b"\n" in data:
-                                    break
-                            raw = b"".join(chunks).strip()
-                            if not raw:
-                                continue
-                            try:
-                                req = json.loads(raw.decode("utf-8"))
-                                resp = self._handle_req(req if isinstance(req, Mapping) else {})
-                            except Exception as exc:
-                                resp = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-                            try:
-                                wire = (json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8")
-                            except Exception as exc:
-                                wire = (json.dumps({"ok": False, "error": f"response_encode_error:{type(exc).__name__}: {exc}"}) + "\n").encode("utf-8")
-                            conn.sendall(wire)
-                        except OSError:
-                            # Client disconnect/timeout is isolated to this connection; daemon stays healthy!
-                            continue
+                    self._serve_one(conn)
             return 0
         finally:
             try:
@@ -278,6 +343,10 @@ class HotWeightsServer:
                         self.socket_path.unlink(missing_ok=True)
                     except OSError:
                         pass
+                try:
+                    self.meta_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
             finally:
                 try:
                     self._release_gpu()

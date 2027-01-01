@@ -56,6 +56,7 @@ _VOLATILE_ENV_KEYS: frozenset[str] = frozenset({
     "GX_STATION_HOME", "GX_AUTO_REUSE", "GX_ITEM_CACHE",
     "GX_SOURCE_DB", "GX_SOURCE_RUN", "GX_SOURCE_JOB",
     "GX_GPU_LOCK_DB", "GX_HOT_WEIGHTS", "GX_HOT_WEIGHTS_SOCKET",
+    "GX_HOT_WEIGHTS_GPU_UUID",
 })
 _LOCAL_EXEC_PROCS: dict[str, subprocess.Popen[Any]] = {}
 _ACTIVE_INLINE_EXECS: set[tuple[str, str]] = set()
@@ -126,13 +127,13 @@ RESIDENT_TOOLS: tuple[dict[str, Any], ...] = (
     {
         "type": "function",
         "name": "gx_find",
-        "description": "Inspect method cards (ref=<method_id>), artifacts, jobs, branches, board, skills, databases, or PDF pages (query='render=page:N').",
+        "description": "Inspect method cards (ref=<method_id>), artifacts, jobs, branches, board, memory, skills, databases, or PDF pages (query='render=page:N').",
         "inputSchema": _obj({"query": {"type": "string"}, "kind": {"type": "string"}, "ref": {"type": "string"}}),
     },
     {
         "type": "function",
         "name": "gx_run",
-        "description": "Run a managed method or .py script (accepts local file paths or refs in inputs; outputs materialize to results/<job_id>/). Use method='wait' (params.job_ids) or method='cancel' (params.job_id) for async jobs.",
+        "description": "Run a managed method or .py script (accepts local file paths or refs in inputs; outputs materialize to results/<job_id>/). Use method='wait' (params.job_ids/seat_ids, mode='any'|'all') or method='cancel' (params.job_id).",
         "inputSchema": _obj(
             {
                 "method": {"type": "string"},
@@ -393,6 +394,7 @@ class ResearchSession:
                 "blind": eff_blind, "parent": ev.get("actor") if k == "module.opened" else p.get("parent"),
                 "allowed_refs": list(p.get("refs") or ()), "bundle_dir": p.get("bundle_dir"),
                 "question": str(p.get("question") or ""), "opened_event_id": eid, "completed_event_id": None,
+                "background": bool(p.get("background")), "bg_mode": p.get("bg_mode"), "owner_pid": p.get("owner_pid"),
                 "work_dir": p.get("work_dir") or (prev_s.get("work_dir") if is_res else None),
                 "base_checkpoint": p.get("base_checkpoint") or (prev_s.get("base_checkpoint") if is_res else None),
                 "session_mode": p.get("session_mode"),
@@ -1726,6 +1728,9 @@ class ResearchSession:
             return {"kind": "board", "run_id": target_run, "board": full_board if q_low == "full" else summarize_board(full_board, view=(q_low if q_low in ("frontier", "compare") else "summary"))}
         if kind_norm in ("branches", "checkpoints"):
             return self._list_branches_and_checkpoints(kind_norm)
+        if kind_norm == "memory":
+            from gx_libs.services.study_memory import query_study_memory_for_run
+            return query_study_memory_for_run(self.store, self.run_id, query=query)
         if kind_norm == "provenance":
             return {"kind": "provenance", "provenance": build_run_provenance(self.store, self.artifacts, target_run)}
         if kind_norm == "runs":
@@ -2548,26 +2553,48 @@ class ResearchSession:
 
     def _wait_for_targets(
         self, *, job_ids: Sequence[str], seat_ids: Sequence[str], mode: str = "any", timeout_seconds: float = 120.0,
+        caller_seat: str = "lead",
     ) -> dict[str, Any]:
         """Zero-token-burn selective barrier with MCP-safe <=150s slicing (never kills or limits background jobs)."""
         deadline = time.monotonic() + max(1.0, min(self._mcp_wait_slice(), float(timeout_seconds)))
-        term_states = {"SUCCEEDED", "FAILED", "CANCELLED"}
+        term_states = {"SUCCEEDED", "FAILED", "CANCELLED", "UNKNOWN"}
         start_pi_eid = int((self.store.conn.execute("SELECT COALESCE(MAX(event_id), 0) AS mx FROM events WHERE run_id=?", (self.run_id,)).fetchone() or {"mx": 0})["mx"])
+        self._sync_seats()
         jlist = [str(x).strip() for x in job_ids if x is not None and str(x).strip()]
         slist = [str(x).strip() for x in seat_ids if x is not None and str(x).strip()]
         if not (jlist or slist):
-            jlist = [
-                str(r["job_id"])
-                for r in self.store.conn.execute(
-                    "SELECT job_id FROM jobs WHERE run_id=? AND (status IN ('CREATED', 'SUBMITTING', 'RUNNING') OR (status='OUTCOME_UNKNOWN' AND completion_ref IS NULL))",
-                    (self.run_id,),
-                ).fetchall()
+            if caller_seat == "lead":
+                jlist = [
+                    str(r["job_id"])
+                    for r in self.store.conn.execute(
+                        "SELECT job_id FROM jobs WHERE run_id=? AND (status IN ('CREATED', 'SUBMITTING', 'RUNNING') OR (status='OUTCOME_UNKNOWN' AND completion_ref IS NULL))",
+                        (self.run_id,),
+                    ).fetchall()
+                ]
+                sh_dir = self.work_dir / ".gx_exec_jobs"
+                if sh_dir.is_dir():
+                    for sf in sh_dir.glob("gxj_sh_*.json"):
+                        if (sh_s := self._poll_detached_shell(sf.stem)) and sh_s.get("status") == "RUNNING":
+                            jlist.append(sf.stem)
+            slist = [
+                sid for sid, info in self._seats.items()
+                if sid != caller_seat and info.get("parent") == caller_seat and info.get("background") and info.get("completed_event_id") is None
             ]
-            sh_dir = self.work_dir / ".gx_exec_jobs"
-            if sh_dir.is_dir():
-                for sf in sh_dir.glob("gxj_sh_*.json"):
-                    if (sh_s := self._poll_detached_shell(sf.stem)) and sh_s.get("status") == "RUNNING":
-                        jlist.append(sf.stem)
+        frozen_oe = {sid: int((self._seats.get(sid) or {}).get("opened_event_id") or 0) for sid in slist}
+        seat_errs: dict[str, str] = {}
+        my_pid = os.getpid()
+        for sid in slist:
+            inf = self._seats.get(sid)
+            if sid == caller_seat:
+                seat_errs[sid] = "cannot_wait_self"
+            elif inf is None:
+                seat_errs[sid] = "unknown_seat"
+            elif caller_seat != "lead" and inf.get("parent") != caller_seat:
+                seat_errs[sid] = "not_child_seat"
+            elif inf.get("completed_event_id") is None and not inf.get("background"):
+                seat_errs[sid] = "seat_not_dispatched"
+            elif inf.get("completed_event_id") is None and inf.get("bg_mode") == "thread" and inf.get("owner_pid") and int(inf["owner_pid"]) != my_pid:
+                seat_errs[sid] = "background_thread_lost"
         sleep_s, woke, s_done, pi_msgs = 0.25, "still_running", {}, []
         while True:
             self._reconcile_and_pump()
@@ -2575,8 +2602,7 @@ class ResearchSession:
             j_done: dict[str, str] = {}
             for jid in jlist:
                 if (sh_s := self._poll_detached_shell(jid)) is not None:
-                    st_sh = str(sh_s["status"])
-                    j_done[jid] = "FAILED" if st_sh == "OUTCOME_UNKNOWN" else st_sh
+                    j_done[jid] = "FAILED" if str(sh_s["status"]) == "OUTCOME_UNKNOWN" else str(sh_s["status"])
                 elif (jr := self.store.conn.execute("SELECT status, completion_ref FROM jobs WHERE job_id=? AND run_id=?", (jid, self.run_id)).fetchone()):
                     st_j = str(jr["status"])
                     j_done[jid] = "FAILED" if (st_j == "OUTCOME_UNKNOWN" and jr["completion_ref"] is not None) else st_j
@@ -2584,11 +2610,18 @@ class ResearchSession:
                     j_done[jid] = "UNKNOWN"
             s_done = {}
             for sid in slist:
-                min_eid = int((self._seats.get(sid) or {}).get("opened_event_id") or 0)
-                s_rows = self.store.conn.execute("SELECT payload_json FROM events WHERE run_id=? AND kind='subagent.completed' AND subject_id=? AND event_id>? ORDER BY event_id DESC LIMIT 10", (self.run_id, sid, min_eid)).fetchall()
+                if sid in seat_errs:
+                    s_done[sid] = None
+                    continue
+                min_eid = frozen_oe.get(sid, 0)
+                s_rows = self.store.conn.execute("SELECT payload_json FROM events WHERE run_id=? AND kind='subagent.completed' AND subject_id=? AND event_id>? ORDER BY event_id DESC", (self.run_id, sid, min_eid)).fetchall()
                 s_done[sid] = next((sp for sr in s_rows for sp in (strict_json_loads(sr["payload_json"], require_object=True),) if sp.get("opened_event_id") is None or min_eid <= 0 or int(sp["opened_event_id"]) == min_eid), None)
-            pi_msgs = [ev["payload"] for ev in scan_all_events(self.store, self.run_id, after_event_id=start_pi_eid) if ev["kind"] == "message.sent" and str(ev["payload"].get("from") or "").lower() == "pi"]
-            done_flags = [st in term_states for st in j_done.values()] + [val is not None for val in s_done.values()]
+            pi_msgs = [
+                ev["payload"] for ev in scan_all_events(self.store, self.run_id, after_event_id=start_pi_eid)
+                if ev["kind"] == "message.sent" and str(ev["payload"].get("from") or "").lower() == "pi"
+                and (caller_seat == "lead" or str(ev["payload"].get("to") or "").strip().lower() in (caller_seat.lower(), "all"))
+            ]
+            done_flags = [st in term_states for st in j_done.values()] + [(val is not None or sid in seat_errs) for sid, val in s_done.items()]
             if pi_msgs:
                 woke = "pi_steer"
                 break
@@ -2607,14 +2640,23 @@ class ResearchSession:
             if (sh_s := self._poll_detached_shell(jid)) is not None:
                 jobs_out[jid] = sh_s
             elif self.store.conn.execute("SELECT 1 FROM jobs WHERE job_id=? AND run_id=?", (jid, self.run_id)).fetchone():
-                jobs_out[jid] = self.format_job_summary(jid, materialize=True)
-        seats_out = {
-            sid: {
-                "completed": s_done.get(sid) is not None, "completion": s_done.get(sid),
-                "messages": [ev["payload"] for ev in scan_all_events(self.store, self.run_id, after_event_id=int((self._seats.get(sid) or {}).get("opened_event_id") or 0)) if ev["kind"] == "message.sent" and str(ev["payload"].get("from") or "") == sid and (ev["payload"].get("opened_event_id") is None or int((self._seats.get(sid) or {}).get("opened_event_id") or 0) <= 0 or int(ev["payload"]["opened_event_id"]) == int((self._seats.get(sid) or {}).get("opened_event_id") or 0))][-5:],
+                jobs_out[jid] = self.format_job_summary(jid, materialize=(caller_seat == "lead"))
+            else:
+                jobs_out[jid] = {"status": "UNKNOWN", "error": "unknown_job"}
+        seats_out: dict[str, Any] = {}
+        for sid in slist:
+            if sid in seat_errs:
+                seats_out[sid] = {"completed": False, "completion": None, "messages": [], "error": seat_errs[sid]}
+                continue
+            oe_s, comp_s = frozen_oe.get(sid, 0), s_done.get(sid)
+            msgs_s = [
+                ev["payload"] for ev in scan_all_events(self.store, self.run_id, after_event_id=oe_s)
+                if ev["kind"] == "message.sent" and str(ev["payload"].get("from") or "") == sid and (ev["payload"].get("opened_event_id") is None or oe_s <= 0 or int(ev["payload"]["opened_event_id"]) == oe_s)
+            ][-5:]
+            seats_out[sid] = {
+                "completed": comp_s is not None, "completion": comp_s, "messages": msgs_s,
+                **({k: comp_s[k] for k in ("blind", "returncode", "error", "exit_checkpoint", "changed_files") if k in comp_s and comp_s[k] is not None} if isinstance(comp_s, Mapping) else {}),
             }
-            for sid in slist
-        }
         return {"kind": "wait", "mode": mode, "woke_reason": woke, "jobs": jobs_out, "seats": seats_out, "pi_messages": pi_msgs}
 
     def _try_global_cache_reuse(self, *, spec: MethodSpec, call: Any, in_list: Sequence[Mapping[str, Any]], call_op: str, req_sha: str) -> dict[str, Any] | None:
@@ -2680,41 +2722,21 @@ class ResearchSession:
             comb_heads.update(graph["run_heads"])
         return self._commit_reused_outputs(spec=spec, call=call, in_list=in_list, call_op=call_op, req_sha=req_sha, items=items_to_commit, extra_res={"reused_from_global_cache": True}, run_heads=comb_heads, pre_commit_check=lambda: verify_external_origin_live(meta, require_job=True)[0] == "VALID")[0]
 
-    def _ensure_method_hot_weights(self, spec: MethodSpec, call: Any) -> str | None:
-        """Host-owned reclaimable HotWeightsServer startup (outside ComputeEngine worker process tree)."""
-        if os.environ.get("GX_HOT_WEIGHTS") == "0":
+    def _ensure_method_hot_weights(self, spec: MethodSpec, call: Any) -> dict[str, Any] | None:
+        if os.environ.get("GX_HOT_WEIGHTS") == "0" or not (call.resolved and call.resolved.gpu):
             return None
         st_home = (os.environ.get("GX_STATION_HOME") or "").strip()
         hw_cfg = (spec.method_card or {}).get("hot_weights") if isinstance(spec.method_card, Mapping) else None
         if not st_home or not isinstance(hw_cfg, Mapping) or not hw_cfg.get("handler"):
             return None
-        if not (call.resolved and call.resolved.gpu):
+        trusted = (Path(__file__).resolve().parents[2] / "gx_libs" / "methods").resolve()
+        if not (spec.entry_script and Path(spec.entry_script).resolve().is_relative_to(trusted)):
             return None
         try:
-            from gx_libs.services.hot_weights import HotWeightsClient
-            svc_name = str(hw_cfg.get("service_name") or spec.method_id.replace("@", "_")).strip()
-            sock_p = Path(st_home).expanduser().resolve() / "hot_weights" / f"{svc_name}.sock"
-            gpu_alloc = getattr(self.engine, "gpu_allocator", None)
-            gpu_db = str(gpu_alloc.path.resolve()) if (gpu_alloc is not None and getattr(gpu_alloc, "path", None)) else (os.environ.get("GX_GPU_LOCK_DB") or "/tmp/gx_v3_gpu_slots.db")
-            idle_s = float(os.environ.get("GX_HOT_WEIGHTS_IDLE_SECONDS") or hw_cfg.get("idle_seconds") or 180.0)
-            need_mib = int(hw_cfg.get("need_mib") or 12288)
-            py_exe = str(call.env_python or sys.executable)
-            cli = HotWeightsClient(
-                sock_p,
-                service_name=svc_name,
-                handler=str(hw_cfg["handler"]),
-                idle_seconds=idle_s,
-                gpu_slots_db=gpu_db,
-                need_mib=need_mib,
-                use_gpu=True,
-                python_exe=py_exe,
-            )
-            st = cli.ensure_started(startup_timeout=30.0)
-            if st.get("ok"):
-                return str(cli.socket_path)
+            from gx_libs.services.hot_weights import ensure_method_hot_weights
+            return ensure_method_hot_weights(station_home=st_home, hw_cfg=hw_cfg, method_id=spec.method_id, worker_gpu_mib=int((call.resolved.gpu or {}).get("memory_mib") or 10240), gpu_allocator=getattr(self.engine, "gpu_allocator", None), python_exe=str(call.env_python or sys.executable))
         except Exception:
             return None
-        return None
 
     # ------------------------------------------------------------ 4. gx_run
     def gx_run(
@@ -2736,6 +2758,7 @@ class ResearchSession:
                 seat_ids=list(p_dict.get("seat_ids") or ([p_dict["seat_id"]] if p_dict.get("seat_id") else ())),
                 mode=str(p_dict.get("mode") or "any").strip().lower(),
                 timeout_seconds=float(p_dict.get("timeout_seconds") or 120.0),
+                caller_seat=seat_id,
             )
         if method in ("cancel", "cancel_job"):
             jid = str(p_dict.get("job_id") or ops_dict.get("job_id") or op_id or "").strip()
@@ -2873,10 +2896,14 @@ class ResearchSession:
         if want_reuse and spec.reusable is True and not has_untrusted_manifest:
             if (reused_res := self._try_reuse(spec=spec, call=call, in_list=in_list, call_op=call_op)) is not None:
                 return reused_res
+        prior_job_row = self.store.conn.execute(
+            "SELECT admission_ref FROM jobs WHERE run_id=? AND op_id=? ORDER BY attempt_id ASC LIMIT 1",
+            (self.run_id, op_id),
+        ).fetchone() if op_id else None
         if spec.reusable and (st_home := os.environ.get("GX_STATION_HOME")):
             gpu_alloc = getattr(self.engine, "gpu_allocator", None)
             gpu_db_env = str(gpu_alloc.path.resolve()) if (gpu_alloc is not None and getattr(gpu_alloc, "path", None)) else os.environ.get("GX_GPU_LOCK_DB")
-            hw_sock = self._ensure_method_hot_weights(spec, call)
+            hw_info = None if prior_job_row is not None else self._ensure_method_hot_weights(spec, call)
             call.launch_env.update({
                 "GX_STATION_HOME": str(Path(st_home).expanduser().resolve()),
                 "GX_AUTO_REUSE": "1" if (want_reuse and not has_untrusted_manifest) else "0",
@@ -2884,14 +2911,15 @@ class ResearchSession:
                 "GX_SOURCE_RUN": self.run_id,
                 **({"GX_GPU_LOCK_DB": gpu_db_env} if gpu_db_env else {}),
                 **({"GX_HOT_WEIGHTS": str(os.environ["GX_HOT_WEIGHTS"])} if os.environ.get("GX_HOT_WEIGHTS") else {}),
-                **({"GX_HOT_WEIGHTS_SOCKET": hw_sock} if hw_sock else {}),
+                **({"GX_HOT_WEIGHTS_SOCKET": str(hw_info["socket"])} if (hw_info and hw_info.get("socket")) else {}),
+                **({"GX_HOT_WEIGHTS_GPU_UUID": str(hw_info["gpu_uuid"])} if (hw_info and hw_info.get("gpu_uuid")) else {}),
                 **({"GX_ITEM_CACHE": "0"} if (is_heldout or os.environ.get("GX_ITEM_CACHE") == "0") else ({"GX_ITEM_CACHE": str(os.environ["GX_ITEM_CACHE"])} if os.environ.get("GX_ITEM_CACHE") else {})),
             })
         elif is_heldout or os.environ.get("GX_ITEM_CACHE") == "0":
             call.launch_env["GX_ITEM_CACHE"] = "0"
-        if op_id and (jrep := self.store.conn.execute("SELECT admission_ref FROM jobs WHERE run_id=? AND op_id=? ORDER BY attempt_id ASC LIMIT 1", (self.run_id, op_id)).fetchone()) and jrep["admission_ref"]:
+        if prior_job_row is not None and prior_job_row["admission_ref"]:
             try:
-                penv = (self.artifacts.read_json(str(jrep["admission_ref"]), run_id=self.run_id) or {}).get("launch_env") or {}
+                penv = (self.artifacts.read_json(str(prior_job_row["admission_ref"]), run_id=self.run_id) or {}).get("launch_env") or {}
                 if isinstance(penv, Mapping) and _norm_launch_env(penv) == _norm_launch_env(call.launch_env):
                     for vk in _VOLATILE_ENV_KEYS:
                         call.launch_env.pop(vk, None)
@@ -3060,9 +3088,11 @@ class ResearchSession:
                 except Exception:
                     pass
 
+        is_det_bg = bool(background and self._child_runner is not None and getattr(self._child_runner, "_supports_detached_bg", False))
         payload = {
             "issue": issue, "seat_id": child_id, "module_id": module_id or (child_id if kind == "module" else None),
             "parent": seat_id, "question": question, "refs": ref_list, "blind": eff_blind,
+            **({"background": True, "bg_mode": ("detached" if is_det_bg else "thread"), **({} if is_det_bg else {"owner_pid": os.getpid()})} if (background and self._child_runner is not None) else {}),
             "bundle_dir": sandbox_info["bundle_dir"] if sandbox_info else None,
             **({"work_dir": str(branch_work_dir)} if branch_work_dir is not None else {}),
             **({"base_checkpoint": base_cp_id} if base_cp_id else {}),
@@ -3170,7 +3200,12 @@ class ResearchSession:
         for k in list(self._bg_threads):
             if k not in alive:
                 self._bg_threads.pop(k, None)
-        return list(dict.fromkeys(k.rsplit(":", 1)[0] for k in alive))
+        self._sync_seats()
+        det = [
+            sid for sid, inf in self._seats.items()
+            if inf.get("background") and inf.get("completed_event_id") is None and inf.get("bg_mode") == "detached"
+        ]
+        return list(dict.fromkeys([*(k.rsplit(":", 1)[0] for k in alive), *det]))
 
     def _resolve_or_seal_ref(self, item: str, *, seat_id: str) -> str:
         s = str(item or "").strip()
@@ -3397,12 +3432,16 @@ class ResearchSession:
         if pending_retract:
             with self.store.tx():
                 retracted_records, retractions_sig = self._append_retractions_in_tx(pending_retract, seat_id=seat_id, dedup_existing=True)
-        return publish_milestone(
+        res_pub = publish_milestone(
             self.store, self.artifacts, self.run_id, issue=issue, report=report, refs=global_refs, actor=seat_id, final=final,
             claim_verdict=verdict, claimed_hypothesis_ids=claim_ids, claimed_hypothesis_refs=claim_refs_map or None,
             retractions_applied=retracted_records or None, retractions_sig=retractions_sig or None, require_verified=require_verified,
             op_id=op_id, related_stores=related_stores, related_artifacts=related_artifacts,
         )
+        if res_pub.get("sealed"):
+            from gx_libs.services.study_memory import safe_write_study_card
+            safe_write_study_card(self.store, self.artifacts, self.run_id, work_dir=self.work_dir, milestone_report=report)
+        return res_pub
 
     # Convenience provenance helpers (thin wrappers over store events)
     def record_source(self, source_id: str, ref: str, *, origin_run: str | None = None, actor: str = "lead") -> int:

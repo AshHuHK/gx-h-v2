@@ -204,11 +204,14 @@ def build_codex_exec_cmd(
         mcp_args.extend(["--work-dir", str(Path(work_dir_override).resolve())])
     if codex_home:
         mcp_args.extend(["--codex-home", str(Path(codex_home).resolve())])
+    fwd_env = {k: os.environ[k] for k in ("GX_STATION_HOME", "GX_GLOBAL_CACHE", "GX_AUTO_REUSE", "GX_PASSIVE_LESSONS", "GX_GPU_LOCK_DB", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY") if os.environ.get(k)}
+    if (fwd_env.get("GX_STATION_HOME") or fwd_env.get("GX_GLOBAL_CACHE")) and "GX_AUTO_REUSE" not in os.environ:
+        fwd_env["GX_AUTO_REUSE"] = "1"
     mcp_cfg = [
         "-c", f"mcp_servers.gx_v3.command={json.dumps(py_exe)}", "-c", f"mcp_servers.gx_v3.args={json.dumps(mcp_args)}",
         "-c", f"mcp_servers.gx_v3.env.PYTHONPATH={json.dumps(py_path)}",
         "-c", 'mcp_servers.gx_v3.env.PYTHONDONTWRITEBYTECODE="1"',
-        *(a for k in ("GX_STATION_HOME", "GX_GLOBAL_CACHE", "GX_AUTO_REUSE", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY") if os.environ.get(k) for a in ("-c", f"mcp_servers.gx_v3.env.{k}={json.dumps(os.environ[k])}")),
+        *(a for k, v in fwd_env.items() for a in ("-c", f"mcp_servers.gx_v3.env.{k}={json.dumps(v)}")),
         "-c", 'mcp_servers.gx_v3.default_tools_approval_mode="approve"',
     ]
     out_flags = ["-o", str(Path(out_file).resolve())] if out_file else []

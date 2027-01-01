@@ -373,3 +373,129 @@ def discover_promoted_methods(station_home: Path | str | None) -> list[dict[str,
 
 def count_station_memory(station_home: Path | str | None) -> tuple[int, int]:
     return len(query_valid_calibrations(station_home, limit=1000)), len(discover_promoted_methods(station_home))
+
+
+_INFRA_FAILURE_KINDS: frozenset[str] = frozenset({"infra_error", "infrastructure", "runtime_error", "tool_error", "oom", "timeout", "network_error"})
+_INFRA_TEXT_RE = re.compile(r"\b(out of memory|cuda oom|oom|timed out|timeout|modulenotfounderror|importerror|connection refused|proxy error|sigkill|sigterm|segmentation fault|disk full)\b", re.IGNORECASE)
+
+
+def register_station_project(station_home: Path | str | None, db_path: Path | str, run_id: str) -> None:
+    """Flock-serialized pointer registry (db_path + run_id ONLY; zero prose duplication, SQLite stays single truth)."""
+    mdir = station_memory_dir(station_home)
+    if mdir is None or not run_id:
+        return
+    try:
+        import fcntl
+        mdir.mkdir(parents=True, exist_ok=True)
+        lock_p, idx_p = mdir / ".projects.lock", mdir / "projects.json"
+        with lock_p.open("a+") as lfh:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+            try:
+                recs: list[dict[str, str]] = []
+                if idx_p.is_file():
+                    raw = strict_json_loads(idx_p.read_bytes())
+                    if isinstance(raw, list):
+                        recs = [r for r in raw if isinstance(r, dict) and r.get("db") and r.get("run_id")]
+                entry = {"db": str(Path(db_path).resolve()), "run_id": str(run_id)}
+                recs = [r for r in recs if not (r["db"] == entry["db"] and r["run_id"] == entry["run_id"])]
+                recs.append(entry)
+                recs = recs[-32:]
+                tmp = idx_p.with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+                tmp.write_bytes(strict_json_dumps(recs).encode("utf-8"))
+                os.replace(tmp, idx_p)
+            finally:
+                fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+    except Exception:
+        pass
+
+
+def query_passive_negative_lessons(
+    station_home: Path | str | None = None, *, method_ids: tuple[str, ...] = (), query: str = "",
+    exclude_db: Path | str | None = None, max_bytes: int = 600, max_projects: int = 16,
+) -> list[dict[str, Any]]:
+    """Passive, bounded cross-project R15 negative-boundary recall (<=600 B, live-verified refs, excludes infra errors)."""
+    if os.environ.get("GX_PASSIVE_LESSONS") == "0":
+        return []
+    mdir = station_memory_dir(station_home)
+    if mdir is None or not mdir.is_dir():
+        return []
+    from .evidence import fold_with_provenance
+    excl = str(Path(exclude_db).resolve()) if exclude_db else None
+    refs: list[tuple[str, str]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    proj_p = mdir / "projects.json"
+    if proj_p.is_file():
+        try:
+            for r in strict_json_loads(proj_p.read_bytes()):
+                if isinstance(r, dict) and r.get("db") and r.get("run_id"):
+                    pair = (str(Path(str(r["db"])).resolve()), str(r["run_id"]))
+                    if pair not in seen_pairs:
+                        seen_pairs.add(pair)
+                        refs.append(pair)
+        except Exception:
+            pass
+    tokens = {
+        t for src in (*method_ids, query) for t in re.findall(r"[a-z0-9]{3,}", str(src or "").lower())
+        if t not in ("method", "model", "script", "data", "run", "test", "file", "json", "csv", "txt", "out")
+    }
+    if not tokens:
+        return []
+    out: list[dict[str, Any]] = []
+    used_b = 2
+    scanned = 0
+    for db_s, rid in reversed(refs):
+        if excl and db_s == excl:
+            continue
+        if scanned >= max_projects:
+            break
+        db_p = Path(db_s)
+        if not db_p.is_file() or not (db_p.parent / "objects" / "blobs").is_dir():
+            continue
+        scanned += 1
+        ro: sqlite3.Connection | None = None
+        try:
+            ro = sqlite3.connect(f"file:{db_p}?mode=ro", uri=True, timeout=0.5)
+            ro.row_factory = sqlite3.Row
+            st_ro = Store(db_p, ro)
+            ar_ro = ArtifactStore(st_ro, db_p.parent / "objects")
+            board = fold_with_provenance(st_ro, ar_ro, rid)
+            for iss_d in (board.get("issues") or {}).values():
+                for hid, hd in (iss_d.get("hypotheses") or {}).items():
+                    if hd.get("status") not in ("DEAD_END", "FALSIFIED") or hd.get("reopened_by_retraction"):
+                        continue
+                    fkind = str(hd.get("failure_kind") or "scientific_negative").strip().lower()
+                    if fkind in _INFRA_FAILURE_KINDS:
+                        continue
+                    valid_ltxt = ""
+                    for l_ent in reversed(hd.get("lessons") or ()):
+                        if not isinstance(l_ent, Mapping):
+                            continue
+                        l_refs = [str(x) for x in (l_ent.get("refs") or ()) if str(x).strip()]
+                        # Require explicit R15-verified evidence refs so ungrounded prose never propagates cross-project!
+                        if not l_refs:
+                            continue
+                        st_l, _, _ = resolve_validity(st_ro, ar_ro, [rid], [{"origin_run": rid, "ref": lr} for lr in l_refs])
+                        if st_l != "VALID":
+                            continue
+                        cand_t = str(l_ent.get("text") or "").strip()
+                        if cand_t and not _INFRA_TEXT_RE.search(cand_t):
+                            valid_ltxt = cand_t
+                            break
+                    if not valid_ltxt:
+                        continue
+                    # Require direct token overlap with this specific hypothesis/lesson (never leak unrelated run lessons!)
+                    l_toks = set(re.findall(r"[a-z0-9]{3,}", f"{hid} {valid_ltxt}".lower()))
+                    if not (tokens & l_toks):
+                        continue
+                    item = {"run_id": rid, "hypothesis_id": str(hid), "status": str(hd["status"]), "lesson": valid_ltxt[:140]}
+                    ib = len(strict_json_dumps(item).encode("utf-8")) + 2
+                    if used_b + ib > max_bytes:
+                        return out
+                    out.append(item)
+                    used_b += ib
+        except Exception:
+            continue
+        finally:
+            if ro is not None:
+                ro.close()
+    return out

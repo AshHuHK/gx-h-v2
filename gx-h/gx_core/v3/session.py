@@ -33,7 +33,7 @@ from .evidence import (
     verify_external_origin_live,
 )
 from .materials import load_rows_from_material, preview_material
-from .memory import promote_method, query_valid_calibrations, record_calibration, station_memory_dir
+from .memory import promote_method, query_passive_negative_lessons, query_valid_calibrations, record_calibration, register_station_project, station_memory_dir
 
 CLASH_HTTP_PROXY = "http://127.0.0.1:7890"
 CLASH_SOCKS_PROXY = "socks5h://127.0.0.1:7891"
@@ -1776,6 +1776,12 @@ class ResearchSession:
         cals = query_valid_calibrations(None, method_id=str(card.get("id") or ref), expected_method_sha=str(sp.package_sha), limit=5)
         if cals:
             out["calibrations"] = cals
+        neg_lessons = query_passive_negative_lessons(
+            None, method_ids=(str(card.get("id") or ref), str(ref)), query=str(card.get("description") or ""),
+            exclude_db=self.store.path, max_bytes=600,
+        )
+        if neg_lessons:
+            out["prior_negative_lessons"] = neg_lessons
         return out
 
     def _attach_inline_calibrations(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -2986,6 +2992,10 @@ class ResearchSession:
                     if obs_map.get(mk) is not None:
                         h_pay[mk] = obs_map[mk]
                 self.store.append(self.run_id, "hypothesis.noted", seat_id, h_pay)
+                should_reg_station = bool(
+                    not seat["blind"] and ref_list
+                    and (rel_low in ("prune", "dead_end", "falsified") or str(h_pay.get("status") or "").upper() in ("DEAD_END", "FALSIFIED"))
+                )
             hyp_mgmt_rels = ("propose", "predict", "prune", "falsified", "dead_end", "superseded", "insight", "propagate", "leading", "parked")
             obs_only_meta = isinstance(observation, Mapping) and bool(obs_map) and rel_low in hyp_mgmt_rels and set(obs_map.keys()).issubset(set(hyp_meta_keys))
             if isinstance(observation, Mapping) and not obs_only_meta:
@@ -3020,6 +3030,8 @@ class ResearchSession:
                 recorded_obs_id = str(obs_payload.get("observation_id") or f"obs:{self.run_id}:{obs_eid}")
             if to not in ("board", seat_id):
                 self.store.enqueue_outbox(f"msg:{self.run_id}:{to}:{eid}", eid)
+        if locals().get("should_reg_station"):
+            register_station_project(None, self.store.path, self.run_id)
         return {
             "event_id": eid, "to": to, "refs": ref_list, "submissions": submissions,
             **({"observation_id": recorded_obs_id} if recorded_obs_id is not None else {}),

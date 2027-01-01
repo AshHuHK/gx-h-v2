@@ -266,7 +266,13 @@ def _materialize_ancestor_valid_sources(sess: ResearchSession) -> str | None:
         if not ref:
             continue
         dest = (sess.work_dir / rel).resolve() if rel else None
-        if ev["kind"] == "source.materialized" and _is_ret(orun, sid, ref):
+        is_inv = _is_ret(orun, sid, ref)
+        if not is_inv and ev["kind"] == "source.materialized" and sid.startswith("prior_out:"):
+            try:
+                is_inv = resolve_validity(sess.store, sess.artifacts, [sess.run_id], [{"origin_run": orun, "ref": ref}])[0] != "VALID"
+            except Exception:
+                is_inv = True
+        if ev["kind"] == "source.materialized" and is_inv:
             if dest is not None and dest.is_relative_to(sess.work_dir) and _safe_file_matches_sha(dest, sha) is True:
                 dest.unlink(missing_ok=True)
             continue
@@ -299,6 +305,73 @@ def _materialize_ancestor_valid_sources(sess: ResearchSession) -> str | None:
                     if not any(e["kind"] == "source.materialized" and e["payload"].get("ref") == ref and e["payload"].get("rel_path") == rel and e["payload"].get("sha256") == sha for e in cur_evs):
                         sess.store.append(sess.run_id, "source.materialized", "pi", {"origin_run": orun, "source_id": sid or f"data:{ref}", "ref": ref, "sha256": sha, "path": str(dest), "rel_path": rel, "orig_name": orig_name}, subject_id=ref)
                 cur_evs.append({"kind": "source.materialized", "payload": {"origin_run": orun, "source_id": sid, "ref": ref, "rel_path": rel, "sha256": sha}})
+
+    # Materialize R15-VALID sealed parent `out/` artifacts into `prior_data/out/` (WAL-before-publish & crash-recoverable!)
+    parent_rid = anc_runs[0]
+    latest_parent_outs: dict[str, tuple[str, str, int]] = {}
+    all_parent_out_shas: dict[str, set[str]] = {}
+    for pev in scan_all_events(sess.store, parent_rid):
+        if pev["kind"] != "exec.completed":
+            continue
+        for sout in (pev.get("payload") or {}).get("sealed_outputs") or ():
+            if not isinstance(sout, dict):
+                continue
+            rpath = str(sout.get("path") or "").strip().replace("\\", "/")
+            oref = str(sout.get("ref") or "").strip()
+            osha = str(sout.get("sha256") or "").strip()
+            obytes = int(sout.get("bytes") or 0)
+            if not (rpath.startswith("out/") and oref) or ".." in Path(rpath).parts:
+                continue
+            latest_parent_outs[rpath] = (oref, osha, obytes)
+            if osha:
+                all_parent_out_shas.setdefault(rpath, set()).add(osha)
+    prior_root = (sess.work_dir / "prior_data").resolve()
+    for rpath, (oref, osha, obytes) in sorted(latest_parent_outs.items()):
+        rel_dest = f"prior_data/{rpath}"
+        dest_o = (sess.work_dir / rel_dest).resolve()
+        if not dest_o.is_relative_to(prior_root) or dest_o.is_symlink():
+            continue
+        try:
+            is_valid = (
+                obytes <= 16 * 1024 * 1024
+                and resolve_validity(sess.store, sess.artifacts, [sess.run_id], [{"origin_run": parent_rid, "ref": oref}])[0] == "VALID"
+            )
+        except Exception:
+            is_valid = False
+        if not is_valid:
+            # Crash-safe R15 cleanup: unlink any managed prior_data/out/ file matching a known parent output SHA even if prior run crashed before logging!
+            if dest_o.is_file():
+                for known_sha in all_parent_out_shas.get(rpath, ()):
+                    if _safe_file_matches_sha(dest_o, known_sha) is True:
+                        dest_o.unlink(missing_ok=True)
+                        break
+            continue
+        try:
+            art = sess.artifacts.verify(oref, run_id=parent_rid)
+            if art.bytes > 16 * 1024 * 1024:
+                continue
+            raw_o = sess.artifacts.blob_path(oref, run_id=parent_rid).read_bytes()
+        except Exception:
+            continue
+        if dest_o.exists():
+            if _safe_file_matches_sha(dest_o, art.sha256) is True:
+                # File already present with exact SHA; ensure durable event exists too.
+                if not any(e["kind"] == "source.materialized" and e["payload"].get("ref") == oref and e["payload"].get("rel_path") == rel_dest and e["payload"].get("sha256") == art.sha256 for e in cur_evs):
+                    with sess.store.tx():
+                        sess.store.append(sess.run_id, "source.materialized", "pi", {"origin_run": parent_rid, "source_id": f"prior_out:{oref}", "ref": oref, "sha256": art.sha256, "path": str(dest_o), "rel_path": rel_dest, "orig_name": Path(rpath).name}, subject_id=oref)
+                    cur_evs.append({"kind": "source.materialized", "payload": {"origin_run": parent_rid, "source_id": f"prior_out:{oref}", "ref": oref, "rel_path": rel_dest, "sha256": art.sha256}})
+                claimed_rels[rel_dest] = oref
+                continue
+            # Only overwrite if existing file matches an older superseded parent output SHA (never clobber user edits!)
+            if not any(_safe_file_matches_sha(dest_o, old_sha) is True for old_sha in all_parent_out_shas.get(rpath, ())):
+                continue
+        # Record durable provenance BEFORE publishing file to disk (WAL-before-publish!)
+        if not any(e["kind"] == "source.materialized" and e["payload"].get("ref") == oref and e["payload"].get("rel_path") == rel_dest and e["payload"].get("sha256") == art.sha256 for e in cur_evs):
+            with sess.store.tx():
+                sess.store.append(sess.run_id, "source.materialized", "pi", {"origin_run": parent_rid, "source_id": f"prior_out:{oref}", "ref": oref, "sha256": art.sha256, "path": str(dest_o), "rel_path": rel_dest, "orig_name": Path(rpath).name}, subject_id=oref)
+            cur_evs.append({"kind": "source.materialized", "payload": {"origin_run": parent_rid, "source_id": f"prior_out:{oref}", "ref": oref, "rel_path": rel_dest, "sha256": art.sha256}})
+        _atomic_write_bytes(dest_o, raw_o)
+        claimed_rels[rel_dest] = oref
 
     # Validate parent_report_ref through full derived R15 lineage (fail closed & unlink stale report if retracted!)
     pins = dict((sess.store.get_run(sess.run_id) or {}).get("pins") or {})
@@ -528,6 +601,8 @@ def _read_only_watch_snapshot(workspace: Path, *, run_id: str | None = None) -> 
         ][::-1]
         gpu_slots: list[dict[str, Any]] = []
         gdb = ws / "gpu_slots.db"
+        if not gdb.is_file():
+            gdb = Path(os.environ.get("GX_GPU_LOCK_DB") or "/tmp/gx_v3_gpu_slots.db")
         if gdb.is_file():
             gcon = sqlite3.connect(f"file:{gdb}?mode=ro", uri=True, timeout=2.0)
             gcon.row_factory = sqlite3.Row
@@ -535,7 +610,7 @@ def _read_only_watch_snapshot(workspace: Path, *, run_id: str | None = None) -> 
                 gpu_slots = [dict(r) for r in gcon.execute("SELECT uuid, slot, job_id, mib, state FROM gpu_slots ORDER BY uuid, slot").fetchall()]
             finally:
                 gcon.close()
-        return {"run_id": rid, "status": str(rrow["status"]), "max_event_id": max_eid, "jobs": jobs, "gpu_slots": gpu_slots, "recent_events": recent}
+        return {"run_id": rid, "status": str(rrow["status"]), "max_event_id": max_eid, "jobs": jobs, "gpu_slots": gpu_slots, **({"gpu_slots_db": str(gdb)} if gdb.is_file() else {}), "recent_events": recent}
     finally:
         con.close()
 
@@ -708,6 +783,8 @@ def main(argv: list[str] | None = None) -> int:
     p_watch.add_argument("--once", action="store_true")
 
     args = parser.parse_args(argv)
+    if args.cmd in ("run", "codex-run", "continue") and (os.environ.get("GX_STATION_HOME") or os.environ.get("GX_GLOBAL_CACHE")) and "GX_AUTO_REUSE" not in os.environ:
+        os.environ["GX_AUTO_REUSE"] = "1"
     if args.cmd == "watch":
         last_sig = None
         while True:

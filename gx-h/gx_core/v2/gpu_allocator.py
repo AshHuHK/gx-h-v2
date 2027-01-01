@@ -10,7 +10,7 @@ import shutil
 import signal
 import sqlite3
 import time
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
 from ..capabilities import procs
 from ..errors import OutcomeUnknown, ResourceDenied, SchemaInvalid, StaleRevision
@@ -225,6 +225,74 @@ class GpuAllocator:
                 self._sleep(backoff_s * (i + 1))
         raise ResourceDenied(f"GPU probe unavailable after {attempts} attempt(s): {last_reason}", details={"rule": "gpu_probe_unavailable", "reason": last_reason})
 
+    def _reclaim_service_slots(self, uuids: Sequence[str], *, exclude_job_id: str, max_gpus: int | None = None, wait_s: float = 2.0) -> bool:
+        """Preempt reclaimable `service_lease` holders on target GPUs (bounded to `max_gpus`) so compute jobs can run."""
+        reclaimed_any = False
+        targets: list[tuple[str, list[dict[str, Any]]]] = []
+        seen_jobs: set[str] = set()
+        reclaimed_uuids: set[str] = set()
+        for u in uuids:
+            if max_gpus is not None and len(reclaimed_uuids) >= max_gpus:
+                break
+            found_on_u = False
+            for h in self.list_slots(u):
+                jid = str(h["job_id"])
+                own = h.get("owner") or {}
+                if jid != exclude_job_id and jid not in seen_jobs and own.get("kind") == "service_lease" and own.get("reclaimable") is True:
+                    seen_jobs.add(jid)
+                    found_on_u = True
+                    cur_slots = self.slots_for_job(jid)
+                    if not cur_slots:
+                        reclaimed_any = True
+                        continue
+                    targets.append((jid, cur_slots))
+            if found_on_u:
+                reclaimed_uuids.add(u)
+            else:
+                # Previously observed reclaimable service on `u` already exited/released before helper ran -> retry acquire!
+                reclaimed_any = True
+        if not targets:
+            return reclaimed_any
+        for jid, entries in targets:
+            if not entries:
+                reclaimed_any = True
+                continue
+            own = entries[0].get("owner") or {}
+            pid = own.get("pid")
+            pgid = own.get("pgid")
+            pstart = own.get("pid_start")
+            alive = False
+            if isinstance(pid, int) and pstart:
+                try:
+                    alive = (self._pid_start(pid) == str(pstart))
+                except Exception:
+                    alive = False
+            if alive:
+                try:
+                    if isinstance(pgid, int) and pgid > 0:
+                        self._signal_pg(pgid, signal.SIGTERM)
+                    else:
+                        os.kill(pid, signal.SIGTERM)
+                except OSError:
+                    pass
+                deadline = self._monotonic() + max(0.2, float(wait_s))
+                while self._monotonic() < deadline:
+                    if not self.slots_for_job(jid):
+                        reclaimed_any = True
+                        break
+                    try:
+                        if self._pid_start(pid) != str(pstart):
+                            break
+                    except Exception:
+                        break
+                    self._sleep(0.05)
+            rem = self.slots_for_job(jid)
+            if not rem:
+                reclaimed_any = True
+            elif self.release_job_slots(jid, rem, terminate=False, never_started=False):
+                reclaimed_any = True
+        return reclaimed_any
+
     def acquire(
         self, job_id: str, need_mib: int, *, max_slots: int = 3, min_free_mib: int = 8192,
         exclusive: bool = False, expected_uuid: str | None = None, exclude_uuids: Any = None,
@@ -257,25 +325,39 @@ class GpuAllocator:
                     raise ResourceDenied(f"job {job_id} already owns a GPU slot", details={"rule": "duplicate_gpu_slot"})
                 picked: list[tuple[dict[str, Any], int, bool, int]] = []
                 picked_uuids: set[str] = set()
+                reclaimable_uuids: list[str] = []
                 last_err: ResourceDenied | None = None
+                is_service_req = bool((owner_meta or {}).get("kind") == "service_lease")
                 for dev in candidates:
                     uuid = dev["uuid"]
                     if uuid in picked_uuids or (expected_uuid is None and uuid in excl_set):
                         continue
                     holders = self.list_slots(uuid)
+                    has_reclaimable = (not is_service_req) and any(
+                        h["owner"].get("kind") == "service_lease" and h["owner"].get("reclaimable") is True and h["job_id"] != job_id
+                        for h in holders
+                    )
                     used_slots = {h["slot"] for h in holders}
                     is_excl = bool(exclusive) or (count > 1) or (need_mib > int(dev["memory_total_mib"]) // 2)
                     if holders and (is_excl or any(h["owner"].get("exclusive") for h in holders)):
+                        if has_reclaimable:
+                            reclaimable_uuids.append(uuid)
                         last_err = ResourceDenied(f"GPU {uuid} exclusive conflict", details={"rule": "gpu_exclusive_conflict"})
                         continue
                     if len(holders) >= max_slots:
+                        if has_reclaimable:
+                            reclaimable_uuids.append(uuid)
                         last_err = ResourceDenied(f"GPU {uuid} full ({len(holders)}/{max_slots})", details={"rule": "gpu_slots_full"})
                         continue
                     if sum(h["mib"] for h in holders) + need_mib + min_free_mib > int(dev["memory_total_mib"]):
+                        if has_reclaimable:
+                            reclaimable_uuids.append(uuid)
                         last_err = ResourceDenied(f"GPU {uuid} declared VRAM exceeds total", details={"rule": "gpu_declared_vram_exceeded"})
                         continue
                     eff_free = int(dev["memory_free_mib"]) - sum(h["mib"] for h in holders if h["state"] == "RESERVED")
                     if need_mib + min_free_mib > eff_free:
+                        if has_reclaimable:
+                            reclaimable_uuids.append(uuid)
                         last_err = ResourceDenied(f"GPU {uuid} free {eff_free} MiB insufficient", details={"rule": "gpu_free_vram_insufficient"})
                         continue
                     slot = next(s for s in range(max_slots) if s not in used_slots)
@@ -307,12 +389,21 @@ class GpuAllocator:
                         f"requested {count} GPUs but node only has {len(devices)}",
                         details={"rule": "gpu_count_exceeds_node", "needed_gpus": count, "node_gpus": len(devices)},
                     )
-                if last_err is not None:
-                    raise last_err
-                raise ResourceDenied(
-                    f"need {count} eligible GPUs, only {len(picked)} available",
-                    details={"rule": "gpu_slots_full", "needed_gpus": count, "available_gpus": len(picked)},
-                )
+                if not reclaimable_uuids:
+                    if last_err is not None:
+                        raise last_err
+                    raise ResourceDenied(
+                        f"need {count} eligible GPUs, only {len(picked)} available",
+                        details={"rule": "gpu_slots_full", "needed_gpus": count, "available_gpus": len(picked)},
+                    )
+            if self._reclaim_service_slots(reclaimable_uuids, exclude_job_id=job_id, max_gpus=max(1, count - len(picked))):
+                continue
+            if last_err is not None:
+                raise last_err
+            raise ResourceDenied(
+                f"need {count} eligible GPUs, only {len(picked)} available",
+                details={"rule": "gpu_slots_full", "needed_gpus": count, "available_gpus": len(picked)},
+            )
         raise ResourceDenied("GPU probe remained stale across retries", details={"rule": "gpu_probe_stale"})
 
     def verify_slot_limits(
@@ -600,6 +691,17 @@ class GpuAllocator:
             by_job.setdefault(entry["job_id"], []).append(entry)
         for job_id, entries in by_job.items():
             owner = entries[0]["owner"]
+            # Reclaimable hot-weights service leases: verify live PID + start ticks, else release safely!
+            if owner.get("kind") == "service_lease":
+                s_pid, s_ticks = owner.get("pid"), owner.get("pid_start")
+                if isinstance(s_pid, int) and s_ticks and self._pid_start(s_pid) == str(s_ticks):
+                    active.append(job_id)
+                    continue
+                if self.release_job_slots(job_id, entries, terminate=False, never_started=False):
+                    released.append(job_id)
+                else:
+                    held_unknown.append(job_id)
+                continue
             # Seat leases (heterogeneous child branches): verify real child or creator liveness; release crashed RESERVED!
             if owner.get("kind") == "seat_lease":
                 r_pid, r_ticks = owner.get("runner_pid"), owner.get("runner_started")

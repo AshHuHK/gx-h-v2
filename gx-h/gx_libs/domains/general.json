@@ -1,5 +1,8 @@
 {
   "domain": "general",
+  "search_aliases": {
+    "文献": "literature arxiv pubmed"
+  },
   "paths": [
     "gx_libs/lib"
   ],

@@ -27,8 +27,13 @@ import tempfile
 import time
 from typing import Any
 
-from _batch_utils import derive_item_seed, item_out_dir, parse_batch_manifest, write_batch_outputs
-from _item_cache import code_fingerprint, compute_item_key, lookup_items, merge_origins, store_items
+_LIB_DIR = str(Path(__file__).resolve().parents[2] / "lib")
+if _LIB_DIR not in sys.path:
+    sys.path.insert(0, _LIB_DIR)
+
+from gx_batch import derive_item_seed, item_out_dir, parse_batch_manifest, write_batch_outputs
+import gx_item_cache
+from gx_item_cache import code_fingerprint, compute_item_key, lookup_items, merge_origins, store_items
 
 GX_METHOD_SPEC = {
     "id": "bio-physics-energy@1",
@@ -50,6 +55,7 @@ GX_METHOD_SPEC = {
         "scorefxn": "ref2015",
         "premin_wt": True,
         "pack_separated": False,
+        "keep_relaxed_pdb": False,
         "partner_chains": "A_B",
         "variant_list": "",
         "ligand_smiles": "",
@@ -232,6 +238,11 @@ def _pyrosetta_init_for_family(sfxn_family: str, use_cart: bool) -> str:
     return sfxn_name
 
 
+def _norm_pose_seed(raw: Any) -> int:
+    val = int(raw) if raw is not None else 42
+    return val if val != 0 else 1
+
+
 def _premin_wt_worker(task: dict[str, Any]) -> dict[str, Any]:
     """Isolated child-process Cα-restrained WT pre-minimization (parent never imports PyRosetta before fork!)."""
     try:
@@ -251,7 +262,7 @@ def _premin_wt_worker(task: dict[str, Any]) -> dict[str, Any]:
 
         sfxn_family = str(task.get("scorefxn") or "ref2015")
         use_cart = bool(task.get("cartesian"))
-        pose_seed = int(task.get("pose_seed") or 42) or 1
+        pose_seed = _norm_pose_seed(task.get("pose_seed"))
         sfxn_name = _pyrosetta_init_for_family(sfxn_family, use_cart)
         pyrosetta.rosetta.basic.random.init_random_generators(pose_seed, "mt19937")
         sfxn = pyrosetta.create_score_function(sfxn_name)
@@ -599,7 +610,7 @@ def _run_pyrosetta_multi_structure_batch(
         raise ValueError(f"pyrosetta_interface requires partner_chains in 'G1_G2' format (e.g. 'A_B' or 'E_I'), got {args.partner_chains!r}")
     work_dir = Path(tempfile.mkdtemp(prefix="gx_pe_multi_", dir="/tmp"))
     try:
-        code_sha = code_fingerprint([Path(__file__), Path(__file__).with_name("_item_cache.py")])
+        code_sha = code_fingerprint([Path(__file__), Path(gx_item_cache.__file__)])
         origin_lists: list[list[dict[str, Any]]] = []
         pending_ic_store: dict[str, dict[str, Any]] = {}
         item_states: list[dict[str, Any]] = []
@@ -648,51 +659,54 @@ def _run_pyrosetta_multi_structure_batch(
         eff_workers = 1
         premin_cache_hits = 0
 
+        keep_relaxed = bool(getattr(args, "keep_relaxed_pdb", False))
         valid_states = [s for s in item_states if s["status"] == "PENDING"]
+        premin_by_item_rep: dict[tuple[int, int], Path] = {}
         if want_premin and valid_states:
+            # Independent per-(item, replicate) premin seeds so n_reps >= 2 runs genuinely independent relaxation!
+            pm_pairs = [(s, r_i, _norm_pose_seed(int(args.seed) + 1009 * r_i)) for s in valid_states for r_i in range(n_reps)]
             pm_keys = [
                 compute_item_key("bio-physics-energy@1", {
                     "kind": "premin_wt", "prep_ver": 1, "code_sha": code_sha,
                     "pdb_sha256": s["raw_pdb_sha"], "scorefxn": scorefxn,
-                    "cartesian": False, "pose_seed": int(args.seed),
+                    "cartesian": False, "pose_seed": p_seed,
                 })
-                for s in valid_states
+                for s, _r_i, p_seed in pm_pairs
             ]
             pm_hits, pm_origins = lookup_items("bio-physics-energy@1", pm_keys)
             if pm_origins:
                 origin_lists.append(pm_origins)
-            miss_states: list[tuple[dict[str, Any], str]] = []
-            for s, pk in zip(valid_states, pm_keys):
+            miss_pairs: list[tuple[dict[str, Any], int, int, str]] = []
+            for (s, r_i, p_seed), pk in zip(pm_pairs, pm_keys):
                 if pk in pm_hits and isinstance(pm_hits[pk].get("pdb_gz_b64"), str):
                     pm_text = gzip.decompress(base64.b64decode(pm_hits[pk]["pdb_gz_b64"].encode("ascii"))).decode("utf-8")
-                    pm_p = work_dir / f"premin_{s['index']:06d}.pdb"
+                    pm_p = work_dir / f"premin_{s['index']:06d}_rep{r_i}.pdb"
                     pm_p.write_text(pm_text, encoding="utf-8")
-                    s["pdb_path"] = pm_p
+                    premin_by_item_rep[(int(s["index"]), r_i)] = pm_p
                     premin_cache_hits += 1
                 else:
-                    miss_states.append((s, pk))
-            if miss_states:
+                    miss_pairs.append((s, r_i, p_seed, pk))
+            if miss_pairs:
                 uniq_pm_keys: list[str] = []
                 uniq_pm_tasks: list[dict[str, Any]] = []
                 seen_pk: set[str] = set()
-                for s, pk in miss_states:
+                for s, _r_i, p_seed, pk in miss_pairs:
                     if pk not in seen_pk:
                         seen_pk.add(pk)
                         uniq_pm_keys.append(pk)
-                        uniq_pm_tasks.append({"pdb_path": str(s["pdb_path"]), "scorefxn": scorefxn, "cartesian": False, "pose_seed": int(args.seed)})
+                        uniq_pm_tasks.append({"pdb_path": str(s["pdb_path"]), "scorefxn": scorefxn, "cartesian": False, "pose_seed": p_seed})
                 pm_w = max(1, min(req_w if req_w > 0 else auto_w, auto_w, len(uniq_pm_tasks)))
                 eff_workers = max(eff_workers, pm_w)
-                # Always run PyRosetta premin in forked worker(s) so parent NEVER initializes PyRosetta before later fork!
                 with ProcessPoolExecutor(max_workers=pm_w, mp_context=multiprocessing.get_context("fork")) as ex:
                     pm_res_list = list(ex.map(_premin_wt_worker, uniq_pm_tasks))
                 pm_by_key = dict(zip(uniq_pm_keys, pm_res_list))
-                for s, pk in miss_states:
+                for s, r_i, _p_seed, pk in miss_pairs:
                     res = pm_by_key[pk]
                     if res.get("status") == "SUCCEEDED" and res.get("pdb_text"):
                         pm_text = str(res["pdb_text"])
-                        pm_p = work_dir / f"premin_{s['index']:06d}.pdb"
+                        pm_p = work_dir / f"premin_{s['index']:06d}_rep{r_i}.pdb"
                         pm_p.write_text(pm_text, encoding="utf-8")
-                        s["pdb_path"] = pm_p
+                        premin_by_item_rep[(int(s["index"]), r_i)] = pm_p
                         pending_ic_store[pk] = {
                             "pdb_gz_b64": base64.b64encode(gzip.compress(pm_text.encode("utf-8"), mtime=0)).decode("ascii"),
                         }
@@ -705,14 +719,16 @@ def _run_pyrosetta_multi_structure_batch(
         for s in item_states:
             if s["status"] != "PENDING":
                 continue
-            s["eff_pdb_sha"] = hashlib.sha256(s["pdb_path"].read_bytes()).hexdigest()
             for rep_i in range(n_reps):
+                rep_pdb = premin_by_item_rep.get((int(s["index"]), rep_i), s["pdb_path"])
+                rep_pdb_sha = hashlib.sha256(rep_pdb.read_bytes()).hexdigest()
+                rep_pose_seed = _norm_pose_seed(int(args.seed) + 1009 * rep_i) if want_premin else _norm_pose_seed(int(args.seed))
                 t_u = {
-                    "pdb_path": str(s["pdb_path"]), "partner_chains": args.partner_chains,
+                    "pdb_path": str(rep_pdb), "partner_chains": args.partner_chains,
                     "scorefxn": scorefxn, "pack_separated": want_pack_sep,
                     "repack_radius": float(args.repack_radius),
                     "replicates": 1, "rep_idx": rep_i,
-                    "seed": int(args.seed), "pose_seed": int(args.seed),
+                    "seed": int(args.seed), "pose_seed": rep_pose_seed,
                     "variant_id": s["item_id"], "seed_key": "__GX_CANON_WT_BASE__",
                     "pts": [], "ref_repack_pts": [], "cartesian": False,
                     "_item_idx": s["index"],
@@ -720,9 +736,9 @@ def _run_pyrosetta_multi_structure_batch(
                 k_u = compute_item_key("bio-physics-energy@1", {
                     "kind": "rep_eval", "code_sha": code_sha, "protocol": args.protocol,
                     "scorefxn": scorefxn, "premin_wt": want_premin, "pack_separated": want_pack_sep,
-                    "pdb_sha256": s["eff_pdb_sha"], "partner_chains": args.partner_chains,
+                    "pdb_sha256": rep_pdb_sha, "partner_chains": args.partner_chains,
                     "repack_radius": float(args.repack_radius), "rep_idx": rep_i,
-                    "seed": int(args.seed), "pose_seed": int(args.seed),
+                    "seed": int(args.seed), "pose_seed": rep_pose_seed,
                     "seed_key": "__GX_CANON_WT_BASE__", "cartesian": False,
                     "is_matched_wt": False, "pts": [], "ref_repack_pts": [],
                 })
@@ -791,6 +807,17 @@ def _run_pyrosetta_multi_structure_batch(
                                 row_r[f"{nk}_sd"] = round(_sample_sd(vals), 4)
             rows.append(row_r)
             idir = item_out_dir(args.out, idx_b)
+            if keep_relaxed and row_r["status"] == "SUCCEEDED":
+                rel_pdbs: list[dict[str, Any]] = []
+                for rep_i in range(n_reps):
+                    src_rp = premin_by_item_rep.get((idx_b, rep_i))
+                    if src_rp is not None and src_rp.is_file():
+                        dst_rp = idir / f"relaxed_rep{rep_i}.pdb"
+                        _shutil.copy2(src_rp, dst_rp)
+                        r_dg = (reps_by_idx.get(idx_b, {}).get(rep_i) or {}).get("dg_separated")
+                        rel_pdbs.append({"rep_idx": rep_i, "pdb": dst_rp.name, **({"dg_separated": round(float(r_dg), 4)} if isinstance(r_dg, (int, float)) else {})})
+                if rel_pdbs:
+                    row_r["relaxed_pdbs"] = rel_pdbs
             (idir / "energy.json").write_text(json.dumps(row_r, indent=2) + "\n", encoding="utf-8")
             rec_b: dict[str, Any] = {
                 "item_id": iid, "index": idx_b, "status": row_r["status"],
@@ -824,6 +851,18 @@ def _run_pyrosetta_multi_structure_batch(
         succ_rows = [r for r in rows if r.get("status") == "SUCCEEDED" and isinstance(r.get("dg_separated"), (int, float))]
         best_row = min(succ_rows, key=lambda r: float(r["dg_separated"])) if succ_rows else None
         units_note = f"PyRosetta {scorefxn} scores are in Rosetta Energy Units (REU), not calibrated experimental kcal/mol."
+        phys_warnings: list[str] = []
+        up_metrics_by_id = {str(it.get("item_id")): (it.get("metrics") or {}) for it in batch_items if isinstance(it, dict)}
+        for r in succ_rows:
+            vid = str(r.get("variant_id") or "")
+            upm = up_metrics_by_id.get(vid) or {}
+            rmsd_v = upm.get("sc_rmsd_A")
+            dg_v = r.get("dg_separated")
+            if isinstance(rmsd_v, (int, float)) and isinstance(dg_v, (int, float)) and float(rmsd_v) > 2.5 and float(dg_v) < -25.0:
+                phys_warnings.append(f"{vid}: strong dG_separated={dg_v:.2f} REU despite high upstream sc_rmsd_A={rmsd_v:.2f} A")
+            sd_v = r.get("dg_separated_sd")
+            if isinstance(sd_v, (int, float)) and float(sd_v) > 2.0:
+                phys_warnings.append(f"{vid}: high replicate spread dg_separated_sd={sd_v:.2f} REU")
         return write_batch_outputs(
             args.out, method="bio-physics-energy@1", protocol="pyrosetta_interface_multi_structure",
             warm_state="warm_verified", records=brecs,
@@ -831,12 +870,15 @@ def _run_pyrosetta_multi_structure_batch(
                 "partner_chains": args.partner_chains,
                 "scorefxn": scorefxn,
                 "premin_wt": want_premin,
+                "replication_mode": "independent_premin_and_iam" if want_premin else "iam_only",
                 "premin_cache_hits": premin_cache_hits,
                 "pack_separated": want_pack_sep,
+                "keep_relaxed_pdb": keep_relaxed,
                 "binding_mode": "repacked_separated" if want_pack_sep else "rigid_frozen_interface",
                 "workers_used": eff_workers,
                 "energies_csv_columns": cols,
                 "units_note": units_note,
+                **({"warnings": phys_warnings[:6]} if phys_warnings else {}),
                 "item_cache_hits": item_cache_hits,
                 **({"item_cache_origins": item_cache_origins} if item_cache_origins else {}),
                 "gx_metrics": {
@@ -947,12 +989,14 @@ def _run_pyrosetta_single_structure(
         pdb_in = src_pdb
 
     try:
-        code_sha = code_fingerprint([Path(__file__), Path(__file__).with_name("_item_cache.py")])
+        code_sha = code_fingerprint([Path(__file__), Path(gx_item_cache.__file__)])
         raw_pdb_sha = hashlib.sha256(pdb_in.read_bytes()).hexdigest()
         origin_lists: list[list[dict[str, Any]]] = []
         pending_ic_store: dict[str, dict[str, Any]] = {}
         premin_used = False
         premin_cache_hit = False
+        keep_relaxed = bool(getattr(args, "keep_relaxed_pdb", False))
+        single_pose_seed = _norm_pose_seed(int(args.seed))
 
         if want_premin:
             pm_key = compute_item_key("bio-physics-energy@1", {
@@ -962,7 +1006,7 @@ def _run_pyrosetta_single_structure(
                 "pdb_sha256": raw_pdb_sha,
                 "scorefxn": scorefxn,
                 "cartesian": use_cart,
-                "pose_seed": int(args.seed),
+                "pose_seed": single_pose_seed,
             })
             pm_hits, pm_origins = lookup_items("bio-physics-energy@1", [pm_key])
             if pm_key in pm_hits and isinstance(pm_hits[pm_key].get("pdb_gz_b64"), str):
@@ -972,7 +1016,7 @@ def _run_pyrosetta_single_structure(
                     origin_lists.append(pm_origins)
             else:
                 # Run premin_wt inside isolated forked child so parent NEVER initializes PyRosetta!
-                pm_task = {"pdb_path": str(pdb_in), "scorefxn": scorefxn, "cartesian": use_cart, "pose_seed": int(args.seed)}
+                pm_task = {"pdb_path": str(pdb_in), "scorefxn": scorefxn, "cartesian": use_cart, "pose_seed": single_pose_seed}
                 with ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("fork")) as pm_ex:
                     pm_res = pm_ex.submit(_premin_wt_worker, pm_task).result()
                 if pm_res.get("status") != "SUCCEEDED" or not pm_res.get("pdb_text"):
@@ -987,6 +1031,8 @@ def _run_pyrosetta_single_structure(
             tmp_premin = Path(tf_pm.name)
             pdb_in = tmp_premin
             premin_used = True
+            if keep_relaxed:
+                (args.out / "relaxed_wt.pdb").write_text(pm_text, encoding="utf-8")
 
         eff_pdb_sha = hashlib.sha256(pdb_in.read_bytes()).hexdigest()
 
@@ -1232,6 +1278,15 @@ def _run_pyrosetta_single_structure(
         if (args.protocol == "pyrosetta_cart" and float(args.repack_radius) < 7.5)
         else None
     )
+    single_warnings: list[str] = []
+    if tight_shell_warning:
+        single_warnings.append(str(tight_shell_warning))
+    for r_w in rows:
+        if r_w.get("status") != "SUCCEEDED":
+            continue
+        sd_v = r_w.get("ddg_bind_sd") if r_w.get("ddg_bind_sd") is not None else r_w.get("ddg_bind_frozen_sd")
+        if isinstance(sd_v, (int, float)) and float(sd_v) > 2.0:
+            single_warnings.append(f"{r_w['variant_id']}: high replicate spread ddg_sd={float(sd_v):.2f} REU")
     if batch_items is not None:
         by_vid = {str(r["variant_id"]): r for r in rows}
         brecs: list[dict[str, Any]] = []
@@ -1274,12 +1329,16 @@ def _run_pyrosetta_single_structure(
                 "scorefxn": scorefxn,
                 "premin_wt": premin_used,
                 "premin_cache_hit": premin_cache_hit,
+                "replication_mode": "shared_premin_crn" if premin_used else "iam_crn",
+                "keep_relaxed_pdb": keep_relaxed,
+                **({"relaxed_wt_pdb": "relaxed_wt.pdb"} if (keep_relaxed and premin_used) else {}),
                 "pack_separated": want_pack_sep,
                 "binding_mode": "repacked_separated" if want_pack_sep else "rigid_frozen_interface",
                 "workers_used": eff_workers,
                 "energies_csv_columns": cols,
                 "units_note": units_note,
                 **({"tight_shell_warning": tight_shell_warning} if tight_shell_warning else {}),
+                **({"warnings": single_warnings[:6]} if single_warnings else {}),
                 "wt_metrics": {k: round(v, 4) if isinstance(v, float) else v for k, v in wt_row.items()},
                 "item_cache_hits": item_cache_hits,
                 **({"item_cache_origins": item_cache_origins} if item_cache_origins else {}),
@@ -1300,6 +1359,9 @@ def _run_pyrosetta_single_structure(
         "scorefxn": scorefxn,
         "premin_wt": premin_used,
         "premin_cache_hit": premin_cache_hit,
+        "replication_mode": "shared_premin_crn" if premin_used else "iam_crn",
+        "keep_relaxed_pdb": keep_relaxed,
+        **({"relaxed_wt_pdb": "relaxed_wt.pdb"} if (keep_relaxed and premin_used) else {}),
         "pack_separated": want_pack_sep,
         "binding_mode": "repacked_separated" if want_pack_sep else "rigid_frozen_interface",
         "workers_used": eff_workers,
@@ -1310,6 +1372,7 @@ def _run_pyrosetta_single_structure(
         "energies_csv_columns": cols,
         "units_note": units_note,
         **({"tight_shell_warning": tight_shell_warning} if tight_shell_warning else {}),
+        **({"warnings": single_warnings[:6]} if single_warnings else {}),
         "wt_metrics": {k: round(v, 4) if isinstance(v, float) else v for k, v in wt_row.items()},
         "item_cache_hits": item_cache_hits,
         **({"item_cache_origins": item_cache_origins} if item_cache_origins else {}),
@@ -1518,6 +1581,7 @@ def main() -> None:
     ap.add_argument("--scorefxn", default="ref2015", choices=("ref2015", "beta_nov16"))
     ap.add_argument("--premin-wt", default=True, type=_parse_bool_arg)
     ap.add_argument("--pack-separated", default=False, type=_parse_bool_arg)
+    ap.add_argument("--keep-relaxed-pdb", default=False, type=_parse_bool_arg)
     ap.add_argument("--partner-chains", default="A_B")
     ap.add_argument("--variant-list", default="")
     ap.add_argument("--ligand-smiles", default="")

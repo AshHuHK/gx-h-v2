@@ -25,6 +25,7 @@ from gx_libs.services.station_cache import (
     attach_item_cache_origins as _attach_item_cache_origins_impl,
     check_reuse_idempotency as _check_reuse_idempotency_impl,
     global_cache_dir as _global_cache_dir_impl,
+    has_untrusted_reuse_inputs as _has_untrusted_reuse_inputs,
     matches_cached_admission as _matches_cached_admission_impl,
     norm_launch_env as _norm_launch_env,
     publish_job_cache_from_db as _publish_job_cache_from_db_impl,
@@ -83,7 +84,7 @@ RESIDENT_TOOLS: tuple[dict[str, Any], ...] = (
     {
         "type": "function",
         "name": "gx_exec",
-        "description": "Run local shell/Python in work_dir (auto-seals new work/out/*; supports gpus, bg, wait:<job_id>, cancel:<job_id>, apply:<cp_id>).",
+        "description": "Run shell/Python in work_dir (auto-seals work/out/*; supports gpus, bg, wait:<id>, cancel:<id>, apply:<cp>).",
         "inputSchema": _obj(
             {
                 "command": {"type": "string"},
@@ -99,19 +100,19 @@ RESIDENT_TOOLS: tuple[dict[str, Any], ...] = (
     {
         "type": "function",
         "name": "gx_fetch",
-        "description": "Download a URL through Clash proxy into immutable CAS and return its artifact ref.",
+        "description": "Fetch URL via Clash into CAS and return ref.",
         "inputSchema": _obj({"url": {"type": "string"}, "output": {"type": "string"}}, ["url"]),
     },
     {
         "type": "function",
         "name": "gx_find",
-        "description": "Inspect method cards (ref=<method_id>), artifacts, jobs, branches, board, memory, skills, databases, or PDF pages (query='render=page:N').",
+        "description": "Search/inspect methods (ref=<id>), artifacts, jobs, branches, board, memory, skills, dbs, or PDF (render=page:N).",
         "inputSchema": _obj({"query": {"type": "string"}, "kind": {"type": "string"}, "ref": {"type": "string"}}),
     },
     {
         "type": "function",
         "name": "gx_run",
-        "description": "Run a managed method or .py script (accepts local file paths or refs in inputs; outputs materialize to results/<job_id>/). Use method='wait' (params.job_ids/seat_ids, mode='any'|'all') or method='cancel' (params.job_id).",
+        "description": "Run method or .py script (paths/refs in inputs; outputs->results/<job_id>/). Also method='wait'(params.job_ids/seat_ids,mode='any'|'all')|'cancel'(params.job_id).",
         "inputSchema": _obj(
             {
                 "method": {"type": "string"},
@@ -127,7 +128,7 @@ RESIDENT_TOOLS: tuple[dict[str, Any], ...] = (
     {
         "type": "function",
         "name": "gx_delegate",
-        "description": "Delegate to a subagent or offline blind=True reviewer (optional model, effort, gpus, background, base='.' CoW branch, session='resume'|'fork:<seat>').",
+        "description": "Spawn subagent or blind=True reviewer (model, effort, gpus, background, base, session).",
         "inputSchema": _obj(
             {
                 "question": {"type": "string"},
@@ -148,7 +149,7 @@ RESIDENT_TOOLS: tuple[dict[str, Any], ...] = (
     {
         "type": "function",
         "name": "gx_send",
-        "description": "Send message to seat/board, note hypothesis/observation, or retract stale evidence (retract_ref, retract_reason).",
+        "description": "Message seat/board, record hypothesis/observation, or retract stale ref.",
         "inputSchema": _obj(
             {
                 "to": {"type": "string"},
@@ -167,7 +168,7 @@ RESIDENT_TOOLS: tuple[dict[str, Any], ...] = (
     {
         "type": "function",
         "name": "gx_publish",
-        "description": "Seal a formal milestone/final report with R15 provenance checks (verdict, refs, claims, retractions).",
+        "description": "Seal formal report with R15 provenance (verdict, refs, claims, retractions).",
         "inputSchema": _obj(
             {
                 "report": {"type": "string"},
@@ -665,6 +666,11 @@ class ResearchSession:
             if isinstance(sub := doc.get(pk), Mapping):
                 _collect(sub, "" if pk == "gx_metrics" else f"{pk}.")
         _collect(doc)
+        raw_warn = doc.get("warnings")
+        if isinstance(raw_warn, Sequence) and not isinstance(raw_warn, (str, bytes)):
+            w_list = [str(x).strip()[:160] for x in raw_warn if str(x).strip()][:3]
+            if w_list:
+                out["warnings"] = w_list
         return out
 
     def _shell_ctx(self) -> ShellExecContext:
@@ -1652,17 +1658,14 @@ class ResearchSession:
             return out
 
         # 3. Unified MethodSpec resolution: ANY `.py` script in `work/` OR ANY installed/promoted method!
+        from gx_libs.services.station_discovery import resolve_reuse_policy
         raw_reuse = ops_dict.pop("reuse", None)
-        if raw_reuse is None:
-            want_reuse = os.environ.get("GX_AUTO_REUSE") == "1"
-        elif isinstance(raw_reuse, bool):
-            want_reuse = raw_reuse
-        elif isinstance(raw_reuse, str) and raw_reuse.strip().lower() == "auto":
-            want_reuse = True
-        else:
-            raise SchemaInvalid(f"ops.reuse must be a boolean or 'auto', got {raw_reuse!r}")
-        if is_heldout:
-            want_reuse = False
+        try:
+            rpol = resolve_reuse_policy(ops_reuse=raw_reuse, is_heldout=is_heldout)
+        except ValueError as exc:
+            raise SchemaInvalid(str(exc)) from exc
+        want_reuse = bool(rpol["job_cache"])
+        want_item_cache = bool(rpol["item_cache"])
 
         res_pnames = [k for k in p_dict if not (has_heldout_seeds and k in ("heldout_seeds", "search_seeds"))]
         spec = self.catalog.resolve_method(method, work_dir=self.work_dir, input_roles=[str(e["role"]) for e in in_list], param_names=res_pnames, allow_station=not is_heldout)
@@ -1727,13 +1730,11 @@ class ResearchSession:
             _, cached_replay = self._check_reuse_idempotency(call, in_list, call_op)
             if cached_replay is not None:
                 return cached_replay
-        # Opt-in cross-run & cross-project compute reuse (strictly skipped on exploratory/mutable dataset manifests!)
+        # Opt-in cross-run & cross-project compute reuse (strictly skipped on exploratory/mutable manifests or unsealed external batch paths!)
         from .catalog import validate_dataset_manifest
-        has_untrusted_manifest = any(
-            self.artifacts.describe(str(e["ref"]), run_id=self.run_id).object_type == "gx.dataset_manifest/1"
-            and not validate_dataset_manifest(self.artifacts.read_bytes(str(e["ref"]), run_id=self.run_id))["trusted_reusable"]
-            for e in in_list if e.get("ref")
-        )
+        has_untrusted_manifest = _has_untrusted_reuse_inputs(self.artifacts, self.run_id, in_list, validate_dataset_manifest)
+        if has_untrusted_manifest:
+            extra_exec["reusable"] = False
         if want_reuse and spec.reusable is True and not has_untrusted_manifest:
             if (reused_res := self._try_reuse(spec=spec, call=call, in_list=in_list, call_op=call_op)) is not None:
                 return reused_res
@@ -1750,15 +1751,16 @@ class ResearchSession:
             call.launch_env.update({
                 "GX_STATION_HOME": str(Path(st_home).expanduser().resolve()),
                 "GX_AUTO_REUSE": "1" if (want_reuse and not has_untrusted_manifest) else "0",
+                "GX_JOB_CACHE": "1" if (want_reuse and not has_untrusted_manifest) else "0",
+                "GX_ITEM_CACHE": "1" if (want_item_cache and not has_untrusted_manifest) else "0",
                 "GX_SOURCE_DB": str(self.store.path.resolve()),
                 "GX_SOURCE_RUN": self.run_id,
                 **({"GX_GPU_LOCK_DB": gpu_db_env} if gpu_db_env else {}),
                 **({"GX_HOT_WEIGHTS": str(os.environ["GX_HOT_WEIGHTS"])} if os.environ.get("GX_HOT_WEIGHTS") else {}),
                 **({"GX_HOT_WEIGHTS_SOCKET": str(hw_info["socket"])} if (hw_info and hw_info.get("socket")) else {}),
                 **({"GX_HOT_WEIGHTS_GPU_UUID": str(hw_info["gpu_uuid"])} if (hw_info and hw_info.get("gpu_uuid")) else {}),
-                **({"GX_ITEM_CACHE": "0"} if (is_heldout or os.environ.get("GX_ITEM_CACHE") == "0") else ({"GX_ITEM_CACHE": str(os.environ["GX_ITEM_CACHE"])} if os.environ.get("GX_ITEM_CACHE") else {})),
             })
-        elif is_heldout or os.environ.get("GX_ITEM_CACHE") == "0":
+        elif is_heldout or not want_item_cache:
             call.launch_env["GX_ITEM_CACHE"] = "0"
         if prior_job_row is not None and prior_job_row["admission_ref"]:
             try:
@@ -1773,7 +1775,7 @@ class ResearchSession:
             except Exception:
                 pass
 
-        job, queued_rule = self._submit_and_launch_job(call, reusable=bool(spec.reusable is True and not is_heldout), extra_exec=extra_exec or None)
+        job, queued_rule = self._submit_and_launch_job(call, reusable=bool(spec.reusable is True and not is_heldout and not has_untrusted_manifest), extra_exec=extra_exec or None)
         term_set = {"SUCCEEDED", "FAILED", "CANCELLED"}
         cur_status = "QUEUED" if queued_rule else job["status"]
         out: dict[str, Any] = {

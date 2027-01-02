@@ -6,13 +6,15 @@ Single-process Boltz-2 adapter:
   - Loads `boltz2_conf.ckpt` ONCE per batch (and `boltz2_aff.ckpt` ONCE if affinity items exist).
   - Overrides Boltz 2.2.1 `PredictionDataset.__getitem__` to eliminate upstream silent fallback to `self.__getitem__(0)`
     (no silent sample substitution on malformed inputs!).
-  - Derives order-invariant deterministic per-item seeds (`gx.item_seed/1`) and isolates per-item failures into
+  - Derives order-invariant deterministic per-item seeds (`gx.item_seed/2`) and isolates per-item failures into
     `results.jsonl` + `summary.json` (`status = SUCCEEDED | PARTIAL | FAILED`) + `items/000000/...`.
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
 from dataclasses import asdict
+import hashlib
 import json
 import math
 import os
@@ -21,11 +23,17 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
+import traceback
 from typing import Any
 
-from _batch_utils import derive_item_seed, item_out_dir, parse_batch_manifest, write_batch_outputs, write_batch_tar
+_LIB_DIR = str(Path(__file__).resolve().parents[2] / "lib")
+if _LIB_DIR not in sys.path:
+    sys.path.insert(0, _LIB_DIR)
+
+from gx_batch import derive_item_seed, extract_files_tar, item_out_dir, parse_batch_manifest, write_batch_outputs, write_batch_tar
 
 GX_METHOD_SPEC = {
     "id": "bio-fold@1",
@@ -52,6 +60,7 @@ GX_METHOD_SPEC = {
         "samples": 1,
         "recycling_steps": 3,
         "sampling_steps": 50,
+        "max_msa_seqs": 0,
     },
     "resources": {
         "gpu": {"count": 1, "memory_mib": 24576, "scope": "structure_folding"},
@@ -350,6 +359,65 @@ def _validate_item_inputs(chains: list[dict[str, Any]], ligands: list[dict[str, 
                 raise ValueError(f"Ligand missing both smiles and ccd: {lig!r}")
 
 
+def _parse_a3m_records(src_a3m: Path) -> list[tuple[str, str]]:
+    """Parse `.a3m` stripping MMseqs2 NUL bytes and ColabFold `#...` comment lines cleanly."""
+    raw_lines = src_a3m.read_text(encoding="utf-8", errors="replace").splitlines()
+    records: list[tuple[str, str]] = []
+    cur_h: str | None = None
+    cur_seq: list[str] = []
+    for ln in raw_lines:
+        s = ln.replace("\x00", "").strip()
+        if not s or s.startswith("#"):
+            continue
+        if s.startswith(">"):
+            if cur_h is not None:
+                records.append((cur_h, "".join(cur_seq)))
+            cur_h, cur_seq = s, []
+        else:
+            cur_seq.append(s)
+    if cur_h is not None:
+        records.append((cur_h, "".join(cur_seq)))
+    return records
+
+
+def _a3m_query_seq(src_a3m: Path) -> str:
+    recs = _parse_a3m_records(src_a3m)
+    if not recs:
+        return ""
+    return re.sub(r"[a-z]", "", recs[0][1]).strip().upper()
+
+
+def _prepare_chain_a3m(
+    src_a3m: Path,
+    dst_a3m: Path,
+    *,
+    chain_id: str,
+    target_seq: str,
+    max_msa_seqs: int = 0,
+) -> tuple[Path, bool]:
+    """Copy/align a chain `.a3m` for a mutant query (strict length check; never silently corrupt mismatched lengths)."""
+    records = _parse_a3m_records(src_a3m)
+    if not records:
+        raise ValueError(f"Empty .a3m file for chain {chain_id!r}: {src_a3m}")
+    q_seq = re.sub(r"[a-z]", "", records[0][1]).strip().upper()
+    if "-" in q_seq:
+        raise ValueError(f"MSA query row 0 contains gap '-' for chain {chain_id!r}: {src_a3m.name}")
+    if len(q_seq) != len(target_seq):
+        raise ValueError(
+            f"MSA query length mismatch for chain {chain_id!r}: .a3m has {len(q_seq)} aa vs target {len(target_seq)} aa ({src_a3m.name})"
+        )
+    adapted = q_seq != target_seq
+    limit = int(max_msa_seqs) if int(max_msa_seqs or 0) > 0 else len(records)
+    raw_src = src_a3m.read_bytes()
+    has_dirty = (b"\x00" in raw_src) or any(ln.lstrip().startswith(b"#") for ln in raw_src.splitlines())
+    if not adapted and not has_dirty and limit >= len(records):
+        return src_a3m.resolve(), False
+    dst_a3m.parent.mkdir(parents=True, exist_ok=True)
+    out_recs = [(f">{chain_id}", target_seq), *records[1:limit]]
+    dst_a3m.write_text("".join(f"{h}\n{sq}\n" for h, sq in out_recs), encoding="utf-8")
+    return dst_a3m.resolve(), adapted
+
+
 def _write_boltz_yaml(
     yaml_p: Path,
     *,
@@ -357,19 +425,69 @@ def _write_boltz_yaml(
     ligands: list[dict[str, Any]],
     msa_path: Path | None,
     predict_affinity: bool,
-) -> None:
-    msa_map: dict[str, Path] = {}
-    if msa_path:
-        if msa_path.is_dir():
-            for mf in sorted(msa_path.glob("*.a3m")):
-                msa_map[mf.stem] = mf.resolve()
-        elif msa_path.is_file():
-            msa_map[chains[0]["id"]] = msa_path.resolve()
+    max_msa_seqs: int = 0,
+    msa_work_dir: Path | None = None,
+    templates: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    msa_by_id: dict[str, Path] = {}
+    msa_by_seq: dict[str, Path] = {}
+    all_a3ms: list[Path] = []
+    if msa_path is not None:
+        if not msa_path.exists():
+            raise FileNotFoundError(f"Explicitly provided MSA path does not exist: {msa_path}")
+        eff_msa = msa_path
+        if eff_msa.is_file() and (eff_msa.suffix.lower() == ".tar" or tarfile.is_tarfile(str(eff_msa))):
+            ext_root = (msa_work_dir or yaml_p.parent) / "_msa_tar"
+            eff_msa = extract_files_tar(eff_msa, ext_root)
+        if eff_msa.is_dir():
+            for mf in sorted(eff_msa.rglob("*.a3m")):
+                mf_r = mf.resolve()
+                all_a3ms.append(mf_r)
+                msa_by_id.setdefault(mf.stem, mf_r)
+                q_s = _a3m_query_seq(mf_r)
+                if q_s:
+                    msa_by_seq.setdefault(q_s, mf_r)
+        elif eff_msa.is_file():
+            mf_r = eff_msa.resolve()
+            all_a3ms.append(mf_r)
+            msa_by_id[chains[0]["id"]] = mf_r
+            q_s = _a3m_query_seq(mf_r)
+            if q_s:
+                msa_by_seq.setdefault(q_s, mf_r)
     lines = ["version: 1", "sequences:"]
+    adapted_chains: list[str] = []
+    bound_msas: dict[str, str] = {}
+    seq_to_prepared_msa: dict[str, Path] = {}
     for c_idx, ch in enumerate(chains):
-        lines.extend(["  - protein:", f"      id: {ch['id']}", f"      sequence: {ch['seq']}"])
-        m_hit = msa_map.get(ch["id"]) or (msa_path.resolve() if (msa_path and msa_path.is_file() and c_idx == 0) else None)
-        lines.append(f"      msa: {m_hit}" if m_hit else "      msa: empty")
+        cid = str(ch["id"])
+        cseq = str(ch["seq"])
+        lines.extend(["  - protein:", f"      id: {cid}", f"      sequence: {cseq}"])
+        m_raw = msa_by_id.get(cid) or msa_by_seq.get(cseq)
+        if m_raw is None and len(all_a3ms) == 1 and len(chains) == 1:
+            m_raw = all_a3ms[0]
+        if m_raw is not None:
+            if cseq in seq_to_prepared_msa:
+                m_use = seq_to_prepared_msa[cseq]
+                was_adapted = False
+            else:
+                m_use, was_adapted = _prepare_chain_a3m(
+                    m_raw,
+                    (msa_work_dir or yaml_p.parent) / "msa_aligned" / f"{cid}.a3m",
+                    chain_id=cid,
+                    target_seq=cseq,
+                    max_msa_seqs=max_msa_seqs,
+                )
+                seq_to_prepared_msa[cseq] = m_use
+            if was_adapted:
+                adapted_chains.append(cid)
+            bound_msas[cid] = m_raw.name
+            lines.append(f"      msa: {m_use}")
+        else:
+            lines.append("      msa: empty")
+    if msa_path is not None and not bound_msas:
+        raise ValueError(
+            f"Explicitly provided MSA ({msa_path.name}) matched 0 protein chains (chains={[c['id'] for c in chains]}, files={[p.name for p in all_a3ms]})"
+        )
     aff_binder = None
     for idx, lig in enumerate(ligands):
         lid = lig.get("id") or f"L{idx + 1}"
@@ -380,9 +498,22 @@ def _write_boltz_yaml(
             lines.append(f"      smiles: {json.dumps(str(lig['smiles']))}")
         elif lig.get("ccd"):
             lines.append(f"      ccd: {lig['ccd']}")
+    if templates:
+        lines.append("templates:")
+        for tpl in templates:
+            if isinstance(tpl, dict):
+                if tpl.get("cif"):
+                    lines.append(f"  - cif: {Path(str(tpl['cif'])).resolve()}")
+                elif tpl.get("pdb"):
+                    lines.append(f"  - pdb: {Path(str(tpl['pdb'])).resolve()}")
+                if tpl.get("chain_id"):
+                    lines.append(f"    chain_id: {tpl['chain_id']}")
+                if tpl.get("template_id"):
+                    lines.append(f"    template_id: {tpl['template_id']}")
     if predict_affinity and aff_binder:
         lines.extend(["properties:", "  - affinity:", f"      binder: {aff_binder}"])
     yaml_p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return {"bound_msas": bound_msas, "adapted_chains": adapted_chains}
 
 
 def _build_strict_boltz_datamodule(
@@ -464,6 +595,7 @@ def _run_boltz2_inprocess_items(
     out_dir: Path,
     batch_mode: bool,
     ref_structure: Path | None = None,
+    max_msa_seqs: int = 0,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Single-process Boltz-2 batch/single runner: loads each checkpoint ONCE, strict per-item failure isolation."""
     import warnings
@@ -526,10 +658,12 @@ def _run_boltz2_inprocess_items(
             iw = st_rec["item_work"]
             iw.mkdir(parents=True, exist_ok=True)
             yaml_p = iw / "target.yaml"
-            _write_boltz_yaml(
+            msa_meta = _write_boltz_yaml(
                 yaml_p, chains=it["chains"], ligands=it["ligands"],
                 msa_path=it.get("msa_path"), predict_affinity=bool(it.get("predict_affinity")),
+                max_msa_seqs=int(max_msa_seqs), msa_work_dir=iw, templates=it.get("templates"),
             )
+            st_rec["msa_meta"] = msa_meta
             b_res_dir = iw / "boltz_results_target"
             b_res_dir.mkdir(parents=True, exist_ok=True)
             checked = check_inputs(yaml_p)
@@ -545,10 +679,11 @@ def _run_boltz2_inprocess_items(
                 return _orig_embed(mol, *e_args, **e_kw)
             _rd_allchem.EmbedMolecule = _seeded_embed
             try:
+                eff_max_msa = int(max_msa_seqs) if int(max_msa_seqs or 0) > 0 else 8192
                 process_inputs(
                     data=checked, out_dir=b_res_dir, ccd_path=ccd_path, mol_dir=mol_dir,
                     use_msa_server=False, msa_server_url="https://api.colabfold.com", msa_pairing_strategy="greedy",
-                    boltz2=True, preprocessing_threads=1, max_msa_seqs=8192,
+                    boltz2=True, preprocessing_threads=1, max_msa_seqs=eff_max_msa,
                 )
             finally:
                 _rd_allchem.EmbedMolecule = _orig_embed
@@ -567,11 +702,10 @@ def _run_boltz2_inprocess_items(
                 mol_dir=mol_dir, constraints_dir=processed.constraints_dir, template_dir=processed.template_dir,
                 extra_mols_dir=processed.extra_mols_dir, override_method=None, affinity=False,
             )
-            # Pre-flight strict featurization check (catches malformed inputs BEFORE GPU forward pass!)
-            _ = next(iter(dm.predict_dataloader()))
+            # Pre-flight strict featurization check AND keep batch for Stage 2 (zero redundant featurization!)
+            st_rec["batch"] = next(iter(dm.predict_dataloader()))
             st_rec["b_res_dir"] = b_res_dir
             st_rec["processed"] = processed
-            st_rec["dm"] = dm
         except Exception as exc:
             st_rec["status"] = "FAILED"
             st_rec["error"] = f"{type(exc).__name__}: {exc}"
@@ -588,7 +722,19 @@ def _run_boltz2_inprocess_items(
     ckpt_load_s = 0.0
     t_inf_start = time.monotonic()
 
-    # Stage 2: Load `boltz2_conf.ckpt` ONCE for all valid items!
+    def _move_to_dev(obj: Any, dev: Any) -> Any:
+        if isinstance(obj, torch.Tensor):
+            return obj.to(dev, non_blocking=(accel == "gpu"))
+        if isinstance(obj, dict):
+            return {k: _move_to_dev(v, dev) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [_move_to_dev(v, dev) for v in obj]
+        if isinstance(obj, tuple):
+            return tuple(_move_to_dev(v, dev) for v in obj)
+        return obj
+
+    # Stage 2: Load `boltz2_conf.ckpt` ONCE, keep resident on GPU, zero per-item Trainer rebuild!
+    used_kernels = False
     if valid_states:
         t_ld = time.monotonic()
         predict_args = {
@@ -599,18 +745,31 @@ def _run_boltz2_inprocess_items(
         steering_args = BoltzSteeringParams()
         steering_args.fk_steering = False
         steering_args.physical_guidance_update = False
-        conf_model = Boltz2.load_from_checkpoint(
-            cache_dir / "boltz2_conf.ckpt", strict=True, predict_args=predict_args, map_location="cpu",
-            diffusion_process_args=asdict(diffusion_params), ema=False, use_kernels=False,
-            pairformer_args=asdict(pairformer_args), msa_args=asdict(msa_args),
-            steering_args=asdict(steering_args),
-        )
-        conf_model.eval()
+        device = torch.device("cuda" if accel == "gpu" else "cpu")
+        sm_ok = (accel == "gpu") and (torch.cuda.get_device_properties(device).major >= 8)
+        want_kernels = sm_ok and os.environ.get("GX_BOLTZ_NO_KERNELS") != "1"
+        def _load_conf(use_k: bool) -> Any:
+            m = Boltz2.load_from_checkpoint(
+                cache_dir / "boltz2_conf.ckpt", strict=True, predict_args=predict_args, map_location="cpu",
+                diffusion_process_args=asdict(diffusion_params), ema=False, use_kernels=use_k,
+                pairformer_args=asdict(pairformer_args), msa_args=asdict(msa_args),
+                steering_args=asdict(steering_args),
+            )
+            m.eval()
+            return m.to(device)
+        try:
+            conf_model = _load_conf(want_kernels)
+            used_kernels = want_kernels
+        except Exception:
+            conf_model = _load_conf(False)
+            used_kernels = False
         conf_ckpt_loads = 1
         ckpt_load_s += time.monotonic() - t_ld
 
         for st_rec in valid_states:
             t_item = time.monotonic()
+            gpu_batch: Any = None
+            pred: Any = None
             try:
                 seed_everything(int(st_rec["seed"]), workers=False)
                 pred_dir_root = st_rec["b_res_dir"] / "predictions"
@@ -618,12 +777,33 @@ def _run_boltz2_inprocess_items(
                     data_dir=st_rec["processed"].targets_dir, output_dir=pred_dir_root,
                     output_format="mmcif", boltz2=True, write_embeddings=False,
                 )
-                trainer = Trainer(
-                    default_root_dir=st_rec["b_res_dir"], strategy="auto", callbacks=[writer],
-                    accelerator=accel, devices=1, precision="bf16-mixed" if accel == "gpu" else 32,
-                    logger=False, enable_progress_bar=False, enable_model_summary=False,
-                )
-                trainer.predict(conf_model, datamodule=st_rec["dm"], return_predictions=False)
+                gpu_batch = _move_to_dev(st_rec.pop("batch"), device)
+                amp_ctx = torch.autocast("cuda", dtype=torch.bfloat16) if accel == "gpu" else contextlib.nullcontext()
+                try:
+                    with torch.inference_mode(), amp_ctx:
+                        pred = conf_model.predict_step(gpu_batch, 0)
+                    if used_kernels and (not isinstance(pred, dict) or pred.get("exception")):
+                        conf_model.use_kernels = False
+                        used_kernels = False
+                        torch.cuda.empty_cache()
+                        seed_everything(int(st_rec["seed"]), workers=False)
+                        with torch.inference_mode(), amp_ctx:
+                            pred = conf_model.predict_step(gpu_batch, 0)
+                except Exception as k_exc:
+                    is_oom = "out of memory" in str(k_exc).lower()
+                    if used_kernels and not is_oom:
+                        conf_model.use_kernels = False
+                        used_kernels = False
+                        if accel == "gpu":
+                            torch.cuda.empty_cache()
+                        seed_everything(int(st_rec["seed"]), workers=False)
+                        with torch.inference_mode(), amp_ctx:
+                            pred = conf_model.predict_step(gpu_batch, 0)
+                    else:
+                        raise
+                if not isinstance(pred, dict) or pred.get("exception"):
+                    raise RuntimeError("Boltz-2 predict_step failed (OOM or runtime exception)")
+                writer.write_on_batch_end(None, conf_model, pred, [0], gpu_batch, 0, 0)
                 pred_dir = pred_dir_root / "target"
                 def _cif_rank(p: Path) -> tuple[int, str]:
                     m_r = re.search(r"(\d+)$", p.stem)
@@ -650,6 +830,10 @@ def _run_boltz2_inprocess_items(
                 st_rec["elapsed_s"] = round(time.monotonic() - t_item, 3)
                 if accel == "gpu":
                     torch.cuda.empty_cache()
+            finally:
+                pred = None
+                gpu_batch = None
+                st_rec.pop("batch", None)
 
         del conf_model
         if accel == "gpu":
@@ -723,7 +907,7 @@ def _run_boltz2_inprocess_items(
         if accel == "gpu":
             torch.cuda.empty_cache()
 
-    inference_s = round(time.monotonic() - t_inf_start, 2)
+    inference_s = round(max(0.0, (time.monotonic() - t_inf_start) - ckpt_load_s), 2)
     records: list[dict[str, Any]] = []
     first_cif_item: str | None = None
     for st_rec in item_states:
@@ -749,10 +933,13 @@ def _run_boltz2_inprocess_items(
             if batch_mode and first_cif_item is None and rank0_cif.is_file():
                 shutil.copy2(rank0_cif, out_dir / "rank_0.cif")
                 first_cif_item = st_rec["item_id"]
+            msa_meta = st_rec.get("msa_meta") or {}
             records.append({
                 "item_id": st_rec["item_id"], "index": st_rec["index"], "status": "SUCCEEDED",
                 "seed": st_rec["seed"], "item_dir": f"items/{st_rec['index']:06d}" if batch_mode else ".",
                 "elapsed_s": st_rec.get("elapsed_s", 0.0), "n_models": st_rec.get("n_models", 1),
+                **({"msa_bound_chains": sorted(msa_meta["bound_msas"])} if msa_meta.get("bound_msas") else {}),
+                **({"msa_adapted_chains": list(msa_meta["adapted_chains"])} if msa_meta.get("adapted_chains") else {}),
                 "metrics": metrics, "confidence": conf_doc, "affinity": aff_doc,
             })
         else:
@@ -762,13 +949,28 @@ def _run_boltz2_inprocess_items(
                 "elapsed_s": st_rec.get("elapsed_s", 0.0), "error": st_rec.get("error") or "unknown error",
             })
 
+    fold_warnings: list[str] = []
+    rec_by_idx = {int(st["index"]): st for st in item_states}
+    for r in records:
+        if r.get("status") != "SUCCEEDED":
+            continue
+        rm = r.get("metrics") or {}
+        it_meta = (rec_by_idx.get(int(r["index"])) or {}).get("meta") or {}
+        is_multimer = (len(it_meta.get("chains") or ()) + len(it_meta.get("ligands") or ())) >= 2
+        if is_multimer and isinstance(rm.get("iptm"), (int, float)) and float(rm["iptm"]) < 0.6:
+            fold_warnings.append(f"{r['item_id']}: low interface confidence ipTM={float(rm['iptm']):.3f}")
+        if isinstance(rm.get("sc_rmsd_A"), (int, float)) and float(rm["sc_rmsd_A"]) > 2.5:
+            fold_warnings.append(f"{r['item_id']}: high backbone drift sc_rmsd_A={float(rm['sc_rmsd_A']):.2f} A")
+
     telemetry = {
         "backend": "boltz2",
         "warm_state": "warm_verified",
+        "used_kernels": bool(used_kernels),
         "conf_ckpt_loads": conf_ckpt_loads,
         "aff_ckpt_loads": aff_ckpt_loads,
         "ckpt_load_s": round(ckpt_load_s, 2),
         "inference_s": inference_s,
+        **({"warnings": fold_warnings[:6]} if fold_warnings else {}),
         **({"representative_rank0_item_id": first_cif_item} if first_cif_item else {}),
     }
     return records, telemetry
@@ -843,6 +1045,7 @@ def main() -> None:
     ap.add_argument("--samples", type=int, default=1)
     ap.add_argument("--recycling-steps", type=int, default=3)
     ap.add_argument("--sampling-steps", type=int, default=50)
+    ap.add_argument("--max-msa-seqs", type=int, default=0)
     ap.add_argument("--out", required=True, type=Path)
     args = ap.parse_args()
 
@@ -855,6 +1058,7 @@ def main() -> None:
     try:
         base_chains: list[dict[str, Any]] = []
         base_ligands: list[dict[str, Any]] = []
+        base_templates: list[dict[str, Any]] = []
         base_muts = str(args.mutations or "").strip()
         if args.spec and args.spec.is_file():
             sdoc = json.loads(args.spec.read_text(encoding="utf-8"))
@@ -862,6 +1066,9 @@ def main() -> None:
                 base_chains.append({"id": str(c.get("id") or chr(65 + len(base_chains))), "seq": str(c["seq"]).strip().upper(), "type": str(c.get("type") or "protein")})
             for l in sdoc.get("ligands") or ():
                 base_ligands.append(dict(l))
+            for t in sdoc.get("templates") or ():
+                if isinstance(t, dict):
+                    base_templates.append(dict(t))
             if not base_muts and sdoc.get("mutations"):
                 mval = sdoc["mutations"]
                 base_muts = "+".join(mval) if isinstance(mval, list) else str(mval)
@@ -878,6 +1085,7 @@ def main() -> None:
                 raise ValueError("Batch-warm mode currently supports backend='boltz2'")
             raw_items = parse_batch_manifest(args.batch, extract_dir=work_dir / "batch_in")
             prepared: list[dict[str, Any]] = []
+            msa_fp_cache: dict[str, str] = {}
             for it in raw_items:
                 idx, iid = int(it["_index"]), str(it["item_id"])
                 it_chains = _clone_chains(base_chains)
@@ -912,21 +1120,40 @@ def main() -> None:
                 except Exception as exc:
                     pre_err = f"{type(exc).__name__}: {exc}"
                 pred_aff = bool(it.get("predict_affinity") if it.get("predict_affinity") is not None else args.predict_affinity)
+                it_msa = Path(str(it["msa_path"])) if it.get("msa_path") else args.msa
+                msa_fp = ""
+                if it_msa is not None:
+                    msa_k = str(it_msa)
+                    if msa_k in msa_fp_cache:
+                        msa_fp = msa_fp_cache[msa_k]
+                    elif it_msa.is_file():
+                        msa_fp = hashlib.sha256(it_msa.read_bytes()).hexdigest()[:16]
+                        msa_fp_cache[msa_k] = msa_fp
+                    elif it_msa.is_dir():
+                        a3m_list = sorted(it_msa.rglob("*.a3m"))
+                        if a3m_list:
+                            msa_fp = hashlib.sha256(
+                                ",".join(f"{p.name}:{hashlib.sha256(p.read_bytes()).hexdigest()[:12]}" for p in a3m_list).encode("utf-8")
+                            ).hexdigest()[:16]
+                            msa_fp_cache[msa_k] = msa_fp
+                it_templates = list(it["templates"]) if isinstance(it.get("templates"), list) else list(base_templates)
                 canon_pay = {
                     "chains": [{"id": c["id"], "seq": c["seq"]} for c in it_chains],
                     "ligands": it_ligs, "predict_affinity": pred_aff,
                     "samples": int(args.samples), "recycling_steps": int(args.recycling_steps), "sampling_steps": int(args.sampling_steps),
+                    **({"msa_fp": msa_fp} if msa_fp else {}),
+                    **({"max_msa_seqs": int(args.max_msa_seqs)} if int(args.max_msa_seqs or 0) > 0 else {}),
                 }
                 it_seed = derive_item_seed(args.seed, iid, canon_pay)
                 prepared.append({
                     "item_id": iid, "index": idx, "seed": it_seed, "chains": it_chains, "ligands": it_ligs,
-                    "applied_mutations": applied_m, "msa_path": args.msa, "predict_affinity": pred_aff, "pre_error": pre_err,
+                    "applied_mutations": applied_m, "msa_path": it_msa, "templates": it_templates, "predict_affinity": pred_aff, "pre_error": pre_err,
                 })
             ref_struct = args.structure if (args.structure and args.structure.is_file()) else None
             recs, telem = _run_boltz2_inprocess_items(
                 prepared_items=prepared, samples=args.samples, recycling_steps=args.recycling_steps,
                 sampling_steps=args.sampling_steps, hroot=hroot, sroot=sroot, work_dir=work_dir,
-                out_dir=args.out, batch_mode=True, ref_structure=ref_struct,
+                out_dir=args.out, batch_mode=True, ref_structure=ref_struct, max_msa_seqs=int(args.max_msa_seqs or 0),
             )
             prep_by_idx = {int(p["index"]): p for p in prepared}
             tar_items: list[dict[str, Any]] = []
@@ -981,18 +1208,22 @@ def main() -> None:
             recs, telem = _run_boltz2_inprocess_items(
                 prepared_items=[{
                     "item_id": "target", "index": 0, "seed": int(args.seed),
-                    "chains": base_chains, "ligands": base_ligands, "msa_path": args.msa,
+                    "chains": base_chains, "ligands": base_ligands, "msa_path": args.msa, "templates": base_templates,
                     "predict_affinity": bool(args.predict_affinity), "pre_error": None,
                 }],
                 samples=args.samples, recycling_steps=args.recycling_steps, sampling_steps=args.sampling_steps,
                 hroot=hroot, sroot=sroot, work_dir=work_dir, out_dir=args.out, batch_mode=False,
-                ref_structure=ref_struct,
+                ref_structure=ref_struct, max_msa_seqs=int(args.max_msa_seqs or 0),
             )
             r0 = recs[0]
             if r0["status"] != "SUCCEEDED":
                 raise RuntimeError(f"Boltz-2 failed: {r0.get('error')}")
             res = {
                 "backend": "boltz2", "elapsed_s": round(time.monotonic() - t0_all, 2),
+                "used_kernels": telem.get("used_kernels", False),
+                **({"msa_bound_chains": r0["msa_bound_chains"]} if r0.get("msa_bound_chains") else {}),
+                **({"msa_adapted_chains": r0["msa_adapted_chains"]} if r0.get("msa_adapted_chains") else {}),
+                **({"warnings": telem["warnings"]} if telem.get("warnings") else {}),
                 "confidence": r0.get("confidence") or {}, "affinity": r0.get("affinity") or {},
                 "gx_metrics": {**(r0.get("metrics") or {}), "elapsed_s": round(time.monotonic() - t0_all, 2)},
                 "n_models": r0.get("n_models", 1), "conf_ckpt_loads": telem["conf_ckpt_loads"],

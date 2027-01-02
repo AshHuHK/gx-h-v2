@@ -26,6 +26,7 @@ VOLATILE_ENV_KEYS: frozenset[str] = frozenset(
     {
         "GX_STATION_HOME",
         "GX_AUTO_REUSE",
+        "GX_JOB_CACHE",
         "GX_ITEM_CACHE",
         "GX_SOURCE_DB",
         "GX_SOURCE_RUN",
@@ -663,6 +664,37 @@ def try_reuse(
     )
 
 
+def has_untrusted_reuse_inputs(
+    artifacts: ArtifactStore, run_id: str, in_list: Sequence[Mapping[str, Any]], validate_manifest_fn: Callable[[bytes], Mapping[str, Any]]
+) -> bool:
+    """Return True if any input is an exploratory dataset manifest or non-tar batch with unsealed external paths."""
+    for e in in_list:
+        if not e.get("ref"):
+            continue
+        desc_e = artifacts.describe(str(e["ref"]), run_id=run_id)
+        if desc_e.object_type == "gx.dataset_manifest/1":
+            if not validate_manifest_fn(artifacts.read_bytes(str(e["ref"]), run_id=run_id))["trusted_reusable"]:
+                return True
+        elif str(e.get("role") or "") == "batch" and desc_e.media_type != "application/x-tar":
+            try:
+                raw_b = artifacts.read_bytes(str(e["ref"]), run_id=run_id)
+                if not raw_b[:265].endswith(b"ustar"):
+                    txt_b = raw_b.decode("utf-8", errors="ignore").strip()
+                    if txt_b.startswith(("{", "[")):
+                        lines_b = txt_b.splitlines()
+                        is_jl = len(lines_b) > 1 and lines_b[0].strip().endswith("}") and not txt_b.endswith("]")
+                        b_obj = [strict_json_loads(ln) for ln in lines_b if ln.strip()] if is_jl else strict_json_loads(txt_b)
+                        b_items = b_obj.get("items") if isinstance(b_obj, Mapping) else (b_obj if isinstance(b_obj, list) else [b_obj])
+                        if isinstance(b_items, list) and any(
+                            isinstance(it, Mapping) and any(it.get(pk) for pk in ("structure_path", "file_path", "msa_path"))
+                            for it in b_items
+                        ):
+                            return True
+            except Exception:
+                pass
+    return False
+
+
 def publish_job_cache_from_db(
     store: Store,
     artifacts: ArtifactStore,
@@ -675,6 +707,8 @@ def publish_job_cache_from_db(
     resolve_method_fn: Callable[[str], Any],
 ) -> None:
     """Unified sync+async write-through to GX_GLOBAL_CACHE for any newly SUCCEEDED deterministic reusable job."""
+    if os.environ.get("GX_HELDOUT_RUN") == "1" or os.environ.get("GX_JOB_CACHE") == "0":
+        return
     cdir = global_cache_dir()
     if job_id in published_cache_jobs or cdir is None:
         return

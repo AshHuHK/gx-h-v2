@@ -123,7 +123,7 @@ class TestGXv31PlatformUpgrades(unittest.TestCase):
                 n_jobs = min(6, len(avail) // 2)
                 launched = []
                 for idx in range(n_jobs):
-                    launched.append(sess.dispatch("gx_run", {"method": "./spin_aff.py", "params": {"idx": idx}, "wait": False}))
+                    launched.append(sess.dispatch("gx_run", {"method": "./spin_aff.py", "op_id": f"spin_{idx}", "wait": False}))
                 # Host thread affinity must be restored immediately after launch!
                 self.assertEqual(set(os.sched_getaffinity(0)), orig_aff)
 
@@ -668,8 +668,8 @@ class TestGXv31PlatformUpgrades(unittest.TestCase):
                         bud_b = BudgetLedger(store_b)
                         eng_b = ComputeEngine(store_b, arts_b, bud_b, root / "jobs", verifier_registry=V3VerifierRegistry())
                         sb = ResearchSession(store_b, arts_b, bud_b, eng_b, run_id=r2["run_id"], work_dir=root / "work", budget_ref="b1", load_installed_catalog=False)
-                        ja = s2.dispatch("gx_run", {"method": "./hold2.py", "params": {"k": 1}, "wait": False})
-                        jb = sb.dispatch("gx_run", {"method": "./hold2.py", "params": {"k": 2}, "wait": False})
+                        ja = s2.dispatch("gx_run", {"method": "./hold2.py", "op_id": "hold_a", "wait": False})
+                        jb = sb.dispatch("gx_run", {"method": "./hold2.py", "op_id": "hold_b", "wait": False})
                         self.assertTrue(set(ja["cpu_cores"]).isdisjoint(set(jb["cpu_cores"])), f"Cross-process overlap: {ja['cpu_cores']} vs {jb['cpu_cores']}")
                         eng.wait(ja["job_id"], timeout_seconds=15.0)
                         eng_b.wait(jb["job_id"], timeout_seconds=15.0)

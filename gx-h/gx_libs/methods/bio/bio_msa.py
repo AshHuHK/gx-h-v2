@@ -17,10 +17,17 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import time
 from typing import Any
 
-from _item_cache import code_fingerprint, compute_item_key, lookup_items, merge_origins, store_items
+_LIB_DIR = str(Path(__file__).resolve().parents[2] / "lib")
+if _LIB_DIR not in sys.path:
+    sys.path.insert(0, _LIB_DIR)
+
+from gx_batch import write_files_tar
+import gx_item_cache
+from gx_item_cache import code_fingerprint, compute_item_key, lookup_items, merge_origins, store_items
 
 GX_METHOD_SPEC = {
     "id": "bio-msa@1",
@@ -33,6 +40,7 @@ GX_METHOD_SPEC = {
     ],
     "outputs": [
         {"name": "evolution.json", "object_type": "bio.msa_evolution/1"},
+        {"name": "msa_bundle.tar", "object_type": "bio.msa_bundle/1"},
         {"name": "summary.json", "object_type": "bio.msa_summary/1"},
     ],
     "parameter_defaults": {"mode": "fast_uniref30", "use_env": 0, "use_templates": 0, "threads": 0},
@@ -42,7 +50,7 @@ GX_METHOD_SPEC = {
         "mechanism": "offline_mmseqs2_msa_and_pssm",
         "applicable_domain": {
             "inputs": [
-                "fasta", "pdb", "mmcif", "msa", "evolution", "conservation",
+                "fasta", "pdb", "mmcif", "msa", "phylogeny", "homologs", "conservation",
                 "protein", "ppi", "ddg", "epistasis", "mutant", "pssm",
             ],
         },
@@ -351,7 +359,7 @@ def main() -> None:
 
     eff_threads = _effective_threads(int(args.threads))
     queries = _extract_queries(args.fasta, args.structure)
-    code_sha = code_fingerprint([Path(__file__), Path(__file__).with_name("_item_cache.py")])
+    code_sha = code_fingerprint([Path(__file__), Path(gx_item_cache.__file__)])
     db_fp = _db_fingerprint(db_dir, args.mode, int(args.use_env))
 
     t0 = time.monotonic()
@@ -448,12 +456,21 @@ def main() -> None:
     (args.out / "evolution.json").write_text(json.dumps(evo_doc, indent=2) + "\n", encoding="utf-8")
     neffs = [v["neff"] for v in chains_out.values()]
     ents = [v["mean_entropy"] for v in chains_out.values()]
+    a3m_map = {k: v["a3m_file"] for k, v in chains_out.items()}
+    msa_bundle_name: str | None = None
+    if a3m_map:
+        write_files_tar(
+            args.out / "msa_bundle.tar",
+            {fname: args.out / fname for fname in a3m_map.values() if (args.out / fname).is_file()},
+        )
+        msa_bundle_name = "msa_bundle.tar"
     summary = {
         "schema": "bio.msa_summary/1",
         "method": "bio-msa@1",
         "threads_used": eff_threads,
         "item_cache_hits": item_cache_hits,
         **({"item_cache_origins": item_cache_origins} if item_cache_origins else {}),
+        **({"msa_bundle_tar": msa_bundle_name} if msa_bundle_name else {}),
         "gx_metrics": {
             "n_chains": len(chains_out),
             "min_neff": round(min(neffs), 2) if neffs else 0.0,
@@ -462,7 +479,7 @@ def main() -> None:
             "item_cache_hits": item_cache_hits,
             "elapsed_s": round(elapsed, 2),
         },
-        "a3m_files": {k: v["a3m_file"] for k, v in chains_out.items()},
+        "a3m_files": a3m_map,
     }
     (args.out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
 

@@ -176,7 +176,7 @@ def v3_limits_provider() -> dict[str, Any]:
 
 
 def parse_seeds(raw: Any) -> list[int]:
-    """Parse int, list of ints, or comma-separated seed string (e.g. '101,202' for Protenix) into list[int]."""
+    """Parse int, list of ints, or comma-separated seed string (e.g. '101,202') into list[int]."""
     if raw is None:
         return []
     if isinstance(raw, int) and not isinstance(raw, bool):
@@ -360,6 +360,7 @@ class MethodSpec:
 
     def to_summary(self) -> dict[str, Any]:
         req_params = sorted({pm for tok in self.argv_template for pm in _PARAM_PH_RE.findall(tok) if pm not in self.parameter_defaults})
+        ver = (self.method_card or {}).get("verified")
         return {
             "id": self.method_id, "capability_version": self.capability_version, "description": self.description,
             "source_mode": self.source_mode, "inputs": list(self.input_roles), "optional_inputs": sorted(self.optional_roles),
@@ -369,6 +370,7 @@ class MethodSpec:
             "gpu_optional": bool(self.gpu_resources), "has_verifier": self.verifier is not None,
             **({"tier": self.tier} if self.tier else {}),
             **({"origin": self.origin} if self.origin and self.origin != "builtin" else {}),
+            **({"verified": ver} if ver else {}),
             **({"limitations_hint": (self.limitations[:87] + "...") if len(self.limitations) > 90 else self.limitations} if self.limitations else {}),
         }
 
@@ -384,9 +386,11 @@ class MethodSpec:
 
     def to_compact_summary(self) -> dict[str, Any]:
         dev = "gpu" if self.resources.get("gpu") else ("gpu_opt" if self.gpu_resources else "cpu")
+        ver = (self.method_card or {}).get("verified")
         return {
             "id": self.method_id, "kind": "method", **({"tier": self.tier} if self.tier else {}), "device": dev,
             **({"batch": True} if isinstance((self.method_card or {}).get("batch"), Mapping) else {}),
+            **({"verified": ver} if isinstance(ver, str) and len(ver) <= 120 else ({"verified": True} if ver else {})),
             "inputs": list(self.input_roles[:5]),
             "description": (self.description[:110] + "...") if len(self.description) > 113 else self.description,
             **({"limitations_hint": (self.limitations[:87] + "...") if len(self.limitations) > 90 else self.limitations} if self.limitations else {}),
@@ -462,6 +466,13 @@ class MethodSpec:
         if cmd_idx >= len(eff_argv):
             raise SchemaInvalid(f"{self.capability_version}: empty command remaining in argv_template after expansion")
 
+        if params and self.package_version != "local":
+            bound_p = {pm for tok in eff_argv for pm in _PARAM_PH_RE.findall(tok)}
+            allowed_p = bound_p | ({"device"} if self.gpu_resources else set())
+            if unknown_p := sorted(set(params) - allowed_p):
+                raise SchemaInvalid(
+                    f"{self.capability_version}: unknown/unconsumed parameter(s) {unknown_p}; valid parameters: {sorted(allowed_p)}"
+                )
         eff_params = {**self.parameter_defaults, **(params or {})}
         if effective_seeds:
             seed_list = [int(s) for s in effective_seeds]
@@ -806,6 +817,11 @@ def load_python_script_spec(
         if lib_roots:
             seen_mods: set[str] = set()
             scan_trees: list[ast.AST] = [tree]
+            for rel_d, raw_d in sorted(dep_bytes.items()):
+                try:
+                    scan_trees.append(ast.parse(raw_d.decode("utf-8"), filename=rel_d))
+                except Exception:
+                    pass
             while scan_trees:
                 cur_t = scan_trees.pop(0)
                 imp_mods: set[str] = set()
@@ -872,7 +888,7 @@ def load_python_script_spec(
         elif isinstance(spec_doc.get("args"), list):
             argv = ("{env.python}", "-B", "{entry_script}", *(str(x) for x in spec_doc["args"]))
         else:
-            argv = ("{env.python}", "-B", "{entry_script}", *(tok for r in roles for tok in (f"--{r.replace('_', '-')}", f"{{in.{r}{'?' if r in opt_roles else ''}}}")), *(tok for pn in sorted(set(pdefaults) | set(param_names)) for tok in (f"--{pn.replace('_', '-')}", f"{{param.{pn}}}")), "--out", "{out.dir}")
+            argv = ("{env.python}", "-B", "{entry_script}", *(tok for r in roles for tok in (f"--{r.replace('_', '-')}", f"{{in.{r}{'?' if r in opt_roles else ''}}}")), *(tok for pn in sorted(pdefaults) for tok in (f"--{pn.replace('_', '-')}", f"{{param.{pn}}}")), "--out", "{out.dir}")
         res = {**_DEFAULT_SCRIPT_RESOURCES, **(spec_doc.get("resources") if isinstance(spec_doc.get("resources"), Mapping) else {})}
         gpu_res = dict(spec_doc["gpu_resources"]) if isinstance(spec_doc.get("gpu_resources"), Mapping) else {}
         env_id, env_py = (str(spec_doc.get("env_id") or "") or None), None
@@ -1183,18 +1199,61 @@ class UnifiedCatalog:
             if len(raw_toks) > 1:
                 raw_toks = [t for t in raw_toks if (len(t) > 1 or ord(t[0]) > 127) and t not in _stops] or raw_toks
             raw_tok_set = set(raw_toks)
-            alias_toks: list[str] = []
-            for ak, av in dman["search_aliases"].items():
-                has_cjk = any(ord(ch) > 127 for ch in ak)
-                matched = (ak in q) if has_cjk else (ak in raw_tok_set or (" " in ak and ak in q))
-                if matched:
-                    alias_toks.extend(t for t in av.split() if t)
-            exp_toks = [
+            base_exp = [
                 *raw_toks,
                 *(val for t in raw_toks for suf, val in dman["suffix_aliases"].items() if len(t) > len(suf) + 2 and t.endswith(suf)),
-                *alias_toks,
             ]
-            tok_groups = [[tok, *((tok[:-5],) if len(tok) > 7 and tok.endswith("ation") else (tok[:-3],) if len(tok) > 5 and tok.endswith("ing") else (tok[:-3] + "y",) if len(tok) > 5 and tok.endswith("ies") else (tok[:-2],) if len(tok) > 4 and tok.endswith(("ed", "es")) else (tok[:-1],) if len(tok) > 3 and tok.endswith("s") else ())] for tok in dict.fromkeys(exp_toks)]
+            def _stem_group(tok: str) -> list[str]:
+                return [
+                    tok,
+                    *(
+                        (tok[:-5],) if len(tok) > 7 and tok.endswith("ation")
+                        else (tok[:-3],) if len(tok) > 5 and tok.endswith("ing")
+                        else (tok[:-3] + "y",) if len(tok) > 5 and tok.endswith("ies")
+                        else (tok[:-2],) if len(tok) > 4 and tok.endswith(("ed", "es"))
+                        else (tok[:-1],) if len(tok) > 3 and tok.endswith("s")
+                        else ()
+                    ),
+                ]
+            base_groups = [_stem_group(tok) for tok in dict.fromkeys(base_exp)]
+            scoped_hits: list[tuple[str, str, frozenset[str], frozenset[str], list[list[str]]]] = []
+            for entry in dman.get("scoped_search_aliases") or ():
+                atoks: list[str] = []
+                for ak, av in (entry.get("aliases") or {}).items():
+                    has_cjk = any(ord(ch) > 127 for ch in ak)
+                    matched = (ak in q) if has_cjk else (ak in raw_tok_set or (" " in ak and ak in q))
+                    if matched:
+                        atoks.extend(t for t in av.split() if t)
+                if atoks:
+                    scoped_hits.append((
+                        str(entry.get("origin") or "builtin"),
+                        str(entry.get("domain") or ""),
+                        frozenset(str(x).lower() for x in (entry.get("prefixes") or ()) if str(x)),
+                        frozenset(str(x).lower() for x in (entry.get("scope_tokens") or ()) if str(x)),
+                        [_stem_group(t) for t in dict.fromkeys(atoks)],
+                    ))
+
+            def _alias_applies(
+                it_obj: Mapping[str, Any], sp_obj: Any, orig_s: str, dom_s: str, pref_s: frozenset[str], stok_s: frozenset[str]
+            ) -> bool:
+                if dom_s == "general" and orig_s == "builtin":
+                    return True
+                if isinstance(sp_obj, MethodSpec):
+                    if orig_s != "builtin":
+                        return sp_obj.origin == orig_s
+                    if sp_obj.origin != "builtin":
+                        return False
+                    mid_l = sp_obj.method_id.lower()
+                    if (dom_s and (mid_l.startswith(f"{dom_s}-") or mid_l.startswith(f"{dom_s}_"))) or any(mid_l.startswith(p) for p in pref_s):
+                        return True
+                    if dom_s and sp_obj.entry_script is not None and dom_s in {pt.lower() for pt in sp_obj.entry_script.parts}:
+                        return True
+                    return bool(dom_s and dom_s in str((sp_obj.method_card or {}).get("family") or "").lower())
+                it_txt = f"{it_obj.get('id') or ''} {it_obj.get('title') or ''} {it_obj.get('description') or ''} {it_obj.get('_keywords') or ''}".lower()
+                if orig_s != "builtin":
+                    return str(it_obj.get("origin") or "") == orig_s or (bool(dom_s) and dom_s in it_txt)
+                return (not dom_s) or (dom_s in it_txt) or any(p in it_txt for p in pref_s) or any(tk in it_txt for tk in stok_s)
+
             want_skill = q in ("skill", "skills") or bool({"skill", "skills"} & raw_tok_set)
 
             def _tok_match(cands: Sequence[str], tok_set: set[str], raw_blob: str) -> bool:
@@ -1214,6 +1273,10 @@ class UnifiedCatalog:
             for it in all_items:
                 iid = str(it.get("id") or "").lower()
                 sp = it.get("_meta")
+                tok_groups = list(base_groups)
+                for orig_s, dom_s, pref_s, stok_s, agroups in scoped_hits:
+                    if _alias_applies(it, sp, orig_s, dom_s, pref_s, stok_s):
+                        tok_groups.extend(agroups)
                 desc_parts = [str(it.get("description") or ""), str(it.get("title") or ""), str(it.get("_keywords") or "")]
                 dom_parts: list[str] = [iid]
                 amb_parts: list[str] = []

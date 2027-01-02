@@ -4,7 +4,7 @@ Runs on H800 CUDA inside `gx-protenix` (verified CUDA PyTorch + `fair-esm` + `ge
   - Single-item mode: accepts multi-chain/holo PDB/mmCIF (auto-handles Ambler/crystal numbering offsets via Gemmi)
     + raw variant list/CSV, writing `scores.csv` + `summary.json`.
   - Batch-warm mode (`--batch` with `gx.batch/1` JSON or JSONL): loads each ESM-2 / LigandMPNN checkpoint ONCE per job,
-    reuses WT chain log-probs and GPU backbone encoder embeddings across all items, derives deterministic `gx.item_seed/1`
+    reuses WT chain log-probs and GPU backbone encoder embeddings across all items, derives deterministic `gx.item_seed/2`
     seeds (order-invariant), isolates per-item failures, and emits `items/000000/scores.csv`, combined `scores.csv`,
     `results.jsonl`, and `summary.json`.
 """
@@ -19,11 +19,17 @@ import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 import time
 from typing import Any
 
-from _batch_utils import derive_item_seed, item_out_dir, parse_batch_manifest, write_batch_outputs
-from _item_cache import code_fingerprint, compute_item_key, file_fingerprint, lookup_items, merge_origins, store_items
+_LIB_DIR = str(Path(__file__).resolve().parents[2] / "lib")
+if _LIB_DIR not in sys.path:
+    sys.path.insert(0, _LIB_DIR)
+
+from gx_batch import derive_item_seed, item_out_dir, parse_batch_manifest, write_batch_outputs
+import gx_item_cache
+from gx_item_cache import code_fingerprint, compute_item_key, file_fingerprint, lookup_items, merge_origins, store_items
 
 GX_METHOD_SPEC = {
     "id": "bio-score-variants@1",
@@ -760,7 +766,7 @@ def _scorer_code_fingerprint(hroot: Path) -> str:
     paths = [
         Path(__file__),
         Path(__file__).with_name("_mpnn_gemmi.py"),
-        Path(__file__).with_name("_item_cache.py"),
+        Path(gx_item_cache.__file__),
         hroot / "gx_libs" / "services" / "hot_weights" / "bio_scorer_handler.py",
         hroot / "var" / "science-code" / "ligandmpnn" / "model_utils.py",
     ]
@@ -1224,7 +1230,10 @@ def _run_batch(
             it_mpnn_mode = str(it.get("mpnn_mode") or getattr(args, "mpnn_mode", "matched_fast"))
             canon_pay = {
                 "seqs": {k: v["seq"] for k, v in sorted(it_chains.items())},
-                "variants": [vid for vid, _ in variants],
+                "variants": [
+                    sorted([p["chain"], p["wt"], int(p["pos"]), p["ins"], p["mut"]] for p in pts)
+                    for _, pts in variants
+                ],
                 "models": req_models, "partner_chains": partners, "num_orders": n_ord,
             }
             it_seed = int(args.seed) if it_mpnn_mode == "matched_fast" else derive_item_seed(args.seed, iid, canon_pay)

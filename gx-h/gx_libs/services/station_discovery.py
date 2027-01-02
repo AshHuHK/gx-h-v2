@@ -26,11 +26,46 @@ def station_memory_dir(station_home: Path | str | None = None) -> Path | None:
     return Path(raw).expanduser().resolve() / "station_memory"
 
 
-def station_memory_enabled(*, allow_station: bool = True, station_home: Path | str | None = None) -> bool:
-    """Dynamic live gate: station plugins/skills/DBs are disabled under heldout, GX_AUTO_REUSE=0, or symlinked root."""
+def resolve_reuse_policy(
+    *,
+    ops_reuse: Any = None,
+    is_heldout: bool = False,
+    allow_station: bool = True,
+) -> dict[str, Any]:
+    """Single orthogonal policy resolver for job cache, item cache, and station memory (heldout overrides all 3)."""
+    if is_heldout or os.environ.get("GX_HELDOUT_RUN") == "1":
+        return {"job_cache": False, "item_cache": False, "station_memory": False, "reason": "heldout_run"}
+    auto_v = os.environ.get("GX_AUTO_REUSE")
+    if ops_reuse is None:
+        jc_env = os.environ.get("GX_JOB_CACHE")
+        job_cache = (jc_env == "1") if jc_env is not None else (auto_v == "1")
+    elif isinstance(ops_reuse, bool):
+        job_cache = ops_reuse
+    elif isinstance(ops_reuse, str) and ops_reuse.strip().lower() == "auto":
+        job_cache = True
+    else:
+        raise ValueError(f"ops.reuse must be a boolean or 'auto', got {ops_reuse!r}")
+    ic_env = os.environ.get("GX_ITEM_CACHE")
+    if ic_env is not None:
+        item_cache = ic_env == "1"
+    elif ops_reuse is False:
+        item_cache = False
+    else:
+        item_cache = auto_v == "1"
+    sm_env = os.environ.get("GX_STATION_MEMORY")
     if not allow_station:
-        return False
-    if os.environ.get("GX_HELDOUT_RUN") == "1" or os.environ.get("GX_AUTO_REUSE") == "0":
+        station_mem = False
+    elif sm_env is not None:
+        station_mem = sm_env != "0"
+    else:
+        station_mem = auto_v != "0"
+    reason = "enabled" if (job_cache or item_cache) else ("ops_reuse_false" if ops_reuse is False else "default_off")
+    return {"job_cache": job_cache, "item_cache": item_cache, "station_memory": station_mem, "reason": reason}
+
+
+def station_memory_enabled(*, allow_station: bool = True, station_home: Path | str | None = None) -> bool:
+    """Dynamic live gate: station plugins/skills/DBs honor heldout, orthogonal GX_STATION_MEMORY, or symlink check."""
+    if not resolve_reuse_policy(allow_station=allow_station)["station_memory"]:
         return False
     sdir = station_memory_dir(station_home)
     if sdir is None or sdir.is_symlink():
@@ -135,6 +170,7 @@ def load_domain_manifests(hroot: Path | None = None, *, allow_station: bool = Tr
         "paths": [],
         "libraries": [],
         "search_aliases": {},
+        "scoped_search_aliases": [],
         "suffix_aliases": {},
         "media_types": {},
         "media_tokens": {},
@@ -190,12 +226,29 @@ def load_domain_manifests(hroot: Path | None = None, *, allow_station: bool = Tr
                         ek = str(ext).strip().lower()
                         ek = ek if ek.startswith(".") else f".{ek}"
                         out["previewers"].setdefault(ek, target.strip())
+            doc_aliases: dict[str, str] = {}
             for k_map in ("search_aliases", "suffix_aliases", "media_types"):
                 for k, v in (doc.get(k_map) or {}).items():
                     if isinstance(v, str):
                         nk = str(k).lower()
                         nv = v.lower() if k_map != "media_types" else v
                         out[k_map].setdefault(nk, nv)
+                        if k_map == "search_aliases":
+                            doc_aliases[nk] = nv
+            if doc_aliases:
+                raw_dom = str(doc.get("domain") or "").strip().lower() or p.stem.lower()
+                raw_prefs = [str(x).strip().lower() for x in (doc.get("method_prefixes") or ()) if str(x).strip()]
+                sc_slots = (doc.get("schema_compatibility") or {}).get("method_slots")
+                if isinstance(sc_slots, Mapping):
+                    raw_prefs.extend(str(k).strip().lower() for k in sc_slots if str(k).strip())
+                raw_stoks = [str(x).strip().lower() for x in (doc.get("scope_tokens") or ()) if str(x).strip()]
+                out["scoped_search_aliases"].append({
+                    "origin": origin,
+                    "domain": raw_dom,
+                    "aliases": doc_aliases,
+                    "prefixes": sorted(set(raw_prefs)),
+                    "scope_tokens": sorted(set(raw_stoks)),
+                })
             for k_lst, strip_dot in (("media_tokens", False), ("format_map", True)):
                 for k, vals in (doc.get(k_lst) or {}).items():
                     if isinstance(vals, Sequence) and not isinstance(vals, (str, bytes)):
@@ -770,8 +823,9 @@ def build_ambient_station_snapshot(
         if not sp.resources.get("gpu") and sp.gpu_resources:
             g_txt = f"CUDA {g_txt} opt"
         b_tag = " | batch" if isinstance((sp.method_card or {}).get("batch"), Mapping) else ""
+        v_tag = " | verified" if (sp.method_card or {}).get("verified") else ""
         mid_clean = " ".join(str(sp.method_id or "").split())[:64]
-        return f"- {mid_clean} ({g_txt}{b_tag}): {_short_desc(sp.description, 80)}"
+        return f"- {mid_clean} ({g_txt}{b_tag}{v_tag}): {_short_desc(sp.description, 80)}"
 
     env_line = ""
     envs_loader = site_envs_fn or load_site_environments
@@ -800,11 +854,7 @@ def build_ambient_station_snapshot(
         env_line = ""
 
     mem_n = 0
-    if (
-        os.environ.get("GX_HELDOUT_RUN") != "1"
-        and os.environ.get("GX_STUDY_MEMORY") != "0"
-        and os.environ.get("GX_AUTO_REUSE") != "0"
-    ):
+    if station_memory_enabled() and os.environ.get("GX_STUDY_MEMORY") != "0":
         sdir_b = station_memory_dir()
         if sdir_b is not None and not sdir_b.is_symlink() and (sdir_b / "studies").is_dir() and not (sdir_b / "studies").is_symlink():
             try:
@@ -819,14 +869,10 @@ def build_ambient_station_snapshot(
             except Exception:
                 mem_n = 0
     mem_seg = f" | mem {mem_n}" if mem_n > 0 else ""
-    budget_b = 1100
+    budget_b = 980
     max_lines = 9
-    header = _fit_utf8(" ".join(str(gpu_line).split()), 135)
-    footer = (
-        "Inspect gx_find(ref=<id>); outputs->results/<job_id>/; "
-        f"wait gx_run('wait', params={{'job_ids':[...]}}) | skills {len(discover_optional_skills())} "
-        f"| dbs {len(discover_databases())}{mem_seg}"
-    )
+    header = _fit_utf8(" ".join(str(gpu_line).split()), 120)
+    footer = f"gx_find(ref=<id>) | gx_run('wait',...) | skills {len(discover_optional_skills())} | dbs {len(discover_databases())}{mem_seg}"
     tail_lines = ([env_line] if env_line else []) + [footer]
     max_mid = max(1, max_lines - 1 - len(tail_lines))
     diag_line = _fmt_method(diag_pick) if diag_pick is not None else ""

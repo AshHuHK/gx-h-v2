@@ -141,7 +141,13 @@ class TestGXv36P1b(unittest.TestCase):
             s_fwd = derive_item_seed(42, "a", {"seq": "MKTA", "lig": "CCO"})
             s_rev = derive_item_seed(42, "a", {"lig": "CCO", "seq": "MKTA"})
             self.assertEqual(s_fwd, s_rev)
-            self.assertNotEqual(s_fwd, derive_item_seed(42, "b", {"seq": "MKTA", "lig": "CCO"}))
+            # gx.item_seed/2: identical scientific payload with different display item_id MUST receive identical seed!
+            self.assertEqual(s_fwd, derive_item_seed(42, "b", {"seq": "MKTA", "lig": "CCO"}))
+            self.assertNotEqual(s_fwd, derive_item_seed(42, "a", {"seq": "MKTV", "lig": "CCO"}))
+            self.assertNotEqual(
+                derive_item_seed(42, "a", {"seq": "MKTA", "lig": "CCO"}, include_item_id=True),
+                derive_item_seed(42, "b", {"seq": "MKTA", "lig": "CCO"}, include_item_id=True),
+            )
             summ = write_batch_outputs(
                 p / "out", method="m@1", protocol="p", warm_state="warm_verified",
                 records=[{"item_id": "a", "status": "SUCCEEDED"}, {"item_id": "b", "status": "FAILED", "error": "boom"}],

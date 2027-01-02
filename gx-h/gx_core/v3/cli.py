@@ -104,6 +104,28 @@ def _format_initial_data_header(ing: Sequence[Mapping[str, Any]]) -> str:
     return "Sealed Initial Data: " + ", ".join(parts) + "\n"
 
 
+def _pump_codex_stream(
+    src: Any, dst: Any, io_lock: threading.Lock, thread_id_box: list[str | None], *, is_err: bool = False
+) -> None:
+    """Forward child stdout/stderr while keeping Codex's two-line `tokens used\\n<N>` pair atomic."""
+    pending_tok_hdr: str | None = None
+    for line in src:
+        if is_err and pending_tok_hdr is None and line.strip().lower() == "tokens used":
+            pending_tok_hdr = line
+            continue
+        chunk = (pending_tok_hdr + line) if pending_tok_hdr is not None else line
+        pending_tok_hdr = None
+        with io_lock:
+            dst.write(chunk)
+            dst.flush()
+        if thread_id_box[0] is None and (tid := _parse_codex_session_id(line, "")):
+            thread_id_box[0] = tid
+    if pending_tok_hdr is not None:
+        with io_lock:
+            dst.write(pending_tok_hdr)
+            dst.flush()
+
+
 def _launch_codex_brain(
     sess: ResearchSession, *, workspace: Path, rid: str, prompt_body: str, model: str, effort: str,
     codex_home: str | None = None, out_file: str | None = None, extra_header: str = "",
@@ -128,7 +150,7 @@ def _launch_codex_brain(
     )
     sess.close()
     sess.store.close()
-    full_prompt = f"{SYSTEM_PROMPT_LEAD}\n\nWorkspace: {wdir}\nRun ID: {rid} | Effort: {effort}\n{station_snap}\n{extra_header}Optional `gx_v3` MCP tools (`gx_find`, `gx_run`, `gx_exec`, `gx_fetch`, `gx_delegate`, `gx_send`, `gx_publish`) are available alongside your native shell and file tools.\n\n---\nResearch Task:\n{prompt_body}"
+    full_prompt = f"{SYSTEM_PROMPT_LEAD}\n\nWorkspace: {wdir} | Run: {rid} | Effort: {effort}\n{station_snap}\n{extra_header}\n---\nResearch Task:\n{prompt_body}"
     env = build_codex_env(codex_home=chome, extra={"GX_STEER_INBOX": str(wdir / ".gx_steer.inbox")})
     grace_s, thread_id_box, next_prompt, pending_ack_msgs, session_mode, last_rc = float(os.environ.get("GX_STEER_GRACE_SECONDS") or "1.5"), [None], full_prompt, [], None, 0
     st_watch = open_store(ws / "project.db")
@@ -144,14 +166,9 @@ def _launch_codex_brain(
             except OSError:
                 stdin_ok = False
             next_prompt, cur_turn_acks, pending_ack_msgs = None, list(pending_ack_msgs), []
-            def _pump_stream(src: Any, dst: Any) -> None:
-                for line in src:
-                    dst.write(line)
-                    dst.flush()
-                    if thread_id_box[0] is None and (tid := _parse_codex_session_id(line, "")):
-                        thread_id_box[0] = tid
-            t_out = threading.Thread(target=_pump_stream, args=(proc.stdout, sys.stdout), daemon=True)
-            t_err = threading.Thread(target=_pump_stream, args=(proc.stderr, sys.stderr), daemon=True)
+            io_lock = threading.Lock()
+            t_out = threading.Thread(target=_pump_codex_stream, args=(proc.stdout, sys.stdout, io_lock, thread_id_box), kwargs={"is_err": False}, daemon=True)
+            t_err = threading.Thread(target=_pump_codex_stream, args=(proc.stderr, sys.stderr, io_lock, thread_id_box), kwargs={"is_err": True}, daemon=True)
             t_out.start()
             t_err.start()
             first_seen, in_flight_eids, interrupted_for_steer = {}, {int(m["event_id"]) for m in cur_turn_acks}, False
@@ -224,7 +241,7 @@ def _dispatch_brain(
             codex_home=codex_home, out_file=out_file, extra_header=extra_header,
         )
     api_key = os.environ.get(str(rt.get("api_key_env") or "")) if rt.get("api_key_env") else None
-    llm = OpenAICompatibleLLM(model=str(rt["model"]), api_key=api_key, base_url=base_url or rt.get("base_url"))
+    llm = OpenAICompatibleLLM(model=str(rt["model"]), api_key=api_key, base_url=base_url or rt.get("base_url"), effort=rt.get("effort"))
     full_prompt = f"{extra_header}\n{prompt_body}".strip() if extra_header else prompt_body
     print(json.dumps(ResearchAgentLoop(sess, llm).run(full_prompt, max_turns=max_turns), ensure_ascii=False, indent=2))
     return 0

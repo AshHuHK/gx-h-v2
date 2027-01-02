@@ -1,4 +1,7 @@
 {
+  "domain": "bio",
+  "method_prefixes": ["bio-", "enzyme-", "af3", "colabfold", "protenix"],
+  "scope_tokens": ["bio", "protein", "pdb", "elisa", "enzyme", "ppi", "msa", "fold", "skempi"],
   "paths": [
     "gx_libs/gx_bio_entity_pkg/src",
     "gx_libs/_packs/gx_bio_structure",
@@ -69,7 +72,6 @@
     "结构预测": "fold structure_prediction",
     "大环": "macrocycle cyclic",
     "大环肽": "macrocycle cyclic",
-    "文献": "literature arxiv pubmed",
     "结合": "binder interface",
     "上位性": "epistasis coupling",
     "动力学": "kinetics kcat km",
@@ -105,7 +107,7 @@
       ["gx.enzyme_substrate/1", "bio.enzyme_substrate/1"],
       ["bio.structure/1", "pdb", "mmcif", "cif"],
       ["bio.sequence_fasta/1", "fasta"],
-      ["bio.msa_a3m/1", "a3m", "msa"]
+      ["bio.msa_a3m/1", "bio.msa_bundle/1", "a3m", "msa"]
     ],
     "method_slots": {
       "bio-fold": ["bio.structure/1", "bio.sequence_fasta/1", "bio.msa_a3m/1", "ligand"],

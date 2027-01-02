@@ -1,7 +1,7 @@
 """Autonomous Research AgentLoop for GX v3 (OpenAI/Kimi/DeepSeek over Clash + durable SQLite resume)."""
 from __future__ import annotations
 
-import json, os, threading, time, urllib.parse, urllib.request
+import json, os, threading, time, urllib.error, urllib.parse, urllib.request
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -15,17 +15,9 @@ from .evidence import compact_publish_receipt, fold_with_provenance, scan_all_ev
 from .session import CLASH_HTTP_PROXY, ResearchSession, sync_steer_inbox
 
 SYSTEM_PROMPT_LEAD = (
-    "You are an autonomous Principal Investigator / Scientific Lead working with GX v3. "
-    "Use native shell and editing freely, and use GX whenever managed computation, verified memory, "
-    "provenance or parallel investigation helps. "
-    "Request independent blind review only when its findings could change a scientific decision, "
-    "using deterministic checks for routine verification. "
-    "Note that blind=True seats run in a CPU-only offline sandbox (suitable for logic, statistics, "
-    "denominator, and leakage audits, not GPU or 3D molecular relaxation). "
-    "Think like a rigorous scientist: test rival hypotheses, inspect data/units/denominators directly, "
-    "preserve cross-model disagreements, and never fabricate results. "
-    "Optional gx_delegate(base='.'|'cp_...', session='resume'|'fork:<seat>') gives isolated branch workspaces, recoverable checkpoints, and warm continuation. "
-    "While detached compute runs (wait=False), you may optionally overlap blind=True audits or background competing branches and join via gx_run('wait', params={'mode':'all'})."
+    "Use native shell and editing freely; GX tools are optional. "
+    "Test rival hypotheses, check data/units/denominators directly, preserve cross-model disagreements, and never fabricate results. "
+    "Optional gx_delegate(base='.') forks a CoW branch; blind=True seats run in a CPU-only offline sandbox."
 )
 
 SYSTEM_PROMPT_BLIND = (
@@ -38,10 +30,11 @@ SYSTEM_PROMPT_BLIND = (
 class OpenAICompatibleLLM:
     """Pure-stdlib Chat Completions tool-calling client strictly routed through Clash proxy."""
 
-    def __init__(self, *, model: str, api_key: str | None = None, base_url: str | None = None, timeout_seconds: float = 180.0) -> None:
+    def __init__(self, *, model: str, api_key: str | None = None, base_url: str | None = None, effort: str | None = None, timeout_seconds: float = 180.0) -> None:
         self.model = model
         self.api_key = api_key or os.environ.get("GX_LLM_API_KEY") or os.environ.get("OPENAI_API_KEY") or os.environ.get("DEEPSEEK_API_KEY") or os.environ.get("KIMI_API_KEY") or ""
         self.base_url = (base_url or os.environ.get("GX_LLM_BASE_URL") or "https://api.openai.com/v1").rstrip("/")
+        self.effort = str(effort).strip() if effort else None
         self.timeout_seconds = float(timeout_seconds)
 
     def __call__(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], *, seat_id: str) -> dict[str, Any]:
@@ -50,15 +43,32 @@ class OpenAICompatibleLLM:
         http_p = os.environ.get("HTTP_PROXY") or os.environ.get("http_proxy") or CLASH_HTTP_PROXY
         https_p = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or http_p
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({} if host in ("localhost", "127.0.0.1", "::1") else {"http": http_p, "https": https_p}))
-        body = {
+        body: dict[str, Any] = {
             "model": self.model, "messages": messages, "tool_choice": "auto",
             "tools": [{"type": "function", "function": {"name": t["name"], "description": t.get("description", ""), "parameters": t["inputSchema"]}} for t in tools],
         }
+        if self.effort:
+            body["reasoning_effort"] = self.effort
         headers = {"Content-Type": "application/json", "Accept": "application/json", **({"Authorization": f"Bearer {self.api_key}"} if self.api_key else {})}
-        req = urllib.request.Request(url, data=json.dumps(body, ensure_ascii=False).encode("utf-8"), headers=headers, method="POST")
-        with opener.open(req, timeout=self.timeout_seconds) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        try:
+            req = urllib.request.Request(url, data=json.dumps(body, ensure_ascii=False).encode("utf-8"), headers=headers, method="POST")
+            with opener.open(req, timeout=self.timeout_seconds) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            err_body = ""
+            try:
+                err_body = exc.read().decode("utf-8", errors="ignore").lower()
+            except Exception:
+                err_body = ""
+            if exc.code == 400 and "reasoning_effort" in body and (not err_body or any(k in err_body for k in ("reasoning", "effort", "unknown", "unsupported", "unrecognized", "extra"))):
+                body.pop("reasoning_effort", None)
+                req = urllib.request.Request(url, data=json.dumps(body, ensure_ascii=False).encode("utf-8"), headers=headers, method="POST")
+                with opener.open(req, timeout=self.timeout_seconds) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+            else:
+                raise
         msg = (data.get("choices") or [{}])[0].get("message") or {}
+        usage = data.get("usage") if isinstance(data.get("usage"), Mapping) else None
         tcalls = []
         for tc in msg.get("tool_calls") or ():
             fn = tc.get("function") or {}
@@ -77,7 +87,11 @@ class OpenAICompatibleLLM:
             elif raw_args not in (None, ""):
                 parse_error = f"unsupported arguments type: {type(raw_args).__name__}"
             tcalls.append({"id": str(tc.get("id") or f"tc_{len(tcalls)}"), "name": str(fn.get("name") or ""), "arguments": parsed_args, **({"raw_arguments": raw_args} if isinstance(raw_args, str) else {}), **({"parse_error": parse_error} if parse_error else {})})
-        return {"content": str(msg.get("content") or ""), "tool_calls": tcalls, **{k: msg[k] for k in ("reasoning_content", "reasoning", "refusal") if k in msg and msg[k] is not None}}
+        return {
+            "content": str(msg.get("content") or ""), "tool_calls": tcalls,
+            **({"usage": dict(usage)} if usage else {}),
+            **{k: msg[k] for k in ("reasoning_content", "reasoning", "refusal") if k in msg and msg[k] is not None},
+        }
 
 
 class ResearchAgentLoop:
@@ -263,10 +277,10 @@ class ResearchAgentLoop:
                 return runner(child_seat_id, question, {**info, "background": False})
             if isinstance(self.llm, OpenAICompatibleLLM):
                 api_k = os.environ.get(str(route.get("api_key_env") or "")) if route.get("api_key_env") else self.llm.api_key
-                child_llm = OpenAICompatibleLLM(model=str(route["model"]), api_key=api_k, base_url=route.get("base_url") or self.llm.base_url)
+                child_llm = OpenAICompatibleLLM(model=str(route["model"]), api_key=api_k, base_url=route.get("base_url") or self.llm.base_url, effort=route.get("effort"))
             else:
                 api_k = os.environ.get(str(route.get("api_key_env") or "")) if route.get("api_key_env") else None
-                child_llm = OpenAICompatibleLLM(model=str(route["model"]), api_key=api_k, base_url=route.get("base_url"))
+                child_llm = OpenAICompatibleLLM(model=str(route["model"]), api_key=api_k, base_url=route.get("base_url"), effort=route.get("effort"))
         target_wd = Path(str(info["work_dir"])) if (not blind and info.get("work_dir")) else self.session.work_dir
         if info.get("gpu_uuids") and not blind and isinstance(child_llm, OpenAICompatibleLLM):
             from .mcp_server import _infer_provider_defaults, _run_api_child_isolated, build_codex_env
@@ -360,10 +374,15 @@ class ResearchAgentLoop:
             return True
 
         turn, last_content, tool_calls_count = 0, "", 0
+        usage_totals: dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
         while max_turns is None or turn < max_turns:
             turn += 1
             _deliver_pending()
             resp = self._call_llm(messages, tools, seat_id)
+            if isinstance(resp.get("usage"), Mapping):
+                for uk in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                    if isinstance(resp["usage"].get(uk), (int, float)):
+                        usage_totals[uk] += int(resp["usage"][uk])
             content, tcalls = str(resp.get("content") or ""), list(resp.get("tool_calls") or ())
             last_content = content
             asst_msg: dict[str, Any] = {"role": "assistant", "content": content, **{k: resp[k] for k in ("reasoning_content", "reasoning", "refusal") if k in resp and resp[k] is not None}}
@@ -429,5 +448,6 @@ class ResearchAgentLoop:
         return {
             "seat_id": seat_id, "run_id": self.session.run_id, "run_status": self.session.store.get_run(self.session.run_id)["status"],
             "turns": turn, "final_message": last_content, "tool_calls_count": tool_calls_count,
+            **({"usage": usage_totals, "tokens_used": usage_totals["total_tokens"]} if usage_totals["total_tokens"] > 0 else {}),
             "board": fold_with_provenance(self.session.store, self.session.artifacts, self.session.run_id) if not blind else None,
         }

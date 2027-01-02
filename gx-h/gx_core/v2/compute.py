@@ -1035,7 +1035,8 @@ class ComputeEngine:
         inv = outcome.get("staged_inventory") or {}
         output_blobs: list[tuple[str, Any, str | None]] = []
         integrity_error: str | None = None
-        if started and not cleanup_failed_at_exit:
+        is_cancelled = bool(outcome.get("cancelled"))
+        if started and not cleanup_failed_at_exit and not is_cancelled:
             try:
                 staged_files = self.artifacts.verify_staged_outputs(jdir / "out", inv)
                 expected_outs = set(admission.get("expected_outputs") or ())

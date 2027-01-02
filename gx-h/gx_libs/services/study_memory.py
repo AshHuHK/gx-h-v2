@@ -60,11 +60,8 @@ def _sanitize_notes(text: str) -> str:
 
 
 def _studies_dir(station_home: Path | str | None = None) -> Path | None:
-    if (
-        os.environ.get("GX_HELDOUT_RUN") == "1"
-        or os.environ.get("GX_STUDY_MEMORY") == "0"
-        or os.environ.get("GX_AUTO_REUSE") == "0"
-    ):
+    from .station_discovery import resolve_reuse_policy
+    if os.environ.get("GX_STUDY_MEMORY") == "0" or not resolve_reuse_policy()["station_memory"]:
         return None
     raw = str(station_home) if station_home is not None else (os.environ.get("GX_STATION_HOME") or "")
     if not raw.strip():

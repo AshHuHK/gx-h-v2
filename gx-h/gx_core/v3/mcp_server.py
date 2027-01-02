@@ -136,7 +136,7 @@ def _run_api_child_inproc(
     sess, _rid = open_v3_workspace(workspace, run_id=run_id, work_dir_override=(cwd if not blind else None))
     try:
         api_key = os.environ.get(str(route.get("api_key_env") or "")) if route.get("api_key_env") else None
-        llm = OpenAICompatibleLLM(model=str(route["model"]), api_key=api_key, base_url=route.get("base_url"))
+        llm = OpenAICompatibleLLM(model=str(route["model"]), api_key=api_key, base_url=route.get("base_url"), effort=route.get("effort"))
         loop = ResearchAgentLoop(sess, llm)
         out = loop.run(question, seat_id=child_seat_id, max_turns=None, wait_for_jobs=False)
         return {
@@ -243,7 +243,8 @@ def build_codex_exec_cmd(
     fwd_env = {
         k: os.environ[k]
         for k in (
-            "GX_STATION_HOME", "GX_GLOBAL_CACHE", "GX_AUTO_REUSE", "GX_HOT_WEIGHTS", "GX_STUDY_MEMORY",
+            "GX_STATION_HOME", "GX_GLOBAL_CACHE", "GX_AUTO_REUSE", "GX_JOB_CACHE", "GX_ITEM_CACHE",
+            "GX_STATION_MEMORY", "GX_HOT_WEIGHTS", "GX_STUDY_MEMORY",
             "GX_HELDOUT_RUN", "GX_GPU_LOCK_DB", "GX_PACK_PATHS", "GX_SITE_ENVIRONMENTS", "GX_MODEL_ROUTES",
             "GX_LLM_BASE_URL", "GX_DEFAULT_MODEL", "GX_DEFAULT_EFFORT", "GX_GPU_MAX_MIB", "GX_GPU_MAX_WALL_MINUTES",
             "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",

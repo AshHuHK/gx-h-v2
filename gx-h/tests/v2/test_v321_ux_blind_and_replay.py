@@ -137,9 +137,9 @@ class TestGXv321UXBlindAndReplay(unittest.TestCase):
             try:
                 # Empty gx_find surfaces skills_available!
                 empty = sess.dispatch("gx_find", {})
-                self.assertEqual(len(empty.get("skills_available") or ()), 4)
-                # Plural kind="skills" & natural skill queries work!
-                self.assertEqual(len(sess.dispatch("gx_find", {"kind": "skills"})["items"]), 4)
+                n_skills = len(sess.dispatch("gx_find", {"kind": "skills"})["items"])
+                self.assertGreaterEqual(n_skills, 5)
+                self.assertEqual(len(empty.get("skills_available") or ()), n_skills)
                 self.assertTrue(any(x.get("kind") == "skill" for x in sess.dispatch("gx_find", {"query": "skill"})["items"]))
                 self.assertTrue(any(x["id"] == "scientific-critique" for x in sess.dispatch("gx_find", {"query": "blind"})["items"]))
                 self.assertTrue(any(x["id"] == "experimental-feedback" for x in sess.dispatch("gx_find", {"query": "continuation"})["items"]))

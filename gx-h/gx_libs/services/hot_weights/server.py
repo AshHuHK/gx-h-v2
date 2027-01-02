@@ -61,6 +61,7 @@ class HotWeightsServer:
         gpu_slots_db: Path | str | None = None,
         need_mib: int = 8192,
         use_gpu: bool = True,
+        gpu_uuid: str | None = None,
         allocator: GpuAllocator | None = None,
     ) -> None:
         if handler is None and handler_factory is None:
@@ -74,6 +75,7 @@ class HotWeightsServer:
         self.idle_seconds = max(0.2, float(idle_seconds))
         self.need_mib = int(need_mib)
         self.use_gpu = bool(use_gpu)
+        self.gpu_uuid = str(gpu_uuid).strip() if gpu_uuid and str(gpu_uuid).strip() else None
         self._owns_allocator = allocator is None and self.use_gpu
         self.allocator = allocator or (
             GpuAllocator(gpu_slots_db or Path(os.environ.get("GX_GPU_LOCK_DB") or "/tmp/gx_v3_gpu_slots.db"))
@@ -128,6 +130,7 @@ class HotWeightsServer:
         lease = self.allocator.acquire(
             self.job_id,
             self.need_mib,
+            expected_uuid=self.gpu_uuid,
             owner_meta={
                 "kind": "service_lease",
                 "service": self.service_name,
@@ -365,6 +368,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--idle-seconds", type=float, default=300.0)
     ap.add_argument("--gpu-slots-db", default=None)
     ap.add_argument("--need-mib", type=int, default=8192)
+    ap.add_argument("--gpu-uuid", default=None)
     ap.add_argument("--no-gpu", action="store_true")
     args = ap.parse_args(argv)
     srv = HotWeightsServer(
@@ -375,6 +379,7 @@ def main(argv: list[str] | None = None) -> int:
         gpu_slots_db=args.gpu_slots_db,
         need_mib=args.need_mib,
         use_gpu=not args.no_gpu,
+        gpu_uuid=args.gpu_uuid,
     )
     return srv.serve_forever()
 

@@ -43,6 +43,8 @@ def norm_launch_env(env: Mapping[str, Any] | None) -> dict[str, Any]:
 
 
 def global_cache_dir() -> Path | None:
+    if os.environ.get("GX_HELDOUT_RUN") == "1":
+        return None
     raw = os.environ.get("GX_GLOBAL_CACHE")
     if raw:
         return Path(raw).expanduser().resolve()

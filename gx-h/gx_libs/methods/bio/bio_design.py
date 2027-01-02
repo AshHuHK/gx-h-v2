@@ -25,6 +25,7 @@ GX_METHOD_SPEC = {
     ],
     "outputs": [
         {"name": "designs.fasta", "object_type": "bio.sequence_fasta/1"},
+        {"name": "designs_batch.json", "object_type": "gx.batch/1"},
         {"name": "design_table.csv", "object_type": "table"},
         {"name": "summary.json", "object_type": "bio.design_summary/1"},
     ],
@@ -46,7 +47,7 @@ GX_METHOD_SPEC = {
     "method_card": {
         "family": "protein_design",
         "mechanism": "gpu_ligandmpnn_and_proteinmpnn_sequence_design",
-        "applicable_domain": {"inputs": ["pdb", "mmcif", "design", "inverse_folding", "binder", "sequence_design", "mpnn"]},
+        "applicable_domain": {"inputs": ["pdb", "mmcif", "protein", "binder", "mpnn", "proteinmpnn", "ligandmpnn", "enzyme", "antibody"]},
     },
     "input_slots": {
         "structure": {"object_type": "bio.structure/1"},
@@ -74,19 +75,23 @@ def _parse_res_set(spec: str) -> set[tuple[str, str]]:
     return out
 
 
-def _format_seq_by_chain(seq_ints: list[int], chain_letters: list[str], int_to_aa: dict[int, str]) -> str:
-    parts: list[str] = []
-    cur_ch = None
+def _chains_from_seq(seq_ints: list[int], chain_letters: list[str], int_to_aa: dict[int, str]) -> list[dict[str, str]]:
+    chains: list[dict[str, str]] = []
+    cur_ch: str | None = None
     buf: list[str] = []
     for si, ch in zip(seq_ints, chain_letters):
         if cur_ch is not None and ch != cur_ch:
-            parts.append("".join(buf))
+            chains.append({"id": cur_ch, "seq": "".join(buf), "type": "protein"})
             buf = []
         cur_ch = ch
         buf.append(int_to_aa.get(int(si), "X"))
-    if buf:
-        parts.append("".join(buf))
-    return ":".join(parts)
+    if cur_ch is not None and buf:
+        chains.append({"id": cur_ch, "seq": "".join(buf), "type": "protein"})
+    return chains
+
+
+def _format_seq_by_chain(seq_ints: list[int], chain_letters: list[str], int_to_aa: dict[int, str]) -> str:
+    return ":".join(c["seq"] for c in _chains_from_seq(seq_ints, chain_letters, int_to_aa))
 
 
 def main() -> None:
@@ -161,6 +166,7 @@ def main() -> None:
     wt_S = pdict["S"].cpu().tolist()
     designed_idx = [i for i, v in enumerate(cm) if v > 0.5]
     rows: list[dict[str, Any]] = []
+    batch_items: list[dict[str, Any]] = []
     fasta_lines: list[str] = []
     with torch.inference_mode():
         out_d = model.sample(fdict)
@@ -173,21 +179,38 @@ def main() -> None:
         rec = n_match / max(1, len(designed_idx))
         mean_lp = sum(float(lp_samp[b, i, seq_b[i]].item()) for i in designed_idx) / max(1, len(designed_idx))
         conf = math.exp(mean_lp)
-        seq_str = _format_seq_by_chain(seq_b, c_letters, INT_TO_AA)
+        chain_objs = _chains_from_seq(seq_b, c_letters, INT_TO_AA)
+        seq_str = ":".join(c["seq"] for c in chain_objs)
         muts = [f"{c_letters[i]}:{INT_TO_AA[wt_S[i]]}{r_orig[i]}{icodes[i]}{INT_TO_AA[seq_b[i]]}" for i in designed_idx if seq_b[i] != wt_S[i]]
+        did = f"design_{b + 1:03d}"
+        mut_str = "+".join(muts) if muts else "WT"
         rows.append({
-            "design_id": f"design_{b + 1:03d}",
+            "design_id": did,
             "overall_confidence": round(conf, 4),
             "seq_recovery": round(rec, 4),
             "n_designed_positions": n_designed,
             "n_mutations": len(muts),
-            "mutations": "+".join(muts) if muts else "WT",
+            "mutations": mut_str,
             "sequence": seq_str,
         })
-        fasta_lines.append(f">design_{b + 1:03d} confidence={conf:.4f} seq_rec={rec:.4f} muts={rows[-1]['mutations']}\n{seq_str}\n")
+        batch_items.append({
+            "item_id": did,
+            "chains": chain_objs,
+            "mutations": mut_str,
+            "metrics": {
+                "overall_confidence": round(conf, 4),
+                "seq_recovery": round(rec, 4),
+                "n_mutations": len(muts),
+            },
+        })
+        fasta_lines.append(f">{did} confidence={conf:.4f} seq_rec={rec:.4f} muts={mut_str}\n{seq_str}\n")
 
     elapsed = round(time.monotonic() - t0, 2)
     (args.out / "designs.fasta").write_text("".join(fasta_lines), encoding="utf-8")
+    (args.out / "designs_batch.json").write_text(
+        json.dumps({"schema": "gx.batch/1", "producer": "bio-design@1", "items": batch_items}, indent=2) + "\n",
+        encoding="utf-8",
+    )
     with (args.out / "design_table.csv").open("w", newline="", encoding="utf-8") as fh:
         w = csv.DictWriter(fh, fieldnames=["design_id", "overall_confidence", "seq_recovery", "n_designed_positions", "n_mutations", "mutations", "sequence"])
         w.writeheader()

@@ -194,6 +194,42 @@ def _launch_codex_brain(
     return last_rc
 
 
+def _dispatch_brain(
+    sess: ResearchSession,
+    *,
+    workspace: Path,
+    rid: str,
+    prompt_body: str,
+    req_model: str | None,
+    req_effort: str | None,
+    default_backend: str,
+    force_backend: str | None = None,
+    base_url: str | None = None,
+    codex_home: str | None = None,
+    out_file: str | None = None,
+    max_turns: int | None = None,
+    extra_header: str = "",
+) -> int:
+    from .mcp_server import resolve_model_route
+    rt = resolve_model_route(
+        req_model, req_effort,
+        default_effort=("max" if (force_backend or default_backend) == "codex" else "high"),
+        default_backend=default_backend,
+        force_backend=force_backend,
+    )
+    if rt["backend"] == "codex":
+        return _launch_codex_brain(
+            sess, workspace=workspace, rid=rid, prompt_body=prompt_body,
+            model=str(rt["model"]), effort=str(rt["effort"]),
+            codex_home=codex_home, out_file=out_file, extra_header=extra_header,
+        )
+    api_key = os.environ.get(str(rt.get("api_key_env") or "")) if rt.get("api_key_env") else None
+    llm = OpenAICompatibleLLM(model=str(rt["model"]), api_key=api_key, base_url=base_url or rt.get("base_url"))
+    full_prompt = f"{extra_header}\n{prompt_body}".strip() if extra_header else prompt_body
+    print(json.dumps(ResearchAgentLoop(sess, llm).run(full_prompt, max_turns=max_turns), ensure_ascii=False, indent=2))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="gx-v3", description="GX v3 Codex-Native Autonomous Scientific Research CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -214,11 +250,12 @@ def main(argv: list[str] | None = None) -> int:
     for nm in ("run", "codex-run", "status", "steer", "run-cmd", "watch"):
         ps[nm].add_argument("--run-id")
     for nm in ("codex-run", "continue"):
-        for fl, kw in (("--model", {"default": "gpt-6.3-astra"}), ("--effort", {"default": "max"}), ("--codex-home", {}), ("--out-file", {})):
+        for fl, kw in (("--model", {"default": None}), ("--effort", {"default": None}), ("--codex-home", {}), ("--out-file", {})):
             ps[nm].add_argument(fl, **kw)
     for nm, fl, kw in (
-        ("run", "--model", {"required": True}), ("run", "--base-url", {}), ("run", "--max-turns", {"type": int, "default": None}),
-        ("continue", "--from-run", {}), ("continue", "--backend", {"choices": ["codex", "api"], "default": "codex"}), ("continue", "--base-url", {}), ("continue", "--init-only", {"action": "store_true"}),
+        ("run", "--model", {"default": None}), ("run", "--effort", {"default": None}), ("run", "--base-url", {}), ("run", "--codex-home", {}), ("run", "--out-file", {}), ("run", "--max-turns", {"type": int, "default": None}),
+        ("codex-run", "--base-url", {}), ("codex-run", "--max-turns", {"type": int, "default": None}),
+        ("continue", "--from-run", {}), ("continue", "--backend", {"choices": ["codex", "api"], "default": None}), ("continue", "--base-url", {}), ("continue", "--init-only", {"action": "store_true"}),
         ("steer", "--text", {"required": True}), ("steer", "--cancel-jobs", {"action": "store_true"}),
         ("run-cmd", "--gpus", {"type": int, "default": 0}), ("run-cmd", "--bg", {"action": "store_true"}), ("run-cmd", "--cwd", {}), ("run-cmd", "--timeout", {"type": float, "default": None}), ("run-cmd", "cmd_argv", {"nargs": argparse.REMAINDER}),
         ("watch", "--interval", {"type": float, "default": 1.0}), ("watch", "--once", {"action": "store_true"}),
@@ -249,10 +286,12 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             shown_data = list(cinfo.get("ingested_data") or ()) or _ensure_materialized_acquisitions(sess)
             extra_hdr = (f"Continued From Run: {cinfo['parent_run_id']}\n" if cinfo.get("parent_run_id") else "") + _format_continue_context(sess, cinfo) + (f"Newly Sealed Follow-Up Data: {json.dumps(shown_data, ensure_ascii=False)}\n" if shown_data else "")
-            if args.backend == "codex":
-                return _launch_codex_brain(sess, workspace=Path(args.workspace), rid=rid, prompt_body=prompt_body, model=args.model, effort=args.effort, codex_home=args.codex_home, out_file=args.out_file, extra_header=extra_hdr)
-            print(json.dumps(ResearchAgentLoop(sess, OpenAICompatibleLLM(model=args.model, base_url=args.base_url)).run(f"{extra_hdr}\n{prompt_body}".strip()), ensure_ascii=False, indent=2))
-            return 0
+            return _dispatch_brain(
+                sess, workspace=Path(args.workspace), rid=rid, prompt_body=prompt_body,
+                req_model=args.model, req_effort=args.effort, default_backend=(args.backend or "codex"),
+                force_backend=args.backend, base_url=args.base_url, codex_home=args.codex_home,
+                out_file=args.out_file, extra_header=extra_hdr,
+            )
         finally:
             try:
                 sess.close()
@@ -292,12 +331,21 @@ def main(argv: list[str] | None = None) -> int:
             return 0 if out_rc.get("status") in ("SUCCEEDED", "RUNNING", "QUEUED") or out_rc.get("returncode") == 0 else 1
         extra_hdr = _format_initial_data_header(ing) if (ing := _ingest_data_files(sess, init_data_paths)) else ""
         if args.cmd == "codex-run":
-            return _launch_codex_brain(sess, workspace=Path(args.workspace), rid=rid, prompt_body=prompt_body, model=args.model, effort=args.effort, codex_home=args.codex_home, out_file=args.out_file, extra_header=extra_hdr)
+            return _dispatch_brain(
+                sess, workspace=Path(args.workspace), rid=rid, prompt_body=prompt_body,
+                req_model=args.model, req_effort=args.effort, default_backend="codex",
+                base_url=args.base_url, codex_home=args.codex_home, out_file=args.out_file,
+                max_turns=args.max_turns, extra_header=extra_hdr,
+            )
         if args.cmd == "run":
             if not prompt_body.strip() and not any(ev["kind"] == "agent.message" for ev in scan_all_events(sess.store, rid)):
                 raise SystemExit("run requires --prompt or --prompt-file for a new run")
-            print(json.dumps(ResearchAgentLoop(sess, OpenAICompatibleLLM(model=args.model, base_url=args.base_url)).run(f"{extra_hdr}\n{prompt_body}".strip(), max_turns=args.max_turns), ensure_ascii=False, indent=2))
-            return 0
+            return _dispatch_brain(
+                sess, workspace=Path(args.workspace), rid=rid, prompt_body=prompt_body,
+                req_model=args.model, req_effort=args.effort, default_backend="api",
+                base_url=args.base_url, codex_home=args.codex_home, out_file=args.out_file,
+                max_turns=args.max_turns, extra_header=extra_hdr,
+            )
     finally:
         sess.close()
         sess.store.close()

@@ -58,7 +58,7 @@ GX_METHOD_SPEC = {
     "method_card": {
         "family": "variant_scoring",
         "mechanism": "gpu_esm2_and_cached_ligandmpnn_multichain_epistasis",
-        "applicable_domain": {"inputs": ["pdb", "mmcif", "fasta", "variants", "batch", "ppi", "binding", "epistasis", "ddg", "mutant"]},
+        "applicable_domain": {"inputs": ["pdb", "mmcif", "fasta", "protein", "ppi", "epistasis", "ddg", "mutant", "esm2", "proteinmpnn", "ligandmpnn"]},
         "contract": {
             "models": "comma-separated subset of esm2_650m, esm2_3b (bf16 on CUDA), ligandmpnn, proteinmpnn, proteinmpnn_ens (4-ckpt v_48_002/010/020/030 mean)",
             "esm_mode": "both (default: emits unmasked esm2_*_llr and batched masked esm2_*_masked_llr), masked, or unmasked",
@@ -1169,9 +1169,14 @@ def _run_batch(
     hroot: Path,
     sroot: Path,
 ) -> None:
+    import shutil as _shutil
     import torch
     t0 = time.monotonic()
-    items = parse_batch_manifest(args.batch)
+    batch_ext = Path(tempfile.mkdtemp(prefix="gx_sv_batch_", dir="/tmp"))
+    try:
+        items = parse_batch_manifest(args.batch, extract_dir=batch_ext)
+    finally:
+        _shutil.rmtree(batch_ext, ignore_errors=True)
     esm_pool: dict[str, tuple[str, Any, Any, dict[str, Any]]] = {}
     mpnn_pool: dict[Any, tuple[str, Any, int, dict[Any, dict[str, Any]]]] = {}
     ckpt_loads: dict[str, int] = {}

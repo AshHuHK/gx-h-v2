@@ -83,9 +83,14 @@ class OpenAICompatibleLLM:
 class ResearchAgentLoop:
     """Turn-by-turn durable autonomous scientific brain loop with real child subagent execution & crash resume."""
 
-    def __init__(self, session: ResearchSession, llm: Callable[..., dict[str, Any]] | Any, *, issue: str = "default", system_prompt: str | None = None) -> None:
+    def __init__(self, session: ResearchSession, llm: Callable[..., dict[str, Any]] | Any, *, issue: str = "default", system_prompt: str | None = None, register_child_runner: bool = True) -> None:
         self.session, self.llm, self.issue, self.system_prompt = session, llm, issue, system_prompt or SYSTEM_PROMPT_LEAD
-        self.session.set_child_runner(self._run_child_seat)
+        if register_child_runner:
+            def _child_dispatch(sid: str, q: str, inf: dict[str, Any]) -> dict[str, Any]:
+                return self._run_child_seat(sid, q, inf)
+            if isinstance(llm, OpenAICompatibleLLM):
+                _child_dispatch._binds_gpu_lease = True  # type: ignore[attr-defined]
+            self.session.set_child_runner(_child_dispatch)
 
     def _call_llm(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], seat_id: str) -> dict[str, Any]:
         try:
@@ -241,12 +246,56 @@ class ResearchAgentLoop:
         blind, refs = bool(info.get("blind", False)), list(info.get("refs") or ())
         prompt = f"Blind review question: {question}\nBundle dir: {info['sandbox']['bundle_dir']}\nFiles: {info['sandbox']['bundle_files']}" if (blind and info.get("sandbox")) else (f"Delegated task: {question}\nAttached artifact refs: {refs}" if refs else question)
         child_llm, req_model = self.llm, info.get("model")
-        if req_model and isinstance(self.llm, OpenAICompatibleLLM) and str(req_model) != self.llm.model:
-            from .mcp_server import resolve_child_route
-            rt = resolve_child_route(str(req_model), info.get("effort"), default_model=self.llm.model, default_effort="high")
-            api_k = os.environ.get(str(rt.get("api_key_env") or "")) if rt.get("api_key_env") else self.llm.api_key
-            child_llm = OpenAICompatibleLLM(model=str(rt["model"]), api_key=api_k, base_url=rt.get("base_url") or self.llm.base_url)
+        route: dict[str, Any] | None = None
+        if req_model:
+            from .mcp_server import make_codex_child_runner, resolve_model_route
+            def_m = self.llm.model if isinstance(self.llm, OpenAICompatibleLLM) else None
+            def_bk = "api" if isinstance(self.llm, OpenAICompatibleLLM) else "codex"
+            route = resolve_model_route(str(req_model), info.get("effort"), default_model=def_m, default_effort="high", default_backend=def_bk)
+            if route["backend"] == "codex":
+                runner = make_codex_child_runner(
+                    workspace=self.session.store.path.parent,
+                    run_id=self.session.run_id,
+                    model=str(route["model"]),
+                    effort=str(route["effort"]),
+                    work_dir=self.session.work_dir,
+                )
+                return runner(child_seat_id, question, {**info, "background": False})
+            if isinstance(self.llm, OpenAICompatibleLLM):
+                api_k = os.environ.get(str(route.get("api_key_env") or "")) if route.get("api_key_env") else self.llm.api_key
+                child_llm = OpenAICompatibleLLM(model=str(route["model"]), api_key=api_k, base_url=route.get("base_url") or self.llm.base_url)
+            else:
+                api_k = os.environ.get(str(route.get("api_key_env") or "")) if route.get("api_key_env") else None
+                child_llm = OpenAICompatibleLLM(model=str(route["model"]), api_key=api_k, base_url=route.get("base_url"))
         target_wd = Path(str(info["work_dir"])) if (not blind and info.get("work_dir")) else self.session.work_dir
+        if info.get("gpu_uuids") and not blind and isinstance(child_llm, OpenAICompatibleLLM):
+            from .mcp_server import _infer_provider_defaults, _run_api_child_isolated, build_codex_env
+            hroot = Path(__file__).resolve().parents[2]
+            _def_u, def_k = _infer_provider_defaults(child_llm.model)
+            eff_route = {
+                "backend": "api",
+                "model": child_llm.model,
+                "effort": str((route or {}).get("effort") or info.get("effort") or "high"),
+                "base_url": (route or {}).get("base_url") or child_llm.base_url,
+                "api_key_env": (route or {}).get("api_key_env") or def_k,
+            }
+            spec_doc = {
+                "workspace": str(self.session.store.path.parent.resolve()),
+                "run_id": self.session.run_id,
+                "seat_id": child_seat_id,
+                "prompt": prompt,
+                "work_dir": str(target_wd.resolve()),
+                "blind": False,
+                "route": eff_route,
+                "opened_event_id": info.get("event_id"),
+                **({"gpu_lease": info["gpu_lease"]} if info.get("gpu_lease") else {}),
+            }
+            return _run_api_child_isolated(
+                spec_doc=spec_doc,
+                env=build_codex_env(extra={"CUDA_VISIBLE_DEVICES": str(info["gpu_uuids"])}),
+                py_path=f"{hroot.parent}:{hroot}",
+                cwd=target_wd,
+            )
         if (info.get("background") and threading.current_thread() is not threading.main_thread()) or (target_wd != self.session.work_dir):
             bg_store = open_store(self.session.store.path)
             try:
@@ -255,13 +304,13 @@ class ResearchAgentLoop:
                 bg_eng = ComputeEngine(bg_store, bg_arts, bg_bud, self.session.engine.jobs_root, verifier_registry=self.session.engine.verifier_registry, gpu_allocator=bg_gpu, limits_provider=v3_limits_provider)
                 bg_sess = ResearchSession(bg_store, bg_arts, bg_bud, bg_eng, run_id=self.session.run_id, work_dir=target_wd, budget_ref=self.session.budget_ref, catalog=None, blind_root=self.session._blind_root, fetch_transport=self.session._fetch_transport, unshare_bin=self.session._unshare_bin)
                 try:
-                    return ResearchAgentLoop(bg_sess, child_llm, issue=self.issue, system_prompt=self.system_prompt).run(prompt, seat_id=child_seat_id, max_turns=None, wait_for_jobs=False)
+                    return ResearchAgentLoop(bg_sess, child_llm, issue=self.issue, system_prompt=self.system_prompt, register_child_runner=False).run(prompt, seat_id=child_seat_id, max_turns=None, wait_for_jobs=False)
                 finally:
                     bg_sess.close()
             finally:
                 bg_store.close()
         if child_llm is not self.llm:
-            return ResearchAgentLoop(self.session, child_llm, issue=self.issue, system_prompt=self.system_prompt).run(prompt, seat_id=child_seat_id, max_turns=None, wait_for_jobs=False)
+            return ResearchAgentLoop(self.session, child_llm, issue=self.issue, system_prompt=self.system_prompt, register_child_runner=False).run(prompt, seat_id=child_seat_id, max_turns=None, wait_for_jobs=False)
         return self.run(prompt, seat_id=child_seat_id, max_turns=None, wait_for_jobs=False)
 
     def cancel_active_jobs(self, *, reason: str = "pi_urgent_cancel") -> dict[str, Any]:
@@ -327,14 +376,17 @@ class ResearchAgentLoop:
                     continue
                 if not blind and seat_id == "lead" and wait_for_jobs and self._has_in_flight_work():
                     deadline, woke = ((time.monotonic() + float(idle_wait_seconds)) if idle_wait_seconds is not None else None), False
+                    cur_sleep = max(0.05, min(float(poll_interval_seconds), 0.5))
                     while deadline is None or time.monotonic() < deadline:
-                        time.sleep(min(float(poll_interval_seconds), 0.5))
+                        rem = (deadline - time.monotonic()) if deadline is not None else cur_sleep
+                        time.sleep(min(cur_sleep, max(0.01, rem)))
                         if _deliver_pending():
                             woke = True
                             break
                         if not self._has_in_flight_work():
                             woke = _deliver_pending()
                             break
+                        cur_sleep = min(cur_sleep * 1.5, 5.0)
                     if woke:
                         continue
                 break

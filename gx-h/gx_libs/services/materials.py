@@ -220,19 +220,8 @@ def _extract_pdf_page_images(page: Any) -> list[tuple[str, bytes, str | None]]:
 
 
 def _load_domain_previewers() -> dict[str, str]:
-    out, ddir = {}, Path(__file__).resolve().parents[2] / "gx_libs" / "domains"
-    if not ddir.is_dir():
-        return out
-    for p in sorted(ddir.glob("*.json")):
-        try:
-            doc = strict_json_loads(p.read_bytes(), require_object=True)
-        except Exception:
-            continue
-        for ext, target in (doc.get("previewers") or {}).items():
-            if isinstance(target, str) and ":" in target:
-                k = str(ext).strip().lower()
-                out[k if k.startswith(".") else f".{k}"] = target.strip()
-    return out
+    from gx_libs.services.station_discovery import domain_previewers
+    return domain_previewers()
 
 
 def _run_domain_previewer(path: Path, *, query: str | None, max_image_bytes: int) -> dict[str, Any] | None:
@@ -242,6 +231,11 @@ def _run_domain_previewer(path: Path, *, query: str | None, max_image_bytes: int
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", mod_name) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", fn_name):
         return None
     try:
+        import sys as _sys
+        from gx_libs.services.station_discovery import domain_library_paths
+        for lp in domain_library_paths():
+            if lp not in _sys.path:
+                _sys.path.append(lp)
         res = getattr(importlib.import_module(mod_name), fn_name)(path, query=query, max_image_bytes=max_image_bytes)
         return dict(res) if isinstance(res, Mapping) else None
     except Exception:

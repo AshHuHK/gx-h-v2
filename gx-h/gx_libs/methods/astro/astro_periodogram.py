@@ -36,7 +36,7 @@ GX_METHOD_SPEC = {
     "method_card": {
         "family": "timeseries_periodicity",
         "mechanism": "lomb_scargle_and_window_alias_rejection",
-        "applicable_domain": {"inputs": ["lightcurve", "astro", "timeseries", "periodogram", "frequency", "alias", "csv"]},
+        "applicable_domain": {"inputs": ["lightcurve", "astro", "timeseries", "periodogram", "frequency", "alias", "exoplanet", "tess"]},
     },
     "input_slots": {
         "lightcurve": {"object_type": "astro.lightcurve/1"},

@@ -36,7 +36,7 @@ GX_METHOD_SPEC = {
     "description": "PyRosetta ref2015/beta_nov16 CRN ddG_bind (6-term/cart) & GNINA 3D-CNN protein-ligand docking.",
     "env_id": "gx-rosetta-mcp",
     "inputs": [
-        {"role": "structure", "required": True},
+        {"role": "structure", "required": False},
         {"role": "variants", "required": False},
         {"role": "ligands", "required": False},
         {"role": "autobox_ligand", "required": False},
@@ -62,7 +62,14 @@ GX_METHOD_SPEC = {
         "device": "cpu",
         "seed": 42,
     },
-    "resources": {"cpu_threads": 16, "memory_mib": 49152, "wall_seconds": 900},
+    "resources": {
+        "cpu_threads": "auto",
+        "cpu_min": 4,
+        "cpu_max": 64,
+        "memory_mib": 49152,
+        "memory_per_cpu_mib": 1536,
+        "wall_seconds": 900,
+    },
     "gpu_resources": {
         "gpu": {"count": 1, "memory_mib": 8192, "scope": "physics_docking"},
         "cpu_threads": 4,
@@ -72,9 +79,9 @@ GX_METHOD_SPEC = {
     "method_card": {
         "family": "physics_energy",
         "mechanism": "pyrosetta_all_atom_ddg_and_gnina_cnn_docking",
-        "applicable_domain": {"inputs": ["pdb", "mmcif", "ppi", "interface", "binding", "ddg", "epistasis", "ligand", "dock", "docking", "gnina", "pyrosetta", "cartesian", "smiles", "batch"]},
+        "applicable_domain": {"inputs": ["pdb", "mmcif", "ppi", "protein", "ddg", "epistasis", "ligand", "dock", "docking", "gnina", "pyrosetta", "cartesian", "smiles"]},
         "contract": {
-            "protocols": "pyrosetta_ddg (local repacking), pyrosetta_cart (Cartesian backbone+sidechain relaxation), pyrosetta_interface (WT audit), gnina_dock (GPU 3D-CNN docking)",
+            "protocols": "pyrosetta_ddg (local repacking), pyrosetta_cart (Cartesian backbone+sidechain relaxation), pyrosetta_interface (single or multi-structure folded_batch.tar interface audit), gnina_dock (GPU 3D-CNN docking)",
             "scorefxn": "ref2015 (default, fast) or beta_nov16; premin_wt=true caches Cα-restrained WT pre-minimization; pack_separated=false (default, ~10x faster rigid frozen interface; set true for IAM unbound repacking + dSASA)",
             "partner_chains": "group1_group2 underscore format (e.g. 'A_B' or 'ABC_DE'); auto-computes intra-partner sub-interface ddg_intrapartner_reu when a group has >=2 chains",
             "variant_syntax": "Ch:WTposMT joined by '+' for multi-mutants; CSV columns 'mutations' or 'variant_id' supported",
@@ -514,7 +521,338 @@ def _sample_sd(vals: list[float]) -> float:
     return math.sqrt(sum((v - mu) ** 2 for v in vals) / (n - 1))
 
 
+def _convert_cifs_to_pdbs(pairs: list[tuple[Path, Path]]) -> dict[Path, str]:
+    """Convert one or more mmCIF files to PDB (direct gemmi if available, else one batched subprocess)."""
+    if not pairs:
+        return {}
+    errs: dict[Path, str] = {}
+    try:
+        import gemmi
+        for src, dst in pairs:
+            try:
+                gemmi.read_structure(str(src)).write_pdb(str(dst))
+            except Exception as exc:
+                errs[src] = f"{type(exc).__name__}: {exc}"
+        return errs
+    except Exception:
+        pass
+    cyc_py = _science_root() / "conda/envs/gx-cycpep-tools/bin/python"
+    payload = json.dumps([[str(s), str(d)] for s, d in pairs])
+    script = (
+        "import json, sys, gemmi\n"
+        "errs = {}\n"
+        "for s, d in json.loads(sys.stdin.read()):\n"
+        "    try:\n"
+        "        gemmi.read_structure(s).write_pdb(d)\n"
+        "    except Exception as exc:\n"
+        "        errs[s] = f'{type(exc).__name__}: {exc}'\n"
+        "print(json.dumps(errs))\n"
+    )
+    proc = subprocess.run([str(cyc_py), "-B", "-c", script], input=payload, capture_output=True, text=True)
+    if proc.returncode != 0:
+        msg = f"mmCIF->PDB batch conversion failed: {proc.stderr.strip()}"
+        return {src: msg for src, _ in pairs}
+    raw_errs = json.loads(proc.stdout.strip() or "{}")
+    return {Path(k): str(v) for k, v in raw_errs.items()}
+
+
+def _filter_partner_pdb(src_pdb: Path, dst_pdb: Path, partner_chains: str) -> Path:
+    if "_" not in partner_chains:
+        return src_pdb
+    g1_raw, g2_raw = partner_chains.split("_", 1)
+    g1_list = list(dict.fromkeys(c for c in g1_raw if c.strip()))
+    g2_list = list(dict.fromkeys(c for c in g2_raw if c.strip()))
+    if not g1_list or not g2_list:
+        raise ValueError(f"partner_chains {partner_chains!r} requires non-empty chain groups on both sides of '_'")
+    if set(g1_list) & set(g2_list):
+        raise ValueError(f"partner_chains {partner_chains!r} has overlapping chain(s): {sorted(set(g1_list) & set(g2_list))}")
+    src_lines = src_pdb.read_text(encoding="utf-8", errors="replace").splitlines()
+    present_ch = {ln[21:22].strip() for ln in src_lines if ln.startswith(("ATOM  ", "HETATM")) and ln[21:22].strip()}
+    if present_ch:
+        missing_ch = [c for c in (*g1_list, *g2_list) if c not in present_ch]
+        if missing_ch:
+            raise ValueError(f"partner_chains {partner_chains!r} references chain(s) {missing_ch} absent from structure ({sorted(present_ch)})")
+    keep = set(g1_list) | set(g2_list)
+    lines = [
+        ln for ln in src_lines
+        if (not ln.startswith(("ATOM  ", "HETATM")))
+        or (ln[21:22].strip() in keep and ln[17:20].strip() not in ("HOH", "WAT"))
+    ]
+    dst_pdb.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return dst_pdb
+
+
+def _run_pyrosetta_multi_structure_batch(
+    args: argparse.Namespace,
+    batch_items: list[dict[str, Any]],
+    *,
+    scorefxn: str,
+    want_premin: bool,
+    want_pack_sep: bool,
+    n_reps: int,
+    t0: float,
+) -> dict[str, Any]:
+    """Parallel multi-structure `pyrosetta_interface` batch evaluator (e.g. consuming `folded_batch.tar`)."""
+    import shutil as _shutil
+
+    if "_" not in str(args.partner_chains or ""):
+        raise ValueError(f"pyrosetta_interface requires partner_chains in 'G1_G2' format (e.g. 'A_B' or 'E_I'), got {args.partner_chains!r}")
+    work_dir = Path(tempfile.mkdtemp(prefix="gx_pe_multi_", dir="/tmp"))
+    try:
+        code_sha = code_fingerprint([Path(__file__), Path(__file__).with_name("_item_cache.py")])
+        origin_lists: list[list[dict[str, Any]]] = []
+        pending_ic_store: dict[str, dict[str, Any]] = {}
+        item_states: list[dict[str, Any]] = []
+        cif_pairs: list[tuple[Path, Path]] = []
+        cif_state_map: dict[Path, list[dict[str, Any]]] = {}
+
+        for it in batch_items:
+            idx_b, iid = int(it["_index"]), str(it["item_id"])
+            sp_raw = str(it.get("structure_path") or "").strip()
+            st: dict[str, Any] = {
+                "item_id": iid, "index": idx_b, "status": "PENDING", "error": None,
+                "src_path": Path(sp_raw) if sp_raw else None, "pdb_path": None,
+                "raw_pdb_sha": None, "eff_pdb_sha": None,
+            }
+            if not sp_raw or not Path(sp_raw).is_file():
+                st["status"] = "FAILED"
+                st["error"] = f"FileNotFoundError: missing structure_path {sp_raw!r}"
+            elif Path(sp_raw).suffix.lower() in (".cif", ".mmcif"):
+                dst_p = work_dir / f"conv_{idx_b:06d}.pdb"
+                cif_pairs.append((Path(sp_raw), dst_p))
+                cif_state_map.setdefault(Path(sp_raw), []).append(st)
+                st["conv_pdb"] = dst_p
+            else:
+                st["conv_pdb"] = Path(sp_raw)
+            item_states.append(st)
+
+        cif_errs = _convert_cifs_to_pdbs(cif_pairs)
+        for src_p, err_s in cif_errs.items():
+            for st_e in cif_state_map.get(src_p, ()):
+                st_e["status"] = "FAILED"
+                st_e["error"] = err_s
+
+        for st in item_states:
+            if st["status"] != "PENDING":
+                continue
+            try:
+                clean_p = work_dir / f"clean_{st['index']:06d}.pdb"
+                st["pdb_path"] = _filter_partner_pdb(st["conv_pdb"], clean_p, args.partner_chains)
+                st["raw_pdb_sha"] = hashlib.sha256(st["pdb_path"].read_bytes()).hexdigest()
+            except Exception as exc:
+                st["status"] = "FAILED"
+                st["error"] = f"{type(exc).__name__}: {exc}"
+
+        req_w = int(getattr(args, "workers", 0) or 0)
+        auto_w = _effective_cpu_count()
+        eff_workers = 1
+        premin_cache_hits = 0
+
+        valid_states = [s for s in item_states if s["status"] == "PENDING"]
+        if want_premin and valid_states:
+            pm_keys = [
+                compute_item_key("bio-physics-energy@1", {
+                    "kind": "premin_wt", "prep_ver": 1, "code_sha": code_sha,
+                    "pdb_sha256": s["raw_pdb_sha"], "scorefxn": scorefxn,
+                    "cartesian": False, "pose_seed": int(args.seed),
+                })
+                for s in valid_states
+            ]
+            pm_hits, pm_origins = lookup_items("bio-physics-energy@1", pm_keys)
+            if pm_origins:
+                origin_lists.append(pm_origins)
+            miss_states: list[tuple[dict[str, Any], str]] = []
+            for s, pk in zip(valid_states, pm_keys):
+                if pk in pm_hits and isinstance(pm_hits[pk].get("pdb_gz_b64"), str):
+                    pm_text = gzip.decompress(base64.b64decode(pm_hits[pk]["pdb_gz_b64"].encode("ascii"))).decode("utf-8")
+                    pm_p = work_dir / f"premin_{s['index']:06d}.pdb"
+                    pm_p.write_text(pm_text, encoding="utf-8")
+                    s["pdb_path"] = pm_p
+                    premin_cache_hits += 1
+                else:
+                    miss_states.append((s, pk))
+            if miss_states:
+                uniq_pm_keys: list[str] = []
+                uniq_pm_tasks: list[dict[str, Any]] = []
+                seen_pk: set[str] = set()
+                for s, pk in miss_states:
+                    if pk not in seen_pk:
+                        seen_pk.add(pk)
+                        uniq_pm_keys.append(pk)
+                        uniq_pm_tasks.append({"pdb_path": str(s["pdb_path"]), "scorefxn": scorefxn, "cartesian": False, "pose_seed": int(args.seed)})
+                pm_w = max(1, min(req_w if req_w > 0 else auto_w, auto_w, len(uniq_pm_tasks)))
+                eff_workers = max(eff_workers, pm_w)
+                # Always run PyRosetta premin in forked worker(s) so parent NEVER initializes PyRosetta before later fork!
+                with ProcessPoolExecutor(max_workers=pm_w, mp_context=multiprocessing.get_context("fork")) as ex:
+                    pm_res_list = list(ex.map(_premin_wt_worker, uniq_pm_tasks))
+                pm_by_key = dict(zip(uniq_pm_keys, pm_res_list))
+                for s, pk in miss_states:
+                    res = pm_by_key[pk]
+                    if res.get("status") == "SUCCEEDED" and res.get("pdb_text"):
+                        pm_text = str(res["pdb_text"])
+                        pm_p = work_dir / f"premin_{s['index']:06d}.pdb"
+                        pm_p.write_text(pm_text, encoding="utf-8")
+                        s["pdb_path"] = pm_p
+                        pending_ic_store[pk] = {
+                            "pdb_gz_b64": base64.b64encode(gzip.compress(pm_text.encode("utf-8"), mtime=0)).decode("ascii"),
+                        }
+                    else:
+                        s["status"] = "FAILED"
+                        s["error"] = f"WT pre-minimization failed: {res.get('error') or 'unknown error'}"
+
+        unit_tasks: list[dict[str, Any]] = []
+        unit_keys: list[str] = []
+        for s in item_states:
+            if s["status"] != "PENDING":
+                continue
+            s["eff_pdb_sha"] = hashlib.sha256(s["pdb_path"].read_bytes()).hexdigest()
+            for rep_i in range(n_reps):
+                t_u = {
+                    "pdb_path": str(s["pdb_path"]), "partner_chains": args.partner_chains,
+                    "scorefxn": scorefxn, "pack_separated": want_pack_sep,
+                    "repack_radius": float(args.repack_radius),
+                    "replicates": 1, "rep_idx": rep_i,
+                    "seed": int(args.seed), "pose_seed": int(args.seed),
+                    "variant_id": s["item_id"], "seed_key": "__GX_CANON_WT_BASE__",
+                    "pts": [], "ref_repack_pts": [], "cartesian": False,
+                    "_item_idx": s["index"],
+                }
+                k_u = compute_item_key("bio-physics-energy@1", {
+                    "kind": "rep_eval", "code_sha": code_sha, "protocol": args.protocol,
+                    "scorefxn": scorefxn, "premin_wt": want_premin, "pack_separated": want_pack_sep,
+                    "pdb_sha256": s["eff_pdb_sha"], "partner_chains": args.partner_chains,
+                    "repack_radius": float(args.repack_radius), "rep_idx": rep_i,
+                    "seed": int(args.seed), "pose_seed": int(args.seed),
+                    "seed_key": "__GX_CANON_WT_BASE__", "cartesian": False,
+                    "is_matched_wt": False, "pts": [], "ref_repack_pts": [],
+                })
+                unit_tasks.append(t_u)
+                unit_keys.append(k_u)
+
+        ic_hits, rep_origins = lookup_items("bio-physics-energy@1", unit_keys)
+        if rep_origins:
+            origin_lists.append(rep_origins)
+
+        unique_missed_keys: list[str] = []
+        unique_missed_tasks: list[dict[str, Any]] = []
+        seen_miss: set[str] = set()
+        for k_t, t in zip(unit_keys, unit_tasks):
+            if k_t not in ic_hits and k_t not in seen_miss:
+                seen_miss.add(k_t)
+                unique_missed_keys.append(k_t)
+                unique_missed_tasks.append(t)
+
+        fresh_by_key: dict[str, dict[str, Any]] = {}
+        if unique_missed_tasks:
+            ev_w = max(1, min(req_w if req_w > 0 else auto_w, auto_w, len(unique_missed_tasks)))
+            eff_workers = max(eff_workers, ev_w)
+            if ev_w > 1:
+                with ProcessPoolExecutor(max_workers=ev_w, mp_context=multiprocessing.get_context("fork")) as ex:
+                    fresh_list = list(ex.map(_eval_pyrosetta_worker, unique_missed_tasks))
+            else:
+                fresh_list = [_eval_pyrosetta_worker(t) for t in unique_missed_tasks]
+            for k_m, r_m in zip(unique_missed_keys, fresh_list):
+                fresh_by_key[k_m] = r_m
+                if r_m.get("status") == "SUCCEEDED":
+                    pending_ic_store[k_m] = {rk: rv for rk, rv in r_m.items() if rk not in ("variant_id", "_item_idx", "rep_idx")}
+
+        reps_by_idx: dict[int, dict[int, dict[str, Any]]] = {}
+        all_unit_ok = True
+        for k_t, t in zip(unit_keys, unit_tasks):
+            src_row = ic_hits[k_t] if k_t in ic_hits else fresh_by_key[k_t]
+            row_u = {**src_row, "variant_id": t["variant_id"], "rep_idx": int(t["rep_idx"])}
+            if row_u.get("status") != "SUCCEEDED":
+                all_unit_ok = False
+            reps_by_idx.setdefault(int(t["_item_idx"]), {})[int(t["rep_idx"])] = row_u
+
+        rows: list[dict[str, Any]] = []
+        brecs: list[dict[str, Any]] = []
+        n_failed = 0
+        for s in item_states:
+            idx_b, iid = int(s["index"]), str(s["item_id"])
+            if s["status"] != "PENDING":
+                n_failed += 1
+                row_r = {"variant_id": iid, "status": "FAILED", "error": s["error"] or "failed"}
+            else:
+                rmap = reps_by_idx.get(idx_b, {})
+                rep_rows = [rmap[r] for r in range(n_reps) if r in rmap]
+                bad = next((r for r in rep_rows if r.get("status") != "SUCCEEDED"), None)
+                if len(rep_rows) != n_reps or bad is not None:
+                    n_failed += 1
+                    row_r = {"variant_id": iid, "status": "FAILED", "error": (bad or {}).get("error") or "replicate failed"}
+                else:
+                    row_r = {"variant_id": iid, "status": "SUCCEEDED"}
+                    num_keys = [k for k in rep_rows[0] if k not in ("variant_id", "status", "n_mutations", "rep_idx", "error") and isinstance(rep_rows[0].get(k), (int, float))]
+                    for nk in num_keys:
+                        if all(isinstance(r.get(nk), (int, float)) for r in rep_rows):
+                            vals = [float(r[nk]) for r in rep_rows]
+                            row_r[nk] = round(sum(vals) / len(vals), 4)
+                            if n_reps >= 2 and nk in ("dg_separated", "dg_frozen"):
+                                row_r[f"{nk}_sd"] = round(_sample_sd(vals), 4)
+            rows.append(row_r)
+            idir = item_out_dir(args.out, idx_b)
+            (idir / "energy.json").write_text(json.dumps(row_r, indent=2) + "\n", encoding="utf-8")
+            rec_b: dict[str, Any] = {
+                "item_id": iid, "index": idx_b, "status": row_r["status"],
+                "seed": int(args.seed), "item_dir": f"items/{idx_b:06d}",
+            }
+            if row_r["status"] == "SUCCEEDED":
+                m_keys = ("dg_separated", "dg_separated_sd", "dg_frozen", "dg_frozen_sd", "total_score", "dsasa", "delta_unsat_hbonds", "e_fa_atr", "e_fa_rep", "e_fa_sol", "e_fa_elec", "e_hbond_sc", "e_hbond_bb_sc")
+                rec_b["metrics"] = {k: row_r[k] for k in m_keys if isinstance(row_r.get(k), (int, float))}
+            else:
+                rec_b["error"] = row_r.get("error") or "failed"
+            brecs.append(rec_b)
+
+        if pending_ic_store and n_failed == 0 and all_unit_ok:
+            store_items("bio-physics-energy@1", pending_ic_store)
+
+        cols = [
+            "variant_id", "status", "dg_separated", "dg_separated_sd", "dg_frozen", "dg_frozen_sd",
+            "total_score", "dsasa", "delta_unsat_hbonds",
+            "e_fa_atr", "e_fa_rep", "e_fa_sol", "e_fa_elec", "e_hbond_sc", "e_hbond_bb_sc", "error",
+        ]
+        cols = [c for c in cols if any(c in r for r in rows)]
+        with (args.out / "energies.csv").open("w", newline="", encoding="utf-8") as fh:
+            w = csv.DictWriter(fh, fieldnames=cols)
+            w.writeheader()
+            for r in rows:
+                w.writerow({c: r.get(c, "") for c in cols})
+
+        item_cache_origins = merge_origins(origin_lists)
+        item_cache_hits = sum(len(o.get("item_keys") or ()) for o in item_cache_origins)
+        elapsed = round(time.monotonic() - t0, 2)
+        succ_rows = [r for r in rows if r.get("status") == "SUCCEEDED" and isinstance(r.get("dg_separated"), (int, float))]
+        best_row = min(succ_rows, key=lambda r: float(r["dg_separated"])) if succ_rows else None
+        units_note = f"PyRosetta {scorefxn} scores are in Rosetta Energy Units (REU), not calibrated experimental kcal/mol."
+        return write_batch_outputs(
+            args.out, method="bio-physics-energy@1", protocol="pyrosetta_interface_multi_structure",
+            warm_state="warm_verified", records=brecs,
+            extra_summary={
+                "partner_chains": args.partner_chains,
+                "scorefxn": scorefxn,
+                "premin_wt": want_premin,
+                "premin_cache_hits": premin_cache_hits,
+                "pack_separated": want_pack_sep,
+                "binding_mode": "repacked_separated" if want_pack_sep else "rigid_frozen_interface",
+                "workers_used": eff_workers,
+                "energies_csv_columns": cols,
+                "units_note": units_note,
+                "item_cache_hits": item_cache_hits,
+                **({"item_cache_origins": item_cache_origins} if item_cache_origins else {}),
+                "gx_metrics": {
+                    **({"best_dg_separated_reu": round(float(best_row["dg_separated"]), 3), "best_item_id": best_row["variant_id"]} if best_row else {}),
+                    "elapsed_s": elapsed,
+                    "item_cache_hits": item_cache_hits,
+                },
+            },
+        )
+    finally:
+        _shutil.rmtree(work_dir, ignore_errors=True)
+
+
 def _run_pyrosetta_protocol(args: argparse.Namespace) -> dict[str, Any]:
+    import shutil as _shutil
+
     t0 = time.monotonic()
     scorefxn = str(getattr(args, "scorefxn", "ref2015") or "ref2015").strip().lower()
     if scorefxn not in ("ref2015", "beta_nov16"):
@@ -523,6 +861,46 @@ def _run_pyrosetta_protocol(args: argparse.Namespace) -> dict[str, Any]:
     want_premin = bool(getattr(args, "premin_wt", False)) and args.protocol in ("pyrosetta_ddg", "pyrosetta_cart", "pyrosetta_interface")
     want_pack_sep = True if args.protocol == "pyrosetta_interface" else bool(getattr(args, "pack_separated", False))
     n_reps = max(1, int(getattr(args, "replicates", 1) or 1))
+
+    batch_extract_dir: Path | None = None
+    batch_items: list[dict[str, Any]] | None = None
+    if args.batch and args.batch.is_file():
+        batch_extract_dir = Path(tempfile.mkdtemp(prefix="gx_pe_batch_", dir="/tmp"))
+        try:
+            batch_items = parse_batch_manifest(args.batch, extract_dir=batch_extract_dir)
+        except Exception:
+            _shutil.rmtree(batch_extract_dir, ignore_errors=True)
+            raise
+    try:
+        has_per_item_struct = bool(batch_items) and any(isinstance(it.get("structure_path"), str) and it["structure_path"].strip() for it in batch_items)
+        if has_per_item_struct:
+            if args.protocol != "pyrosetta_interface":
+                raise ValueError("Multi-structure --batch (with per-item structure_path) requires --protocol pyrosetta_interface")
+            return _run_pyrosetta_multi_structure_batch(
+                args, batch_items, scorefxn=scorefxn, want_premin=want_premin, want_pack_sep=want_pack_sep, n_reps=n_reps, t0=t0,
+            )
+        if not args.structure or not args.structure.is_file():
+            raise ValueError("--structure is required unless --batch provides per-item structure_path with --protocol pyrosetta_interface")
+        return _run_pyrosetta_single_structure(
+            args, batch_items=batch_items, scorefxn=scorefxn, use_cart=use_cart,
+            want_premin=want_premin, want_pack_sep=want_pack_sep, n_reps=n_reps, t0=t0,
+        )
+    finally:
+        if batch_extract_dir is not None:
+            _shutil.rmtree(batch_extract_dir, ignore_errors=True)
+
+
+def _run_pyrosetta_single_structure(
+    args: argparse.Namespace,
+    *,
+    batch_items: list[dict[str, Any]] | None,
+    scorefxn: str,
+    use_cart: bool,
+    want_premin: bool,
+    want_pack_sep: bool,
+    n_reps: int,
+    t0: float,
+) -> dict[str, Any]:
 
     # Convert mmCIF -> PDB (using gemmi in gx-cycpep-tools) and keep ONLY partner chains if partner_chains specified
     pdb_in = args.structure
@@ -612,7 +990,6 @@ def _run_pyrosetta_protocol(args: argparse.Namespace) -> dict[str, Any]:
 
         eff_pdb_sha = hashlib.sha256(pdb_in.read_bytes()).hexdigest()
 
-        batch_items = parse_batch_manifest(args.batch) if (args.batch and args.batch.is_file()) else None
         pre_failed: list[dict[str, Any]] = []
         variants: list[tuple[str, list[dict[str, Any]]]] = []
         item_meta_by_vid: dict[str, tuple[int, str, int]] = {}
@@ -980,11 +1357,14 @@ def _run_gnina_protocol(args: argparse.Namespace) -> dict[str, Any]:
                 for i, row in enumerate(rdr, 1):
                     lig_items.append((str(row.get(ic) or f"lig_{i}"), str(row[sc]).strip(), None))
     if args.batch and args.batch.is_file():
-        for it in parse_batch_manifest(args.batch):
-            lig_items.append((str(it["item_id"]), str(it.get("smiles") or it.get("ligand_smiles") or "").strip(), None))
+        for it in parse_batch_manifest(args.batch, extract_dir=work / "batch_in"):
+            fp_raw = str(it.get("file_path") or "").strip()
+            lig_items.append((str(it["item_id"]), str(it.get("smiles") or it.get("ligand_smiles") or "").strip(), Path(fp_raw) if fp_raw else None))
     if not lig_items:
         raise ValueError("gnina_dock requires --ligand-smiles, --ligands, or --batch")
 
+    if not args.structure or not args.structure.is_file():
+        raise ValueError("gnina_dock requires --structure")
     rec_pdb = args.structure
     if rec_pdb.suffix.lower() in (".cif", ".mmcif"):
         rec_pdb = work / "receptor.pdb"
@@ -1129,7 +1509,7 @@ def _parse_bool_arg(v: Any) -> bool:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--structure", required=True, type=Path)
+    ap.add_argument("--structure", type=Path, default=None)
     ap.add_argument("--variants", type=Path, default=None)
     ap.add_argument("--ligands", type=Path, default=None)
     ap.add_argument("--autobox-ligand", type=Path, default=None)

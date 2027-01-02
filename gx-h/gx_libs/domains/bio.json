@@ -31,9 +31,6 @@
     "smi": ["smi", "ligand"],
     "a3m": ["a3m", "msa"]
   },
-  "suffix_aliases": {
-    "ase": "enzyme"
-  },
   "request_seed_patches": [
     {
       "role": "request",

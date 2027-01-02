@@ -8,6 +8,9 @@ Outputs `.a3m` files directly consumable by `bio-fold@1`, plus per-position cons
 from __future__ import annotations
 
 import argparse
+import base64
+import gzip
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -16,6 +19,8 @@ import shutil
 import subprocess
 import time
 from typing import Any
+
+from _item_cache import code_fingerprint, compute_item_key, lookup_items, merge_origins, store_items
 
 GX_METHOD_SPEC = {
     "id": "bio-msa@1",
@@ -30,15 +35,15 @@ GX_METHOD_SPEC = {
         {"name": "evolution.json", "object_type": "bio.msa_evolution/1"},
         {"name": "summary.json", "object_type": "bio.msa_summary/1"},
     ],
-    "parameter_defaults": {"mode": "fast_uniref30", "use_env": 0, "use_templates": 0, "threads": 16},
-    "resources": {"cpu_threads": 16, "memory_mib": 32768, "wall_seconds": 1200},
+    "parameter_defaults": {"mode": "fast_uniref30", "use_env": 0, "use_templates": 0, "threads": 0},
+    "resources": {"cpu_threads": "auto", "cpu_min": 4, "cpu_max": 64, "memory_mib": 32768, "wall_seconds": 1200},
     "method_card": {
         "family": "evolution_msa",
         "mechanism": "offline_mmseqs2_msa_and_pssm",
         "applicable_domain": {
             "inputs": [
                 "fasta", "pdb", "mmcif", "msa", "evolution", "conservation",
-                "ppi", "binding", "ddg", "epistasis", "interface", "mutant", "complex", "variants",
+                "protein", "ppi", "ddg", "epistasis", "mutant", "pssm",
             ],
         },
         "contract": {
@@ -74,21 +79,49 @@ def _science_root() -> Path:
 
 def _extract_queries(fasta: Path | None, structure: Path | None) -> list[tuple[str, str]]:
     if fasta and fasta.is_file():
-        out: list[tuple[str, str]] = []
-        cid, buf = None, []
+        raw_recs: list[tuple[str, str]] = []
+        cid: str | None = None
+        buf: list[str] = []
         for ln in fasta.read_text(encoding="utf-8", errors="replace").splitlines():
             s = ln.strip()
             if not s:
                 continue
             if s.startswith(">"):
-                if cid and buf:
-                    out.append((cid, "".join(buf)))
-                cid = re.sub(r"[^A-Za-z0-9_.-]+", "_", s[1:].split()[0]) or f"chain_{len(out)+1}"
+                if cid is not None and buf:
+                    raw_recs.append((cid, "".join(buf)))
+                parts_h = s[1:].split()
+                raw_h = parts_h[0] if parts_h else ""
+                cid = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw_h) or f"chain_{len(raw_recs)+1}"
                 buf = []
             else:
-                buf.append(re.sub(r"[^A-Za-z]", "", s).upper())
-        if cid and buf:
-            out.append((cid, "".join(buf)))
+                if cid is None:
+                    cid = "chain_1"
+                buf.append(s)
+        if cid is not None and buf:
+            raw_recs.append((cid, "".join(buf)))
+        has_colon = any(":" in sq for _, sq in raw_recs)
+        if has_colon and len(raw_recs) > 1:
+            raise ValueError("Multi-record FASTA cannot contain ':' chain separators; use separate '>' headers or one ':'-separated complex record.")
+        out: list[tuple[str, str]] = []
+        if has_colon and len(raw_recs) == 1:
+            for idx, part in enumerate(raw_recs[0][1].split(":")):
+                sq = re.sub(r"[^A-Za-z]", "", part).upper()
+                if not sq:
+                    raise ValueError(f"Empty chain segment at index {idx} in ':'-separated FASTA")
+                out.append((chr(65 + idx) if idx < 26 else f"chain_{idx+1}", sq))
+        else:
+            seen_ids: set[str] = set()
+            for r_cid, r_sq in raw_recs:
+                sq = re.sub(r"[^A-Za-z]", "", r_sq).upper()
+                if not sq:
+                    continue
+                uniq_cid = r_cid
+                k_dup = 2
+                while uniq_cid in seen_ids:
+                    uniq_cid = f"{r_cid}_{k_dup}"
+                    k_dup += 1
+                seen_ids.add(uniq_cid)
+                out.append((uniq_cid, sq))
         return out
     if structure and structure.is_file():
         by_ch: dict[str, list[str]] = {}
@@ -257,6 +290,47 @@ def _analyze_a3m(a3m_path: Path, query_seq: str) -> dict[str, Any]:
     }
 
 
+def _effective_threads(req: int) -> int:
+    try:
+        aff_n = len(os.sched_getaffinity(0))
+    except Exception:
+        aff_n = int(os.cpu_count() or 16)
+    quota_n: int | None = None
+    cg2 = Path("/sys/fs/cgroup/cpu.max")
+    if cg2.is_file():
+        try:
+            parts = cg2.read_text(encoding="utf-8").strip().split()
+            if len(parts) >= 2 and parts[0] != "max" and int(parts[0]) > 0 and int(parts[1]) > 0:
+                quota_n = max(1, int(parts[0]) // int(parts[1]))
+        except Exception:
+            pass
+    if quota_n is None:
+        for base in ("/sys/fs/cgroup/cpu", "/sys/fs/cgroup/cpu,cpuacct"):
+            qf, pf = Path(base) / "cpu.cfs_quota_us", Path(base) / "cpu.cfs_period_us"
+            if qf.is_file() and pf.is_file():
+                try:
+                    qv, pv = int(qf.read_text(encoding="utf-8").strip()), int(pf.read_text(encoding="utf-8").strip())
+                    if qv > 0 and pv > 0:
+                        quota_n = max(1, qv // pv)
+                        break
+                except Exception:
+                    pass
+    avail = max(1, min(aff_n, quota_n) if quota_n is not None else aff_n)
+    if req and int(req) > 0:
+        return max(1, min(int(req), avail))
+    return avail
+
+
+def _db_fingerprint(db_dir: Path, mode: str, use_env: int) -> str:
+    parts: list[str] = [mode, str(use_env)]
+    for name in ("uniref30_2302_db.index", "colabfold_envdb_202108_db.index"):
+        p = db_dir / name
+        if p.is_file():
+            st = p.stat()
+            parts.append(f"{name}:{st.st_size}:{int(st.st_mtime)}")
+    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--fasta", type=Path, default=None)
@@ -264,7 +338,7 @@ def main() -> None:
     ap.add_argument("--mode", default="fast_uniref30", choices=("fast_uniref30", "full_colabfold"))
     ap.add_argument("--use-env", type=int, default=0)
     ap.add_argument("--use-templates", type=int, default=0)
-    ap.add_argument("--threads", type=int, default=16)
+    ap.add_argument("--threads", type=int, default=0)
     ap.add_argument("--out", required=True, type=Path)
     args = ap.parse_args()
 
@@ -275,45 +349,101 @@ def main() -> None:
     if not mmseqs_bin.is_file():
         mmseqs_bin = sroot / "conda/envs/colabfold-af2/bin/mmseqs"
 
+    eff_threads = _effective_threads(int(args.threads))
     queries = _extract_queries(args.fasta, args.structure)
-    work_dir = args.out / "_work"
-    work_dir.mkdir(exist_ok=True)
+    code_sha = code_fingerprint([Path(__file__), Path(__file__).with_name("_item_cache.py")])
+    db_fp = _db_fingerprint(db_dir, args.mode, int(args.use_env))
 
     t0 = time.monotonic()
-    if args.mode == "fast_uniref30" and not args.use_env:
-        raw_a3ms = _run_fast_uniref30(queries, mmseqs_bin=mmseqs_bin, db_dir=db_dir, threads=int(args.threads), work_dir=work_dir)
-    else:
-        cf_search = sroot / "conda/envs/colabfold-af2/bin/colabfold_search"
-        q_fa = work_dir / "queries.fasta"
-        q_fa.write_text("".join(f">{cid}\n{seq}\n" for cid, seq in queries), encoding="utf-8")
-        _run_checked([
-            str(cf_search), "--threads", str(int(args.threads)),
-            "--use-env", str(int(args.use_env)), "--use-templates", str(int(args.use_templates)),
-            "--mmseqs", str(mmseqs_bin), str(q_fa), str(db_dir), str(work_dir / "res"),
-        ], dict(os.environ))
-        res_dir = work_dir / "res"
-        a3ms = sorted(res_dir.glob("*.a3m"))
-        raw_a3ms = {}
-        for idx, (cid, _) in enumerate(queries):
-            cand = res_dir / f"{idx}.a3m"
-            if not cand.is_file() and idx < len(a3ms):
-                cand = a3ms[idx]
-            if cand.is_file():
-                raw_a3ms[cid] = cand
-    elapsed = time.monotonic() - t0
-
-    chains_out: dict[str, Any] = {}
+    q_keys: dict[str, str] = {}
     for cid, seq in queries:
-        src = raw_a3ms.get(cid)
-        if not src or not src.is_file():
-            continue
-        dst = args.out / f"{cid}.a3m"
-        shutil.copy2(src, dst)
-        stats = _analyze_a3m(dst, seq)
-        stats["a3m_file"] = dst.name
-        chains_out[cid] = stats
+        q_keys[cid] = compute_item_key(
+            "bio-msa@1",
+            {
+                "code_sha": code_sha,
+                "mode": args.mode,
+                "use_env": int(args.use_env),
+                "use_templates": int(args.use_templates),
+                "db_fp": db_fp,
+                "seq_sha256": hashlib.sha256(seq.encode("ascii")).hexdigest(),
+            },
+        )
+    ic_hits, ic_origins = lookup_items("bio-msa@1", list(dict.fromkeys(q_keys.values())))
+    chains_out: dict[str, Any] = {}
+    missed_by_key: dict[str, list[tuple[str, str]]] = {}
+    for cid, seq in queries:
+        ck = q_keys[cid]
+        ent = ic_hits.get(ck)
+        if isinstance(ent, dict) and isinstance(ent.get("a3m_gz_b64"), str) and isinstance(ent.get("stats"), dict):
+            dst = args.out / f"{cid}.a3m"
+            a3m_txt = gzip.decompress(base64.b64decode(ent["a3m_gz_b64"].encode("ascii"))).decode("utf-8", errors="replace")
+            lines = a3m_txt.splitlines()
+            if lines and lines[0].startswith(">"):
+                lines[0] = f">{cid}"
+                a3m_txt = "\n".join(lines) + "\n"
+            dst.write_text(a3m_txt, encoding="utf-8")
+            stats = dict(ent["stats"])
+            stats["a3m_file"] = dst.name
+            chains_out[cid] = stats
+        else:
+            missed_by_key.setdefault(ck, []).append((cid, seq))
 
-    shutil.rmtree(work_dir, ignore_errors=True)
+    pending_store: dict[str, dict[str, Any]] = {}
+    if missed_by_key:
+        uniq_missed = [(group[0][0], group[0][1], ck) for ck, group in missed_by_key.items()]
+        run_queries = [(cid, seq) for cid, seq, _ in uniq_missed]
+        work_dir = args.out / "_work"
+        work_dir.mkdir(exist_ok=True)
+        try:
+            if args.mode == "fast_uniref30" and not args.use_env:
+                raw_a3ms = _run_fast_uniref30(run_queries, mmseqs_bin=mmseqs_bin, db_dir=db_dir, threads=eff_threads, work_dir=work_dir)
+            else:
+                cf_search = sroot / "conda/envs/colabfold-af2/bin/colabfold_search"
+                q_fa = work_dir / "queries.fasta"
+                q_fa.write_text("".join(f">{cid}\n{seq}\n" for cid, seq in run_queries), encoding="utf-8")
+                _run_checked([
+                    str(cf_search), "--threads", str(eff_threads),
+                    "--use-env", str(int(args.use_env)), "--use-templates", str(int(args.use_templates)),
+                    "--mmseqs", str(mmseqs_bin), str(q_fa), str(db_dir), str(work_dir / "res"),
+                ], dict(os.environ))
+                res_dir = work_dir / "res"
+                a3ms = sorted(res_dir.glob("*.a3m"))
+                raw_a3ms = {}
+                for idx, (cid, _) in enumerate(run_queries):
+                    cand = res_dir / f"{idx}.a3m"
+                    if not cand.is_file() and idx < len(a3ms):
+                        cand = a3ms[idx]
+                    if cand.is_file():
+                        raw_a3ms[cid] = cand
+            for rep_cid, seq, ck in uniq_missed:
+                src = raw_a3ms.get(rep_cid)
+                if not src or not src.is_file():
+                    raise RuntimeError(f"MSA search produced no .a3m output for chain {rep_cid!r}")
+                raw_a3m_txt = src.read_text(encoding="utf-8", errors="replace")
+                rep_stats = _analyze_a3m(src, seq)
+                pending_store[ck] = {
+                    "a3m_gz_b64": base64.b64encode(gzip.compress(raw_a3m_txt.encode("utf-8"), mtime=0)).decode("ascii"),
+                    "stats": {k: v for k, v in rep_stats.items() if k != "a3m_file"},
+                }
+                for cid, _sq in missed_by_key[ck]:
+                    dst = args.out / f"{cid}.a3m"
+                    lines = raw_a3m_txt.splitlines()
+                    if lines and lines[0].startswith(">"):
+                        lines[0] = f">{cid}"
+                        dst.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                    else:
+                        dst.write_text(raw_a3m_txt, encoding="utf-8")
+                    st_c = dict(rep_stats)
+                    st_c["a3m_file"] = dst.name
+                    chains_out[cid] = st_c
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+    if pending_store and len(chains_out) == len(queries):
+        store_items("bio-msa@1", pending_store)
+    elapsed = time.monotonic() - t0
+    item_cache_origins = merge_origins([ic_origins]) if ic_origins else []
+    item_cache_hits = sum(len(o.get("item_keys") or ()) for o in item_cache_origins)
+
     evo_doc = {"schema": "bio.msa_evolution/1", "method": "bio-msa@1", "mode": args.mode, "elapsed_s": round(elapsed, 2), "chains": chains_out}
     (args.out / "evolution.json").write_text(json.dumps(evo_doc, indent=2) + "\n", encoding="utf-8")
     neffs = [v["neff"] for v in chains_out.values()]
@@ -321,11 +451,15 @@ def main() -> None:
     summary = {
         "schema": "bio.msa_summary/1",
         "method": "bio-msa@1",
+        "threads_used": eff_threads,
+        "item_cache_hits": item_cache_hits,
+        **({"item_cache_origins": item_cache_origins} if item_cache_origins else {}),
         "gx_metrics": {
             "n_chains": len(chains_out),
             "min_neff": round(min(neffs), 2) if neffs else 0.0,
             "max_seqs": max((v["n_seqs"] for v in chains_out.values()), default=0),
             "mean_entropy": round(sum(ents) / len(ents), 4) if ents else 0.0,
+            "item_cache_hits": item_cache_hits,
             "elapsed_s": round(elapsed, 2),
         },
         "a3m_files": {k: v["a3m_file"] for k, v in chains_out.items()},

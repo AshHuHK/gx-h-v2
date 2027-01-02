@@ -1,7 +1,7 @@
 """Minimal pure-stdlib MCP stdio server exposing GX v3's 7 tools to Codex OAuth / Kimi / any MCP brain (zero p0, zero bio imports)."""
 from __future__ import annotations
 
-import argparse, json, os, re, select, shutil, subprocess, sys, time, uuid
+import argparse, json, os, re, select, shutil, signal, subprocess, sys, time, uuid
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -16,26 +16,90 @@ from .session import (
 )
 
 
-def resolve_child_route(req_model: str | None, req_effort: str | None, *, default_model: str, default_effort: str) -> dict[str, Any]:
-    """Resolve heterogeneous child model/backend routing without adding bureaucracy or core model locks."""
-    raw_m, eff_effort = str(req_model or "").strip(), str(req_effort or default_effort or "high").strip() or "high"
-    if raw_m and (routes_env := os.environ.get("GX_MODEL_ROUTES")):
+_PROVIDER_DEFAULT_BASE_URLS: dict[str, str] = {
+    "deepseek": "https://api.deepseek.com/v1",
+    "kimi": "https://api.moonshot.cn/v1",
+    "moonshot": "https://api.moonshot.cn/v1",
+}
+
+
+def _infer_provider_defaults(model: str) -> tuple[str | None, str | None]:
+    low_m = str(model or "").strip().lower()
+    prov_url = next((u for pref, u in _PROVIDER_DEFAULT_BASE_URLS.items() if low_m.startswith(pref)), None)
+    key_env = "DEEPSEEK_API_KEY" if low_m.startswith("deepseek") else ("KIMI_API_KEY" if low_m.startswith(("kimi", "moonshot")) else None)
+    return prov_url, key_env
+
+
+def resolve_model_route(
+    req_model: str | None,
+    req_effort: str | None = None,
+    *,
+    default_model: str | None = None,
+    default_effort: str = "high",
+    default_backend: str = "codex",
+    force_backend: str | None = None,
+) -> dict[str, Any]:
+    """Unified model/backend route resolver shared by Lead (`cli.py`), Child (`mcp_server.py`/`agent_loop.py`), and Continuation."""
+    raw_m = str(req_model or "").strip()
+    forced_bk = str(force_backend or "").strip().lower() or None
+    eff_default_model = str(default_model or os.environ.get("GX_DEFAULT_MODEL") or "gpt-6.3-astra").strip() or "gpt-6.3-astra"
+    eff_effort = str(req_effort or os.environ.get("GX_DEFAULT_EFFORT") or default_effort or "high").strip() or "high"
+    rmap: Mapping[str, Any] = {}
+    if routes_env := os.environ.get("GX_MODEL_ROUTES"):
         try:
-            rmap = json.loads(routes_env)
-            if isinstance(rmap, Mapping) and isinstance(rmap.get(raw_m), Mapping):
-                cfg = dict(rmap[raw_m])
-                return {"backend": str(cfg.get("backend") or "api").strip().lower(), "model": str(cfg.get("model") or raw_m).strip(), "effort": str(req_effort or cfg.get("effort") or eff_effort).strip(), "base_url": cfg.get("base_url"), "api_key_env": cfg.get("api_key_env")}
+            parsed_r = json.loads(routes_env)
+            if isinstance(parsed_r, Mapping):
+                rmap = parsed_r
         except Exception:
-            pass
+            rmap = {}
+    use_default_route = (not raw_m) and (default_model is None) and isinstance(rmap.get("default"), Mapping)
+    lookup_key = raw_m if (raw_m and isinstance(rmap.get(raw_m), Mapping)) else ("default" if use_default_route else "")
+    if lookup_key:
+        cfg = dict(rmap[lookup_key])
+        cfg_bk = str(cfg.get("backend") or "api").strip().lower()
+        if forced_bk and lookup_key == "default" and cfg_bk != forced_bk:
+            # Explicit --backend override supersedes configured default route of a different backend!
+            lookup_key = ""
+        else:
+            bk = forced_bk or cfg_bk
+            mdl = str(cfg.get("model") or raw_m or eff_default_model).strip()
+            prov_url, prov_key = _infer_provider_defaults(mdl) if bk == "api" else (None, None)
+            return {
+                "backend": bk,
+                "model": mdl,
+                "effort": str(req_effort or cfg.get("effort") or eff_effort).strip(),
+                "base_url": (cfg.get("base_url") or prov_url) if bk == "api" else None,
+                "api_key_env": (cfg.get("api_key_env") or prov_key) if bk == "api" else None,
+            }
     if raw_m.startswith(("api:", "codex:")):
         bk, rest = raw_m.split(":", 1)
-        return {"backend": bk, "model": rest.strip() or default_model, "effort": eff_effort, "base_url": None, "api_key_env": None}
-    low_m = raw_m.lower()
-    if low_m.startswith(("deepseek", "kimi", "moonshot", "claude", "qwen", "gemini")):
-        key_env = "DEEPSEEK_API_KEY" if low_m.startswith("deepseek") else ("KIMI_API_KEY" if low_m.startswith(("kimi", "moonshot")) else None)
-        if os.environ.get("GX_LLM_BASE_URL") or (key_env and os.environ.get(key_env)) or os.environ.get("GX_LLM_API_KEY"):
-            return {"backend": "api", "model": raw_m, "effort": eff_effort, "base_url": None, "api_key_env": key_env}
-    return {"backend": "codex", "model": raw_m or default_model, "effort": eff_effort, "base_url": None, "api_key_env": None}
+        mdl = rest.strip() or eff_default_model
+        prov_url, prov_key = _infer_provider_defaults(mdl) if bk == "api" else (None, None)
+        return {
+            "backend": bk,
+            "model": mdl,
+            "effort": eff_effort,
+            "base_url": (os.environ.get("GX_LLM_BASE_URL") or prov_url) if bk == "api" else None,
+            "api_key_env": prov_key,
+        }
+    eff_m = raw_m or eff_default_model
+    eff_bk = forced_bk or str(default_backend or "codex").strip().lower()
+    prov_url, prov_key = _infer_provider_defaults(eff_m)
+    if eff_bk != "codex" or (not forced_bk and eff_m.lower().startswith(("deepseek", "kimi", "moonshot", "claude", "qwen", "gemini"))):
+        if eff_bk == "api" or os.environ.get("GX_LLM_BASE_URL") or (prov_key and os.environ.get(prov_key)) or os.environ.get("GX_LLM_API_KEY"):
+            return {
+                "backend": "api",
+                "model": eff_m,
+                "effort": eff_effort,
+                "base_url": os.environ.get("GX_LLM_BASE_URL") or prov_url,
+                "api_key_env": prov_key,
+            }
+    return {"backend": eff_bk, "model": eff_m, "effort": eff_effort, "base_url": None, "api_key_env": None}
+
+
+def resolve_child_route(req_model: str | None, req_effort: str | None, *, default_model: str, default_effort: str) -> dict[str, Any]:
+    """Backward-compatible alias for `resolve_model_route`."""
+    return resolve_model_route(req_model, req_effort, default_model=default_model, default_effort=default_effort)
 
 
 def _gpu_lease_op(gpu_lease: Mapping[str, Any] | None, action: str, *, pid: int = 0, pgid: int = 0, never_started: bool = False) -> None:
@@ -92,20 +156,39 @@ def _run_api_child_isolated(
     sub_dir.mkdir(parents=True, exist_ok=True)
     sp = sub_dir / f"api_{spec_doc['seat_id']}_{uuid.uuid4().hex[:8]}.json"
     sp.write_text(json.dumps(dict(spec_doc), ensure_ascii=False), encoding="utf-8")
-    _gpu_lease_op(spec_doc.get("gpu_lease"), "launching")
-    p = subprocess.Popen(
-        [sys.executable, "-B", "-m", "gx_core.v3.mcp_server", "--run-api-child", str(sp)],
-        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        cwd=str(cwd), env={**env, "PYTHONPATH": py_path}, start_new_session=True,
-    )
-    _gpu_lease_op(spec_doc.get("gpu_lease"), "bind", pid=p.pid, pgid=p.pid)
-    out_s, err_s = p.communicate()
-    _gpu_lease_op(spec_doc.get("gpu_lease"), "release", never_started=False)
-    sp.unlink(missing_ok=True)
+    proc: subprocess.Popen[str] | None = None
+    bound = False
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-B", "-m", "gx_core.v3.mcp_server", "--run-api-child", str(sp)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            cwd=str(cwd), env={**env, "PYTHONPATH": py_path}, start_new_session=True,
+        )
+        try:
+            _gpu_lease_op(spec_doc.get("gpu_lease"), "bind", pid=proc.pid, pgid=proc.pid)
+            bound = True
+        except Exception:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=5.0)
+            except Exception:
+                pass
+            raise
+        out_s, err_s = proc.communicate()
+    finally:
+        proc_dead = (proc is None) or (proc.poll() is not None)
+        _gpu_lease_op(spec_doc.get("gpu_lease"), "release", never_started=(not bound and proc_dead))
+        sp.unlink(missing_ok=True)
     try:
         return json.loads((out_s or "").strip().splitlines()[-1])
     except Exception:
-        return {"seat_id": spec_doc["seat_id"], "blind": bool(spec_doc.get("blind")), "returncode": p.returncode, "backend": "api", "output_tail": (out_s or "")[-2000:], "stderr_tail": (err_s or "")[-1000:]}
+        return {"seat_id": spec_doc["seat_id"], "blind": bool(spec_doc.get("blind")), "returncode": proc.returncode if proc else 1, "backend": "api", "output_tail": (out_s or "")[-2000:], "stderr_tail": (err_s or "")[-1000:]}
 
 
 def _parse_codex_tokens(stdout: str = "", stderr: str = "") -> int | None:
@@ -157,7 +240,16 @@ def build_codex_exec_cmd(
         mcp_args.extend(["--work-dir", str(Path(work_dir_override).resolve())])
     if codex_home:
         mcp_args.extend(["--codex-home", str(Path(codex_home).resolve())])
-    fwd_env = {k: os.environ[k] for k in ("GX_STATION_HOME", "GX_GLOBAL_CACHE", "GX_AUTO_REUSE", "GX_HOT_WEIGHTS", "GX_STUDY_MEMORY", "GX_HELDOUT_RUN", "GX_GPU_LOCK_DB", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY") if os.environ.get(k)}
+    fwd_env = {
+        k: os.environ[k]
+        for k in (
+            "GX_STATION_HOME", "GX_GLOBAL_CACHE", "GX_AUTO_REUSE", "GX_HOT_WEIGHTS", "GX_STUDY_MEMORY",
+            "GX_HELDOUT_RUN", "GX_GPU_LOCK_DB", "GX_PACK_PATHS", "GX_SITE_ENVIRONMENTS", "GX_MODEL_ROUTES",
+            "GX_LLM_BASE_URL", "GX_DEFAULT_MODEL", "GX_DEFAULT_EFFORT", "GX_GPU_MAX_MIB", "GX_GPU_MAX_WALL_MINUTES",
+            "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+        )
+        if os.environ.get(k)
+    }
     if (fwd_env.get("GX_STATION_HOME") or fwd_env.get("GX_GLOBAL_CACHE")) and "GX_AUTO_REUSE" not in os.environ:
         fwd_env["GX_AUTO_REUSE"] = "1"
     mcp_cfg = [
@@ -203,8 +295,6 @@ def make_codex_child_runner(
     py_exe = sys.executable
 
     def _run_child(child_seat_id: str, question: str, info: dict[str, Any]) -> dict[str, Any]:
-        if not codex_bin:
-            return {"status": "codex_unavailable", "seat_id": child_seat_id}
         blind = bool(info.get("blind", False))
         refs = list(info.get("refs") or ())
         if blind and info.get("sandbox"):
@@ -411,9 +501,13 @@ class GXv3MCPServer:
                     ex = json.loads(r["exec_json"])
                     if ex.get("work_exec"):
                         lbl = "exec.shell@1"
-                    ts_v = ex.get("cpu_cores_ts") or ex.get("started_ts")
-                    if isinstance(ts_v, (int, float)):
-                        started = str(int(ts_v))
+                    if st != "CREATED":
+                        ts_v = ex.get("started_ts")
+                        if isinstance(ts_v, (int, float)):
+                            started = str(int(ts_v))
+                        elif isinstance(ex.get("started_at"), str) and ex["started_at"]:
+                            from datetime import datetime
+                            started = str(int(datetime.fromisoformat(ex["started_at"].replace("Z", "+00:00")).timestamp()))
                 except Exception:
                     pass
             rows.append({"id": jid, "kind": "job", "label": lbl[:40], "status": st, "started_ts": started, "out_path": f"results/{jid}"})
@@ -452,13 +546,14 @@ class GXv3MCPServer:
                 if sinfo.get("bg_mode") == "thread" and sinfo.get("owner_pid") and int(sinfo["owner_pid"]) != my_pid:
                     continue
                 has_pending = True
+                st_ts = sinfo.get("started_ts")
                 rows.append(
                     {
                         "id": sid,
                         "kind": "seat",
                         "label": "blind" if sinfo.get("blind") else "subagent",
                         "status": "RUNNING",
-                        "started_ts": str(int(sinfo.get("opened_event_id") or 0)),
+                        "started_ts": str(int(st_ts)) if isinstance(st_ts, (int, float)) and st_ts > 0 else "",
                         "out_path": "inbox",
                     }
                 )
@@ -647,18 +742,19 @@ class GXv3MCPServer:
                 return {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps({"error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False)}], "isError": True}}
         return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
 
-    def _background_reconcile_tick(self) -> None:
+    def _background_reconcile_tick(self) -> bool:
         """Advance completed workers, materialize results/<job_id>/, and refresh passive STATUS.tsv without polling."""
         if self.seat_id != "lead":
-            return
+            return False
         try:
             rows, has_pending = self._active_work_snapshot()
             if has_pending:
                 self.session._reconcile_and_pump()
-                rows, _ = self._active_work_snapshot()
+                rows, has_pending = self._active_work_snapshot()
             self._sync_status_tsv(rows)
+            return bool(has_pending)
         except Exception:
-            pass
+            return True
 
     @staticmethod
     def _pop_frame(buf: bytearray) -> tuple[bytes, bool] | None:
@@ -718,14 +814,17 @@ class GXv3MCPServer:
         if fd is not None:
             buf = bytearray()
             eof = False
-            next_tick = time.monotonic() + 0.5
+            idle_step = 0.5
+            next_tick = time.monotonic() + idle_step
             while True:
                 frame = self._pop_frame(buf)
                 while frame is not None:
                     self._dispatch_wire_frame(frame[0], frame[1], out)
+                    idle_step = 0.5
                     if time.monotonic() >= next_tick:
-                        self._background_reconcile_tick()
-                        next_tick = time.monotonic() + 0.5
+                        busy = self._background_reconcile_tick()
+                        idle_step = 0.5 if busy else min(30.0, idle_step * 2.0)
+                        next_tick = time.monotonic() + idle_step
                     frame = self._pop_frame(buf)
                 if eof:
                     break
@@ -735,13 +834,16 @@ class GXv3MCPServer:
                 except Exception:
                     ready = [fd]
                 if not ready:
-                    self._background_reconcile_tick()
-                    next_tick = time.monotonic() + 0.5
+                    busy = self._background_reconcile_tick()
+                    idle_step = 0.5 if busy else min(30.0, idle_step * 2.0)
+                    next_tick = time.monotonic() + idle_step
                     continue
                 chunk = os.read(fd, 65536)
                 if not chunk:
                     eof = True
                     continue
+                idle_step = 0.5
+                next_tick = min(next_tick, time.monotonic() + idle_step)
                 buf.extend(chunk)
             return
         while True:

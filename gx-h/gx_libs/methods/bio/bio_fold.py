@@ -25,7 +25,7 @@ import tempfile
 import time
 from typing import Any
 
-from _batch_utils import derive_item_seed, item_out_dir, parse_batch_manifest, write_batch_outputs
+from _batch_utils import derive_item_seed, item_out_dir, parse_batch_manifest, write_batch_outputs, write_batch_tar
 
 GX_METHOD_SPEC = {
     "id": "bio-fold@1",
@@ -62,12 +62,13 @@ GX_METHOD_SPEC = {
     "method_card": {
         "family": "structure_prediction",
         "mechanism": "general_all_atom_cofold_and_affinity",
-        "applicable_domain": {"inputs": ["pdb", "mmcif", "fasta", "smiles", "batch", "complex", "ligand", "affinity", "ppi"]},
+        "applicable_domain": {"inputs": ["pdb", "mmcif", "fasta", "smiles", "protein", "ppi", "cofold", "boltz", "protenix"]},
         "batch": {
             "input_role": "batch",
             "schema": "gx.batch/1",
             "warm_state": "warm_verified",
             "reused_assets": ["boltz2_conf.ckpt", "boltz2_aff.ckpt"],
+            "output_bundle": "folded_batch.tar",
         },
     },
     "input_slots": {
@@ -101,30 +102,158 @@ def _science_root(hroot: Path) -> Path:
 
 
 def _parse_fasta_text(raw_text: str) -> list[dict[str, Any]]:
-    chains: list[dict[str, Any]] = []
-    cur_id, cur_seq = None, []
+    raw_records: list[tuple[str, str]] = []
+    cur_id: str | None = None
+    cur_lines: list[str] = []
     for raw in raw_text.splitlines():
         ln = raw.strip()
         if not ln:
             continue
         if ln.startswith(">"):
-            if cur_id is not None and cur_seq:
-                chains.append({"id": cur_id, "seq": "".join(cur_seq), "type": "protein"})
-            hdr = ln[1:].strip().split()[0]
-            cur_id = re.sub(r"[^A-Za-z0-9]", "", hdr)[:4] or chr(65 + len(chains))
-            cur_seq = []
+            if cur_id is not None and cur_lines:
+                raw_records.append((cur_id, "".join(cur_lines)))
+            hdr_parts = ln[1:].strip().split()
+            hdr = hdr_parts[0] if hdr_parts else ""
+            cur_id = re.sub(r"[^A-Za-z0-9]", "", hdr)[:4] or (chr(65 + len(raw_records)) if len(raw_records) < 26 else f"C{len(raw_records)}")
+            cur_lines = []
         else:
-            cur_seq.append(re.sub(r"[^A-Za-z]", "", ln).upper())
-    if cur_id is not None and cur_seq:
-        chains.append({"id": cur_id, "seq": "".join(cur_seq), "type": "protein"})
+            if cur_id is None:
+                cur_id = "A"
+            cur_lines.append(ln)
+    if cur_id is not None and cur_lines:
+        raw_records.append((cur_id, "".join(cur_lines)))
+
+    has_colon = any(":" in seq for _, seq in raw_records)
+    if has_colon and len(raw_records) > 1:
+        raise ValueError(
+            "Multi-record FASTA cannot contain ':' chain separators; use either separate '>' headers "
+            "or a single ':'-separated complex record."
+        )
+
+    chains: list[dict[str, Any]] = []
+    if has_colon and len(raw_records) == 1:
+        parts = raw_records[0][1].split(":")
+        for idx, part in enumerate(parts):
+            seq = re.sub(r"[^A-Za-z]", "", part).upper()
+            if not seq:
+                raise ValueError(f"Empty chain segment at position {idx} in ':'-separated FASTA sequence")
+            chains.append({"id": chr(65 + idx) if idx < 26 else f"C{idx}", "seq": seq, "type": "protein"})
+    else:
+        for cid, raw_seq in raw_records:
+            seq = re.sub(r"[^A-Za-z]", "", raw_seq).upper()
+            if seq:
+                chains.append({"id": cid, "seq": seq, "type": "protein"})
+
     used: set[str] = set()
     for idx, ch in enumerate(chains):
-        cid = ch["id"] if len(ch["id"]) == 1 and ch["id"].isalpha() and ch["id"] not in used else chr(65 + idx)
+        cid = ch["id"] if len(ch["id"]) == 1 and ch["id"].isalpha() and ch["id"] not in used else (chr(65 + idx) if idx < 26 else f"C{idx}")
         while cid in used:
             cid = f"C{idx}"
         used.add(cid)
         ch["id"] = cid
     return chains
+
+
+def _extract_ca_by_chain(path: Path) -> list[tuple[str, list[tuple[str, list[float] | None]]]]:
+    """Extract polymer residues per chain as `(chain_id, [(res_key, ca_xyz_or_None), ...])` preserving exact indices."""
+    import gemmi
+
+    st = gemmi.read_structure(str(path))
+    st.setup_entities()
+    out: list[tuple[str, list[tuple[str, list[float] | None]]]] = []
+    for ch in st[0]:
+        poly = ch.get_polymer()
+        if len(poly) == 0:
+            continue
+        res_entries: list[tuple[str, list[float] | None]] = []
+        for res in poly:
+            rkey = f"{res.seqid.num}{res.seqid.icode.strip()}"
+            ca = res.find_atom("CA", "*")
+            xyz = [float(ca.pos.x), float(ca.pos.y), float(ca.pos.z)] if ca is not None else None
+            res_entries.append((rkey, xyz))
+        if any(xyz is not None for _, xyz in res_entries):
+            out.append((ch.name, res_entries))
+    return out
+
+
+def _pair_chain_ca(
+    pred_res: list[tuple[str, list[float] | None]],
+    ref_res: list[tuple[str, list[float] | None]],
+) -> tuple[list[list[float]], list[list[float]]] | None:
+    """Pair C-alpha atoms strictly by residue ID when keys intersect unambiguously, else by identical polymer length index."""
+    pred_keys = {rk for rk, xyz in pred_res if xyz is not None}
+    ref_keys = {rk for rk, xyz in ref_res if xyz is not None}
+    # If numbering keys have >=1 mismatch in residue presence (e.g. missing CA on different PDB seqids), match strictly by seqid!
+    if len(pred_res) == len(ref_res):
+        # Check whether residue IDs are directly comparable (e.g. same PDB numbering scheme with missing residues)
+        p_map = {rk: xyz for rk, xyz in pred_res if xyz is not None}
+        r_map = {rk: xyz for rk, xyz in ref_res if xyz is not None}
+        if pred_keys == ref_keys:
+            # Same residue ID set: align strictly by residue ID in reference order
+            p_pts = [p_map[rk] for rk, xyz in ref_res if xyz is not None]
+            r_pts = [xyz for _, xyz in ref_res if xyz is not None]
+            return p_pts, r_pts
+        # Detect mismatched seqid numbering on same scheme (e.g. 1,3,4,5 vs 1,2,3,5) vs pure 1..N Boltz renumbering
+        p_nums = [rk for rk, _ in pred_res]
+        r_nums = [rk for rk, _ in ref_res]
+        is_boltz_1n = (p_nums == [str(i + 1) for i in range(len(pred_res))]) and (r_nums != p_nums)
+        if not is_boltz_1n and (pred_keys & ref_keys):
+            common_keys = [rk for rk, xyz in ref_res if xyz is not None and rk in p_map]
+            # Reject when structures have same length only because different residue positions were omitted!
+            if len(common_keys) < min(len(pred_keys), len(ref_keys)):
+                return None
+            return [p_map[rk] for rk in common_keys], [r_map[rk] for rk in common_keys]
+        # Pure 1..N predicted polymer matching exact-length reference polymer: pair strictly at identical polymer indices
+        p_pts, r_pts = [], []
+        for (_pk, pxyz), (_rk, rxyz) in zip(pred_res, ref_res):
+            if pxyz is not None and rxyz is not None:
+                p_pts.append(pxyz)
+                r_pts.append(rxyz)
+        return (p_pts, r_pts) if len(p_pts) == len(pred_res) else None
+    return None
+
+
+def _compute_ca_rmsd(pred_path: Path, ref_path: Path) -> float | None:
+    """Compute reflection-safe Kabsch C-alpha RMSD (Angstroms) with strict chain & residue correspondence."""
+    try:
+        import numpy as np
+
+        pred_ch = _extract_ca_by_chain(pred_path)
+        ref_ch = _extract_ca_by_chain(ref_path)
+        if not pred_ch or not ref_ch or len(pred_ch) != len(ref_ch):
+            return None
+        pred_map = {cid: entries for cid, entries in pred_ch}
+        ref_map = {cid: entries for cid, entries in ref_ch}
+        # Reject contradictory chain IDs whenever ID sets overlap (e.g. Ref A3,B4 vs Pred B3,A4)!
+        if set(pred_map) & set(ref_map):
+            if set(pred_map) != set(ref_map):
+                return None
+            chain_pairs = [(pred_map[cid], ref_map[cid]) for cid, _ in ref_ch]
+        else:
+            chain_pairs = [(a[1], b[1]) for a, b in zip(pred_ch, ref_ch)]
+        all_p: list[list[float]] = []
+        all_r: list[list[float]] = []
+        for p_res, r_res in chain_pairs:
+            paired = _pair_chain_ca(p_res, r_res)
+            if paired is None:
+                return None
+            all_p.extend(paired[0])
+            all_r.extend(paired[1])
+        if len(all_p) < 3:
+            return None
+        p_arr = np.asarray(all_p, dtype=np.float64)
+        q_arr = np.asarray(all_r, dtype=np.float64)
+        p_c = p_arr - p_arr.mean(axis=0)
+        q_c = q_arr - q_arr.mean(axis=0)
+        u_m, _, vt_m = np.linalg.svd(p_c.T @ q_c)
+        det = float(np.linalg.det(vt_m.T @ u_m.T))
+        s_m = np.diag([1.0, 1.0, -1.0 if det < 0.0 else 1.0])
+        rot = vt_m.T @ s_m @ u_m.T
+        diff = (p_c @ rot.T) - q_c
+        rmsd = float(np.sqrt(np.mean(np.sum(diff * diff, axis=1))))
+        return round(rmsd, 4) if math.isfinite(rmsd) else None
+    except Exception:
+        return None
 
 
 def _parse_fasta(path: Path) -> list[dict[str, Any]]:
@@ -334,6 +463,7 @@ def _run_boltz2_inprocess_items(
     work_dir: Path,
     out_dir: Path,
     batch_mode: bool,
+    ref_structure: Path | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Single-process Boltz-2 batch/single runner: loads each checkpoint ONCE, strict per-item failure isolation."""
     import warnings
@@ -611,8 +741,13 @@ def _run_boltz2_inprocess_items(
             v_ap = aff_doc.get("affinity_probability_binary")
             if isinstance(v_ap, (int, float)) and not isinstance(v_ap, bool) and math.isfinite(float(v_ap)):
                 metrics["affinity_prob"] = round(float(v_ap), 4)
-            if batch_mode and first_cif_item is None and (st_rec["dest_dir"] / "rank_0.cif").is_file():
-                shutil.copy2(st_rec["dest_dir"] / "rank_0.cif", out_dir / "rank_0.cif")
+            rank0_cif = st_rec["dest_dir"] / "rank_0.cif"
+            if ref_structure is not None and rank0_cif.is_file():
+                sc_rmsd = _compute_ca_rmsd(rank0_cif, ref_structure)
+                if sc_rmsd is not None:
+                    metrics["sc_rmsd_A"] = sc_rmsd
+            if batch_mode and first_cif_item is None and rank0_cif.is_file():
+                shutil.copy2(rank0_cif, out_dir / "rank_0.cif")
                 first_cif_item = st_rec["item_id"]
             records.append({
                 "item_id": st_rec["item_id"], "index": st_rec["index"], "status": "SUCCEEDED",
@@ -741,7 +876,7 @@ def main() -> None:
         if args.batch and args.batch.is_file():
             if args.backend != "boltz2":
                 raise ValueError("Batch-warm mode currently supports backend='boltz2'")
-            raw_items = parse_batch_manifest(args.batch)
+            raw_items = parse_batch_manifest(args.batch, extract_dir=work_dir / "batch_in")
             prepared: list[dict[str, Any]] = []
             for it in raw_items:
                 idx, iid = int(it["_index"]), str(it["item_id"])
@@ -749,18 +884,31 @@ def main() -> None:
                 it_ligs = [dict(l) for l in base_ligands]
                 pre_err: str | None = None
                 applied_m: list[str] = []
+                raw_it_mut = it.get("mutations")
+                it_mut_s = "+".join(str(x).strip() for x in raw_it_mut if str(x).strip()) if isinstance(raw_it_mut, list) else str(raw_it_mut or "").strip()
+                has_explicit_seq = False
                 try:
                     if isinstance(it.get("chains"), list) and it["chains"]:
-                        it_chains = [{"id": str(c.get("id") or chr(65 + i)), "seq": str(c["seq"]).strip().upper(), "type": str(c.get("type") or "protein")} for i, c in enumerate(it["chains"])]
+                        it_chains = [{"id": str(c.get("id") or (chr(65 + i) if i < 26 else f"C{i}")), "seq": str(c["seq"]).strip().upper(), "type": str(c.get("type") or "protein")} for i, c in enumerate(it["chains"])]
+                        has_explicit_seq = True
                     elif isinstance(it.get("fasta"), str) and it["fasta"].strip():
                         it_chains = _parse_fasta_text(it["fasta"])
+                        has_explicit_seq = True
                     if isinstance(it.get("ligands"), list):
                         it_ligs = [dict(l) for l in it["ligands"]]
                     if it.get("ligand_smiles"):
                         it_ligs.append({"id": f"L{len(it_ligs) + 1}", "smiles": str(it["ligand_smiles"]).strip()})
-                    mut_s = str(it.get("mutations") or base_muts or "").strip()
-                    if mut_s:
-                        applied_m = _apply_mutations(it_chains, mut_s)
+                    # Authoritative upstream chains/FASTA (e.g. bio-design@1 designs_batch.json) already contain mutations!
+                    # Never re-apply item['mutations'] onto explicit sequences; preserve it as descriptive provenance instead.
+                    if has_explicit_seq:
+                        if base_muts:
+                            applied_m = _apply_mutations(it_chains, base_muts)
+                        elif it_mut_s and it_mut_s.upper() != "WT":
+                            applied_m = [t for t in re.split(r"[+/,;\s]+", it_mut_s) if t]
+                    else:
+                        mut_s = it_mut_s or base_muts
+                        if mut_s:
+                            applied_m = _apply_mutations(it_chains, mut_s)
                 except Exception as exc:
                     pre_err = f"{type(exc).__name__}: {exc}"
                 pred_aff = bool(it.get("predict_affinity") if it.get("predict_affinity") is not None else args.predict_affinity)
@@ -774,17 +922,44 @@ def main() -> None:
                     "item_id": iid, "index": idx, "seed": it_seed, "chains": it_chains, "ligands": it_ligs,
                     "applied_mutations": applied_m, "msa_path": args.msa, "predict_affinity": pred_aff, "pre_error": pre_err,
                 })
+            ref_struct = args.structure if (args.structure and args.structure.is_file()) else None
             recs, telem = _run_boltz2_inprocess_items(
                 prepared_items=prepared, samples=args.samples, recycling_steps=args.recycling_steps,
                 sampling_steps=args.sampling_steps, hroot=hroot, sroot=sroot, work_dir=work_dir,
-                out_dir=args.out, batch_mode=True,
+                out_dir=args.out, batch_mode=True, ref_structure=ref_struct,
             )
+            prep_by_idx = {int(p["index"]): p for p in prepared}
+            tar_items: list[dict[str, Any]] = []
+            tar_files: dict[str, Path] = {}
+            for r in recs:
+                if r.get("status") != "SUCCEEDED":
+                    continue
+                r_idx = int(r["index"])
+                rel_cif = f"items/{r_idx:06d}/rank_0.cif"
+                cif_p = args.out / rel_cif
+                if not cif_p.is_file():
+                    continue
+                tar_files[rel_cif] = cif_p
+                p_meta = prep_by_idx.get(r_idx) or {}
+                tar_items.append({
+                    "item_id": r["item_id"],
+                    "structure_path": rel_cif,
+                    "chains": [{"id": c["id"], "seq": c["seq"], "type": c.get("type", "protein")} for c in (p_meta.get("chains") or ())],
+                    **({"mutations": p_meta["applied_mutations"]} if p_meta.get("applied_mutations") else {}),
+                    "metrics": dict(r.get("metrics") or {}),
+                })
+            folded_tar_name: str | None = None
+            if tar_items:
+                write_batch_tar(args.out / "folded_batch.tar", tar_items, files=tar_files, producer="bio-fold@1")
+                folded_tar_name = "folded_batch.tar"
             compact_recs = [{k: v for k, v in r.items() if k not in ("confidence", "affinity")} for r in recs]
             summary = write_batch_outputs(
                 args.out, method="bio-fold@1", protocol="boltz2_batch",
                 warm_state=telem["warm_state"], records=compact_recs,
                 extra_summary={
-                    **telem, "elapsed_s": round(time.monotonic() - t0_all, 2),
+                    **telem,
+                    **({"folded_batch_tar": folded_tar_name} if folded_tar_name else {}),
+                    "elapsed_s": round(time.monotonic() - t0_all, 2),
                     "gx_metrics": {
                         "conf_ckpt_loads": telem["conf_ckpt_loads"],
                         "aff_ckpt_loads": telem["aff_ckpt_loads"],
@@ -802,6 +977,7 @@ def main() -> None:
             raise ValueError("Provide at least one protein via --fasta, --structure, or --spec")
         applied_muts = _apply_mutations(base_chains, base_muts)
         if args.backend == "boltz2":
+            ref_struct = args.structure if (args.structure and args.structure.is_file()) else None
             recs, telem = _run_boltz2_inprocess_items(
                 prepared_items=[{
                     "item_id": "target", "index": 0, "seed": int(args.seed),
@@ -810,6 +986,7 @@ def main() -> None:
                 }],
                 samples=args.samples, recycling_steps=args.recycling_steps, sampling_steps=args.sampling_steps,
                 hroot=hroot, sroot=sroot, work_dir=work_dir, out_dir=args.out, batch_mode=False,
+                ref_structure=ref_struct,
             )
             r0 = recs[0]
             if r0["status"] != "SUCCEEDED":

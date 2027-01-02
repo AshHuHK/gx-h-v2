@@ -17,11 +17,13 @@ from gx_libs.services.station_discovery import (
     direct_libraries as _direct_libraries,
     discover_databases,
     discover_optional_skills,
+    discover_pack_method_files,
     discover_station_method_files,
     domain_library_paths,
     domain_media_types,
     domain_uri_shorthands,
     harness_root,
+    is_trusted_method_path,
     load_domain_manifests as _load_domain_manifests,
     load_site_environments as _load_site_environments_impl,
     read_database,
@@ -34,6 +36,7 @@ from ..capabilities import pkg_digest
 from ..errors import ArtifactHashMismatch, SchemaInvalid
 from ..plugins.catalog import Catalog
 from ..v2.artifacts import ArtifactStore, NamedInputEdge
+from ..v2.budgets import BudgetLedger
 from ..v2.compute import BoundCall
 from ..v2.ops_policy import compute_science_key, resolve_policy
 from ..v2.store import Store, canonical_sha256, strict_json_loads
@@ -160,6 +163,15 @@ def v3_limits_provider() -> dict[str, Any]:
     if isinstance(gpu_sw := switches.get("gpu_jobs"), Mapping) and gpu_sw.get("value") is True:
         switches["gpu_jobs"] = {**gpu_sw, "scope": None}
     base["switches"] = switches
+    if isinstance(gpu_lim := base.get("gpu"), Mapping):
+        gl = dict(gpu_lim)
+        raw_mib = (os.environ.get("GX_GPU_MAX_MIB") or "").strip()
+        if raw_mib.isdigit() and int(raw_mib) > 0:
+            gl["max_self_memory_mib"] = int(raw_mib)
+        raw_wmin = (os.environ.get("GX_GPU_MAX_WALL_MINUTES") or "").strip()
+        if raw_wmin.isdigit() and int(raw_wmin) > 0:
+            gl["max_wall_minutes"] = int(raw_wmin)
+        base["gpu"] = gl
     return base
 
 
@@ -340,7 +352,9 @@ class MethodSpec:
     env_id: str | None = None
     reusable: bool = False
     tier: str = ""
+    origin: str = "builtin"
     local_deps: Mapping[str, str] = field(default_factory=dict)
+    ext_deps: Mapping[str, str] = field(default_factory=dict)
     local_dep_bytes: Mapping[str, bytes] = field(default_factory=dict, repr=False)
     entry_bytes: bytes | None = field(default=None, repr=False)
 
@@ -354,6 +368,7 @@ class MethodSpec:
             "parameter_defaults": dict(self.parameter_defaults), "gpu_required": self.resources.get("gpu") is not None,
             "gpu_optional": bool(self.gpu_resources), "has_verifier": self.verifier is not None,
             **({"tier": self.tier} if self.tier else {}),
+            **({"origin": self.origin} if self.origin and self.origin != "builtin" else {}),
             **({"limitations_hint": (self.limitations[:87] + "...") if len(self.limitations) > 90 else self.limitations} if self.limitations else {}),
         }
 
@@ -388,6 +403,7 @@ class MethodSpec:
         bound_edges: list[NamedInputEdge] = []
         edge_rel_paths: list[str | None] = []
         skey_inputs: list[dict[str, Any]] = []
+        allow_st_env = os.environ.get("GX_HELDOUT_RUN") != "1"
         for raw in edges:
             role, ref, out_name, src_ref, raw_rel = (
                 (raw.role, raw.ref, raw.output, raw.source_ref, None) if isinstance(raw, NamedInputEdge)
@@ -398,7 +414,7 @@ class MethodSpec:
                 src_ref = art.origin_ref
             out_name = validate_or_infer_upstream_output_name(store, artifacts, run_id, art, out_name=out_name, src_ref=src_ref, role=role)
             if not out_name:
-                mt, dman = (art.media_type or "").lower(), _load_domain_manifests()
+                mt, dman = (art.media_type or "").lower(), _load_domain_manifests(allow_station=allow_st_env)
                 if mt not in ("", "text/plain", "application/octet-stream"):
                     out_name = next((f"{role}{ext_d}" for ext_d, mt_d in dman["media_types"].items() if mt_d and mt_d.lower() == mt), None)
                 out_name = out_name or (f"{role}.csv" if "csv" in mt else f"{role}.tsv" if ("tab-separated" in mt or "tsv" in mt) else f"{role}.json" if "json" in mt else None)
@@ -469,7 +485,7 @@ class MethodSpec:
                     except Exception:
                         req_doc = None
                     fld, cpref = sp["field"], sp.get("capability_prefix", "")
-                    is_trusted_cap = (self.package_version != "local") and (self.entry_script is None or self.entry_script.resolve().is_relative_to((harness_root() / "gx_libs" / "methods").resolve()))
+                    is_trusted_cap = (self.package_version != "local") and (self.entry_script is None or is_trusted_method_path(self.entry_script))
                     if is_trusted_cap and isinstance(req_doc, dict) and (self.capability_version.startswith(cpref) if cpref else (fld in req_doc)):
                         patched_req = True
                         if req_doc.get(fld) != seed_list:
@@ -591,9 +607,66 @@ class MethodSpec:
             ecfg = load_site_environments().get(eff_env_id) or {}
             if isinstance(rt_pref := ecfg.get("argv_prefix"), list) and rt_pref:
                 eff_argv = [*eff_argv[:cmd_idx], *rt_pref, *eff_argv[cmd_idx:]]
+            for ek, ev in (ecfg.get("env") or {}).items():
+                if isinstance(ek, str) and ek.strip() and isinstance(ev, str) and ek not in eff_launch_env:
+                    eff_launch_env[ek] = ev
             for ak in ecfg.get("env_allowlist") or ():
                 if ak in os.environ and ak not in eff_launch_env:
                     eff_launch_env[ak] = os.environ[ak]
+        limits_now = v3_limits_provider()
+        raw_timeout = eff_ops.pop("timeout_seconds", None)
+        explicit_deadline = (eff_ops.get("wall_seconds") is not None) or (raw_timeout is not None)
+        if raw_timeout is not None:
+            if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)) or not (0 < float(raw_timeout) < float("inf")):
+                raise SchemaInvalid(f"ops.timeout_seconds must be a positive finite number, got {raw_timeout!r}")
+            to_int = max(1, int(math.ceil(float(raw_timeout))))
+            if "wall_seconds" in eff_ops and int(eff_ops["wall_seconds"]) != to_int:
+                raise SchemaInvalid(f"conflicting ops.wall_seconds={eff_ops['wall_seconds']} and ops.timeout_seconds={raw_timeout}")
+            eff_ops["wall_seconds"], explicit_deadline = to_int, True
+        raw_cpu_min = eff_base_resources.pop("cpu_min", 4)
+        raw_cpu_max = eff_base_resources.pop("cpu_max", 64)
+        raw_mem_per_cpu = eff_base_resources.pop("memory_per_cpu_mib", 0)
+        req_cpu_threads = eff_ops.pop("cpu_threads", None)
+        if req_cpu_threads is not None:
+            if isinstance(req_cpu_threads, str) and req_cpu_threads.strip().lower() == "auto":
+                eff_base_resources["cpu_threads"] = "auto"
+            elif isinstance(req_cpu_threads, bool) or not isinstance(req_cpu_threads, int) or req_cpu_threads <= 0:
+                raise SchemaInvalid(f"ops.cpu_threads must be a positive integer or 'auto', got {req_cpu_threads!r}")
+            else:
+                eff_base_resources["cpu_threads"] = int(req_cpu_threads)
+        if isinstance(eff_base_resources.get("cpu_threads"), str) and eff_base_resources["cpu_threads"].strip().lower() == "auto":
+            from ..jobs.capacity import effective_cpu_pool_limit
+            pool_lim, _ = effective_cpu_pool_limit(limits_now.get("cpu") or {})
+            c_min = max(1, min(int(raw_cpu_min or 4), pool_lim))
+            c_max = max(c_min, min(int(raw_cpu_max or 64), pool_lim))
+            n_cpu = max(c_min, min(c_max, max(1, (pool_lim * 4) // 5)))
+            raw_wall_est = eff_ops.get("wall_seconds") if eff_ops.get("wall_seconds") is not None else eff_base_resources.get("wall_seconds", 60)
+            if isinstance(raw_wall_est, bool) or not isinstance(raw_wall_est, (int, float)) or raw_wall_est <= 0:
+                raise SchemaInvalid(f"wall_seconds must be a positive number, got {raw_wall_est!r}")
+            wall_est = int(math.ceil(float(raw_wall_est)))
+            try:
+                b_cpu = BudgetLedger(store).state(budget_ref)["available"].get("cpu_seconds")
+                if isinstance(b_cpu, (int, float)) and not isinstance(b_cpu, bool) and b_cpu > 0:
+                    n_cpu = max(1, min(n_cpu, max(1, int(float(b_cpu) // wall_est))))
+            except Exception:
+                pass
+            eff_base_resources["cpu_threads"] = int(n_cpu)
+        if raw_mem_per_cpu and isinstance(eff_base_resources.get("cpu_threads"), int):
+            scaled_mem = int(eff_base_resources["cpu_threads"]) * int(raw_mem_per_cpu)
+            try:
+                avail_mib = (int(os.sysconf("SC_PAGE_SIZE")) * int(os.sysconf("SC_PHYS_PAGES"))) // (1024 * 1024)
+                for cgp in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+                    if Path(cgp).is_file():
+                        raw_cg = Path(cgp).read_text(encoding="utf-8").strip()
+                        if raw_cg.isdigit() and 0 < int(raw_cg) < (1 << 60):
+                            avail_mib = min(avail_mib, int(raw_cg) // (1024 * 1024))
+                            break
+                if avail_mib > 0:
+                    scaled_mem = min(scaled_mem, max(256, avail_mib // 3))
+            except Exception:
+                pass
+            base_mem = int(eff_base_resources.get("memory_mib") or 0)
+            eff_base_resources["memory_mib"] = max(base_mem, scaled_mem)
         req_gpu_mib, req_gpu_count, req_gpu_scope = eff_ops.pop("gpu_mib", None), eff_ops.pop("gpu_count", None), eff_ops.pop("gpu_scope", None)
         if req_gpu_mib is not None:
             if isinstance(req_gpu_mib, bool) or not isinstance(req_gpu_mib, int) or req_gpu_mib <= 0:
@@ -611,25 +684,24 @@ class MethodSpec:
                 g_spec["count"] = int(raw_g_cnt)
         if g_spec is not None:
             eff_base_resources["gpu"] = g_spec
-        raw_timeout = eff_ops.pop("timeout_seconds", None)
-        explicit_deadline = (eff_ops.get("wall_seconds") is not None) or (raw_timeout is not None)
-        if raw_timeout is not None:
-            if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)) or not (0 < float(raw_timeout) < float("inf")):
-                raise SchemaInvalid(f"ops.timeout_seconds must be a positive finite number, got {raw_timeout!r}")
-            to_int = max(1, int(math.ceil(float(raw_timeout))))
-            if "wall_seconds" in eff_ops and int(eff_ops["wall_seconds"]) != to_int:
-                raise SchemaInvalid(f"conflicting ops.wall_seconds={eff_ops['wall_seconds']} and ops.timeout_seconds={raw_timeout}")
-            eff_ops["wall_seconds"], explicit_deadline = to_int, True
         eff_enforce_time = bool(enforce_time_limits) if enforce_time_limits is not None else explicit_deadline
         ops_cfg = {"schema": "gx.ops/1", "job": [{"match": {"capabilities": [self.capability_version]}, "set": eff_ops}]} if eff_ops else None
         resolved = resolve_policy(
             self.capability_version, base_resources=eff_base_resources, ops_config=ops_cfg,
-            limits=v3_limits_provider(), package_id=self.package_id, package_version=self.package_version,
+            limits=limits_now, package_id=self.package_id, package_version=self.package_version,
             package_sha=self.package_sha, enforce_time_limits=eff_enforce_time,
         )
         env_lock_val = eff_env_py
-        if eff_env_id and (allow_k := (load_site_environments().get(eff_env_id) or {}).get("env_allowlist")):
-            env_lock_val = canonical_sha256({"py": eff_env_py, "env": {ak: eff_launch_env.get(ak) for ak in sorted(allow_k)}})
+        if eff_env_id:
+            ecfg_lock = load_site_environments().get(eff_env_id) or {}
+            lock_keys = sorted(set(ecfg_lock.get("env_allowlist") or ()) | set((ecfg_lock.get("env") or {}).keys()))
+            lock_pref = list(ecfg_lock.get("argv_prefix") or ())
+            if lock_keys or lock_pref:
+                env_lock_val = canonical_sha256({
+                    "py": eff_env_py,
+                    **({"argv_prefix": lock_pref} if lock_pref else {}),
+                    **({"env": {ak: eff_launch_env.get(ak) for ak in lock_keys}} if lock_keys else {}),
+                })
         skey = compute_science_key(
             self.capability_version, code_closure=eff_closure, inputs=skey_inputs, params=eff_params,
             effective_seeds=list(effective_seeds) if effective_seeds is not None else None,
@@ -704,7 +776,9 @@ def load_python_script_spec(
     *,
     input_roles: Sequence[str] = (),
     param_names: Sequence[str] = (),
-) -> MethodSpec:
+    require_spec: bool = False,
+    origin: str = "builtin",
+) -> MethodSpec | None:
     """Zero-ceremony loader for ANY `.py` script: uses `GX_METHOD_SPEC` if present, else runs plain Python directly."""
     p = Path(script_path).resolve()
     if not p.is_file():
@@ -723,10 +797,55 @@ def load_python_script_spec(
                 break
     except (SyntaxError, ValueError, UnicodeDecodeError):
         spec_doc = None
+    if require_spec and spec_doc is None:
+        return None
     dep_hashes, dep_bytes = _local_script_dep_hashes(p, tree)
-    closure_payload: dict[str, Any] = {"schema": "gx.v3.script/1", "sha256": sha, **({"deps": dep_hashes} if dep_hashes else {})}
+    ext_dep_hashes: dict[str, str] = {}
+    if tree is not None:
+        lib_roots = [Path(lp).resolve() for lp in domain_library_paths() if Path(lp).is_dir()]
+        if lib_roots:
+            seen_mods: set[str] = set()
+            scan_trees: list[ast.AST] = [tree]
+            while scan_trees:
+                cur_t = scan_trees.pop(0)
+                imp_mods: set[str] = set()
+                for nd in ast.walk(cur_t):
+                    if isinstance(nd, ast.Import):
+                        imp_mods.update(a.name.split(".", 1)[0] for a in nd.names if a.name)
+                    elif isinstance(nd, ast.ImportFrom) and nd.level == 0 and nd.module:
+                        imp_mods.add(nd.module.split(".", 1)[0])
+                for mname in sorted(imp_mods - seen_mods):
+                    seen_mods.add(mname)
+                    for lroot in lib_roots:
+                        mod_file = lroot / f"{mname}.py"
+                        pkg_dir = lroot / mname
+                        if mod_file.is_file():
+                            try:
+                                raw_m = mod_file.read_bytes()
+                                ext_dep_hashes[str(mod_file.resolve())] = hashlib.sha256(raw_m).hexdigest()
+                                scan_trees.append(ast.parse(raw_m.decode("utf-8"), filename=str(mod_file)))
+                            except Exception:
+                                pass
+                            break
+                        if pkg_dir.is_dir() and (pkg_dir / "__init__.py").is_file():
+                            for sub_py in sorted(pkg_dir.rglob("*.py")):
+                                if "__pycache__" in sub_py.parts:
+                                    continue
+                                try:
+                                    raw_m = sub_py.read_bytes()
+                                    ext_dep_hashes[str(sub_py.resolve())] = hashlib.sha256(raw_m).hexdigest()
+                                    scan_trees.append(ast.parse(raw_m.decode("utf-8"), filename=str(sub_py)))
+                                except Exception:
+                                    pass
+                            break
+    closure_payload: dict[str, Any] = {
+        "schema": "gx.v3.script/1",
+        "sha256": sha,
+        **({"deps": dep_hashes} if dep_hashes else {}),
+        **({"ext_deps": ext_dep_hashes} if ext_dep_hashes else {}),
+    }
     eff_closure = canonical_sha256(closure_payload)
-    eff_pkg_sha = canonical_sha256({"sha256": sha, "deps": dep_hashes}) if dep_hashes else sha
+    eff_pkg_sha = canonical_sha256({"sha256": sha, "deps": dep_hashes, **({"ext_deps": ext_dep_hashes} if ext_dep_hashes else {})}) if (dep_hashes or ext_dep_hashes) else sha
 
     if spec_doc is not None:
         raw_id = str(spec_doc.get("id") or spec_doc.get("capability_id") or p.stem).strip()
@@ -765,14 +884,15 @@ def load_python_script_spec(
         return MethodSpec(
             method_id=cap_ref, capability_version=cap_ref, description=str(spec_doc.get("description") or f"Single-file script {p.name}"),
             argv_template=_with_gx_out_dir(argv), entry_script=p, env_python=env_py or resolve_default_science_python(),
-            launch_env={"PYTHONPATH": os.pathsep.join([str(p.parent), *bio_library_paths()]), "GX_WORK_DIR": str(p.parent), "GX_HARNESS_ROOT": str(harness_root())},
+            launch_env={"PYTHONPATH": os.pathsep.join([str(p.parent), *domain_library_paths()]), "GX_WORK_DIR": str(p.parent), "GX_HARNESS_ROOT": str(harness_root())},
             input_roles=tuple(roles), optional_roles=frozenset(opt_roles), expected_outputs=tuple(outs), output_types=otypes,
             parameter_defaults=pdefaults, resources=res, gpu_resources=gpu_res, code_closure=eff_closure, source_mode="script",
             package_id=cap_id, package_version=cap_ver, package_sha=eff_pkg_sha,
             method_card=dict(spec_doc.get("method_card") or {}) if isinstance(spec_doc.get("method_card"), Mapping) else {},
             input_slots=dict(spec_doc.get("input_slots") or {}) if isinstance(spec_doc.get("input_slots"), Mapping) else {},
-            env_id=env_id, reusable=("item_only" if spec_doc.get("reusable") == "item_only" else bool(spec_doc.get("reusable", False))), tier=str(spec_doc.get("tier") or "").strip().lower(),
-            local_deps=dep_hashes, local_dep_bytes=dep_bytes, entry_bytes=raw,
+            env_id=env_id, reusable=("item_only" if spec_doc.get("reusable") == "item_only" else bool(spec_doc.get("reusable", False))),
+            tier=str(spec_doc.get("tier") or "").strip().lower(), origin=origin,
+            local_deps=dep_hashes, ext_deps=ext_dep_hashes, local_dep_bytes=dep_bytes, entry_bytes=raw,
         )
 
     src_text = raw.decode("utf-8", errors="ignore")
@@ -783,11 +903,11 @@ def load_python_script_spec(
     return MethodSpec(
         method_id=p.name, capability_version=f"{stem}@local", description=f"Local Python script {p.name}",
         argv_template=_with_gx_out_dir(a), entry_script=p, env_python=resolve_default_science_python(),
-        launch_env={"PYTHONPATH": os.pathsep.join([str(p.parent), *bio_library_paths()]), "GX_WORK_DIR": str(p.parent)},
+        launch_env={"PYTHONPATH": os.pathsep.join([str(p.parent), *domain_library_paths()]), "GX_WORK_DIR": str(p.parent)},
         input_roles=tuple(roles), optional_roles=frozenset(roles), expected_outputs=(),
         resources=dict(_DEFAULT_SCRIPT_RESOURCES), code_closure=eff_closure, source_mode="script",
-        package_id=stem, package_version="local", package_sha=eff_pkg_sha,
-        local_deps=dep_hashes, local_dep_bytes=dep_bytes, entry_bytes=raw,
+        package_id=stem, package_version="local", package_sha=eff_pkg_sha, origin=origin,
+        local_deps=dep_hashes, ext_deps=ext_dep_hashes, local_dep_bytes=dep_bytes, entry_bytes=raw,
     )
 
 
@@ -803,7 +923,7 @@ class UnifiedCatalog:
         self._load_installed = load_installed
 
     def _ensure_library_methods(self) -> None:
-        """Load zero-ceremony single-file scientific methods from gx_libs/methods/."""
+        """Load zero-ceremony single-file scientific methods from gx_libs/methods/ (require GX_METHOD_SPEC)."""
         if self._libs_loaded or not self._load_installed:
             return
         self._libs_loaded = True
@@ -813,37 +933,66 @@ class UnifiedCatalog:
                 if any(part.startswith("_") for part in pyf.relative_to(mdir).parts):
                     continue
                 try:
-                    sp = load_python_script_spec(pyf)
-                    if sp.method_id not in self._methods:
+                    sp = load_python_script_spec(pyf, require_spec=True, origin="builtin")
+                    if sp is not None and sp.method_id not in self._methods:
                         self._methods[sp.method_id] = sp
                 except Exception:
                     continue
 
     def _station_methods(self, *, allow_station: bool = True) -> dict[str, MethodSpec]:
-        """Dynamically scan `$GX_STATION_HOME/station_memory/methods/` (built-in family wins, live heldout-gated)."""
-        if not self._load_installed or not allow_station:
+        """Dynamically scan `GX_PACK_PATHS` (Layer 2) and `$GX_STATION_HOME/station_memory/methods/` (Layer 3).
+
+        Precedence: built-in (Layer 1) > external packs (Layer 2) > station_memory (Layer 3); family anti-hijack enforced.
+        """
+        if not self._load_installed:
             return {}
         self._ensure_library_methods()
-        builtin_bases = {mid.split("@", 1)[0].lower() for mid in self._methods}
-        builtin_bases |= {(sp.package_id or "").lower() for sp in self._methods.values() if sp.package_id}
+        claimed_bases = {mid.split("@", 1)[0].lower() for mid in self._methods}
+        claimed_bases |= {(sp.package_id or "").lower() for sp in self._methods.values() if sp.package_id}
         out: dict[str, MethodSpec] = {}
-        for pyf in discover_station_method_files(allow_station=allow_station):
+        cur_origin: str | None = None
+        origin_bases: set[str] = set()
+        for pyf, origin, _trusted in discover_pack_method_files(allow_station=allow_station, include_builtin=False):
+            if origin != cur_origin:
+                claimed_bases |= origin_bases
+                origin_bases = set()
+                cur_origin = origin
             try:
                 st = pyf.stat()
             except OSError:
                 continue
             ckey = (str(pyf), int(st.st_mtime_ns), int(st.st_size))
             sp = self._station_spec_cache.get(ckey)
+            if sp is not None and (sp.local_deps or sp.ext_deps):
+                try:
+                    for rel_d, exp_h in sp.local_deps.items():
+                        dp = (pyf.parent / rel_d).resolve()
+                        if not dp.is_file() or hashlib.sha256(dp.read_bytes()).hexdigest() != exp_h:
+                            sp = None
+                            break
+                    if sp is not None:
+                        for abs_d, exp_h in sp.ext_deps.items():
+                            dp = Path(abs_d)
+                            if not dp.is_file() or hashlib.sha256(dp.read_bytes()).hexdigest() != exp_h:
+                                sp = None
+                                break
+                except OSError:
+                    sp = None
             if sp is None:
                 try:
-                    sp = load_python_script_spec(pyf)
+                    sp = load_python_script_spec(pyf, require_spec=True, origin=origin)
                 except Exception:
+                    continue
+                if sp is None:
                     continue
                 self._station_spec_cache[ckey] = sp
             mbase_low = sp.method_id.split("@", 1)[0].lower()
             pkg_low = (sp.package_id or "").lower()
-            if mbase_low in builtin_bases or (pkg_low and pkg_low in builtin_bases):
+            if mbase_low in claimed_bases or (pkg_low and pkg_low in claimed_bases):
                 continue
+            origin_bases.add(mbase_low)
+            if pkg_low:
+                origin_bases.add(pkg_low)
             if sp.method_id not in out:
                 out[sp.method_id] = sp
         return out
@@ -898,9 +1047,7 @@ class UnifiedCatalog:
         self._ensure_library_methods()
         if (builtin := self._lookup_in_pool(name, self._methods)) is not None:
             return builtin
-        if allow_station:
-            return self._lookup_in_pool(name, self._station_methods(allow_station=True))
-        return None
+        return self._lookup_in_pool(name, self._station_methods(allow_station=allow_station))
 
     def describe_method(self, name: str, *, work_dir: Path | None = None, allow_station: bool = True) -> dict[str, Any] | None:
         if name in self._callables:
@@ -929,20 +1076,22 @@ class UnifiedCatalog:
         aliases, overlay_slots = _schema_compatibility()
         ot, js, mt = (object_type or "").strip().lower(), (json_schema or "").strip().lower(), (media_type or "").strip().lower()
         ext = Path(filename).suffix.lower().lstrip(".") if filename else ""
-        dman = _load_domain_manifests()
+        dman = _load_domain_manifests(allow_station=allow_station)
         fmt_map: dict[str, set[str]] = {"csv": {"csv", "table"}, "tsv": {"tsv", "table"}, "xlsx": {"xlsx", "table"}}
         for dext, dtoks in (dman["format_map"] or {}).items():
             fmt_map.setdefault(dext, set()).update(dtoks)
-        toks = set(fmt_map.get(ext, ()))
-        for mtok, mvals in (dman["media_tokens"] or {}).items():
-            if mtok in mt:
-                toks.update(mvals)
         primary_types: set[str] = set()
         for t in (ot, js):
             if t and t not in ("gx.fetched/1", "gx.work_output/1", "gx.local_input/1", "gx.continuation_data/1"):
                 primary_types.add(t)
                 primary_types |= aliases.get(t, set())
-        toks |= primary_types
+        if primary_types:
+            toks = set(primary_types)
+        else:
+            toks = set(fmt_map.get(ext, ()))
+            for mtok, mvals in (dman["media_tokens"] or {}).items():
+                if mtok in mt:
+                    toks.update(mvals)
         if not toks:
             return []
         scored: list[tuple[int, str, dict[str, Any]]] = []
@@ -993,6 +1142,7 @@ class UnifiedCatalog:
     def search(
         self, *, query: str | None = None, kind: str | None = None, limit: int = 30,
         extra_work_dirs: Sequence[Path] = (), compact: bool = False, allow_station: bool = True,
+        ambient: bool = False,
     ) -> list[dict[str, Any]]:
         kn = {
             "skills": "skill", "methods": "method", "scripts": "script", "tools": "tool",
@@ -1026,33 +1176,82 @@ class UnifiedCatalog:
                 exact = [clean(it) for it in all_items if str(it.get("id") or "").lower() == q]
                 if exact:
                     return exact[:limit]
-            dman = _load_domain_manifests()
-            raw_toks = [t for t in re.split(r"[\s/_.,;:+()-]+", q) if t]
+            dman = _load_domain_manifests(allow_station=allow_station)
+            _tok_re = re.compile(r"[a-z0-9]+|[\u4e00-\u9fff]+")
+            raw_toks = _tok_re.findall(q) or [t for t in re.split(r"[\s/_.,;:+()-]+", q) if t]
             _stops = frozenset({"a", "an", "the", "for", "and", "or", "of", "to", "in", "on", "with", "from", "by", "at", "is", "as"})
             if len(raw_toks) > 1:
                 raw_toks = [t for t in raw_toks if (len(t) > 1 or ord(t[0]) > 127) and t not in _stops] or raw_toks
+            raw_tok_set = set(raw_toks)
+            alias_toks: list[str] = []
+            for ak, av in dman["search_aliases"].items():
+                has_cjk = any(ord(ch) > 127 for ch in ak)
+                matched = (ak in q) if has_cjk else (ak in raw_tok_set or (" " in ak and ak in q))
+                if matched:
+                    alias_toks.extend(t for t in av.split() if t)
             exp_toks = [
                 *raw_toks,
-                *(val for t in raw_toks for suf, val in dman["suffix_aliases"].items() if len(t) > len(suf) + 1 and t.endswith(suf)),
-                *(t for ak, av in dman["search_aliases"].items() if ak in q for t in av.split() if t),
+                *(val for t in raw_toks for suf, val in dman["suffix_aliases"].items() if len(t) > len(suf) + 2 and t.endswith(suf)),
+                *alias_toks,
             ]
             tok_groups = [[tok, *((tok[:-5],) if len(tok) > 7 and tok.endswith("ation") else (tok[:-3],) if len(tok) > 5 and tok.endswith("ing") else (tok[:-3] + "y",) if len(tok) > 5 and tok.endswith("ies") else (tok[:-2],) if len(tok) > 4 and tok.endswith(("ed", "es")) else (tok[:-1],) if len(tok) > 3 and tok.endswith("s") else ())] for tok in dict.fromkeys(exp_toks)]
-            want_skill = q in ("skill", "skills") or bool({"skill", "skills"} & set(raw_toks))
+            want_skill = q in ("skill", "skills") or bool({"skill", "skills"} & raw_tok_set)
+
+            def _tok_match(cands: Sequence[str], tok_set: set[str], raw_blob: str) -> bool:
+                for c in cands:
+                    if not c:
+                        continue
+                    if any(ord(ch) > 127 for ch in c):
+                        if c in raw_blob:
+                            return True
+                    elif c in tok_set:
+                        return True
+                    elif len(c) >= 5 and any(t.startswith(c) or c.startswith(t) for t in tok_set if len(t) >= 5):
+                        return True
+                return False
+
             scored: list[tuple[int, str, dict[str, Any]]] = []
             for it in all_items:
                 iid = str(it.get("id") or "").lower()
                 sp = it.get("_meta")
-                parts = [str(it.get("description") or ""), str(it.get("title") or ""), str(it.get("_keywords") or "")]
+                desc_parts = [str(it.get("description") or ""), str(it.get("title") or ""), str(it.get("_keywords") or "")]
+                dom_parts: list[str] = [iid]
+                amb_parts: list[str] = []
                 if isinstance(sp, MethodSpec):
                     mc = sp.method_card or {}
                     ad_raw = mc.get("applicable_domain")
                     ad_txt = " ".join(str(x) for v in (ad_raw.values() if isinstance(ad_raw, Mapping) else ()) for x in (v if isinstance(v, (list, tuple)) else [v]))
                     gpu_toks = "gpu cuda" if (sp.resources.get("gpu") or sp.gpu_resources) else ""
-                    parts.extend([str(mc.get("family") or ""), str(mc.get("mechanism") or ""), str(mc.get("estimator") or ""), ad_txt, gpu_toks, " ".join(sp.input_roles), " ".join(str(s.get("object_type") or "") for s in (sp.input_slots or {}).values() if isinstance(s, Mapping)), " ".join(str(v) for v in (sp.output_types or {}).values())])
-                blob = f"{iid} {' '.join(parts)}".lower()
+                    amb_parts.append(ad_txt)
+                    dom_parts.extend([
+                        str(mc.get("family") or ""),
+                        str(mc.get("mechanism") or ""),
+                        str(mc.get("estimator") or ""),
+                        ad_txt,
+                        " ".join(sp.input_roles),
+                        " ".join(str(s.get("object_type") or "") for s in (sp.input_slots or {}).values() if isinstance(s, Mapping)),
+                        " ".join(str(v) for v in (sp.output_types or {}).values()),
+                    ])
+                    desc_parts.append(gpu_toks)
+                dom_blob = " ".join(dom_parts).lower()
+                full_blob = f"{dom_blob} {' '.join(desc_parts)}".lower()
+                iid_toks = set(_tok_re.findall(iid))
+                full_toks = set(_tok_re.findall(full_blob))
+                if ambient and isinstance(sp, MethodSpec):
+                    amb_blob = " ".join(amb_parts).lower()
+                    amb_toks = set(_tok_re.findall(amb_blob))
+                    iid_base = iid.split("@", 1)[0]
+                    has_dom_hit = (iid == q) or (iid_base in q) or any(
+                        _tok_match(cs, amb_toks, amb_blob) for cs in tok_groups
+                    )
+                    if not has_dom_hit:
+                        continue
                 sc = (50 if want_skill and it.get("kind") == "skill" else 0) + (100 if iid == q else (40 if q in iid else 0))
                 for cs in tok_groups:
-                    sc += 12 if any(c in iid for c in cs) else (8 if any(c in blob for c in cs) else 0)
+                    if _tok_match(cs, iid_toks, iid):
+                        sc += 12
+                    elif _tok_match(cs, full_toks, full_blob):
+                        sc += 8
                 if sc > 0:
                     scored.append((-sc, iid, clean(it)))
             scored.sort(key=lambda x: (x[0], x[1]))

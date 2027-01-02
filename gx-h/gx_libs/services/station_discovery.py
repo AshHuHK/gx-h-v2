@@ -11,7 +11,7 @@ from typing import Any, Callable, Mapping, Sequence
 from gx_core.v2.store import strict_json_loads
 
 _ENV_VAR_RE = re.compile(r"\$\{([A-Za-z0-9_]+)\}")
-_SITE_ENV_CACHE: dict[tuple[str, str, str], dict[str, dict[str, Any]]] = {}
+_SITE_ENV_CACHE: dict[tuple[str, str, str, str, str], dict[str, dict[str, Any]]] = {}
 _DB_META_CACHE: dict[tuple[str, int, int], tuple[dict[str, Any], str]] = {}
 
 
@@ -38,6 +38,68 @@ def station_memory_enabled(*, allow_station: bool = True, station_home: Path | s
     return True
 
 
+def iter_pack_roots(
+    hroot: Path | None = None,
+    *,
+    allow_station: bool = True,
+    station_home: Path | str | None = None,
+) -> list[tuple[Path, str, bool]]:
+    """Return ordered `(root_dir, origin, trusted)` across built-in `gx_libs/`, `GX_PACK_PATHS`, and `station_memory/`.
+
+    Precedence & trust:
+      1. Built-in (`gx_libs/`): origin='builtin', trusted=True, always active.
+      2. External operator packs (`GX_PACK_PATHS`, os.pathsep-separated): origin='pack:<name>', trusted=True, active in heldout.
+      3. Dynamic station memory (`$GX_STATION_HOME/station_memory/`): origin='station_memory', trusted=False, live heldout-gated.
+    """
+    base_root = (hroot or harness_root()).resolve()
+    builtin_dir = (base_root / "gx_libs").resolve()
+    roots: list[tuple[Path, str, bool]] = []
+    seen: set[Path] = set()
+    if builtin_dir.is_dir():
+        roots.append((builtin_dir, "builtin", True))
+        seen.add(builtin_dir)
+    raw_packs = os.environ.get("GX_PACK_PATHS") or ""
+    pack_idx = 0
+    for entry in raw_packs.split(os.pathsep):
+        raw_p = entry.strip()
+        if not raw_p:
+            continue
+        try:
+            p = Path(raw_p).expanduser().resolve()
+        except OSError:
+            continue
+        if p.is_dir() and p not in seen:
+            seen.add(p)
+            pname = re.sub(r"[^A-Za-z0-9._-]+", "_", p.name).strip("_") or "ext"
+            roots.append((p, f"pack:{pack_idx}:{pname}", True))
+            pack_idx += 1
+    if station_memory_enabled(allow_station=allow_station, station_home=station_home):
+        sdir = station_memory_dir(station_home)
+        if sdir is not None and not sdir.is_symlink() and sdir.is_dir():
+            sres = sdir.resolve()
+            if sres not in seen:
+                seen.add(sres)
+                roots.append((sres, "station_memory", False))
+    return roots
+
+
+def is_trusted_method_path(path: Path | None, hroot: Path | None = None) -> bool:
+    """Return True iff `path` resides inside `<root>/methods/` of a trusted layer (built-in or `GX_PACK_PATHS`)."""
+    if path is None:
+        return False
+    try:
+        target = path.resolve()
+    except OSError:
+        return False
+    for rdir, _origin, trusted in iter_pack_roots(hroot, allow_station=False):
+        if not trusted:
+            continue
+        mdir = (rdir / "methods").resolve()
+        if target.is_relative_to(mdir):
+            return True
+    return False
+
+
 def _safe_contained_file(path: Path, root: Path) -> Path | None:
     """Return resolved path iff `path` is a regular non-symlink file strictly inside non-symlink `root`."""
     try:
@@ -62,9 +124,13 @@ def _safe_contained_file(path: Path, root: Path) -> Path | None:
         return None
 
 
-def load_domain_manifests(hroot: Path | None = None) -> dict[str, Any]:
-    """Load declarative domain manifests from gx_libs/domains/*.json and gx_libs/direct_*_libraries.json."""
-    root = (hroot or harness_root()).resolve()
+def load_domain_manifests(hroot: Path | None = None, *, allow_station: bool = True) -> dict[str, Any]:
+    """Load declarative domain manifests across built-in `gx_libs/`, `GX_PACK_PATHS`, and `station_memory/`.
+
+    Built-in > external pack > station_memory precedence applies on collisions.
+    Host-imported hooks (`previewers`, `request_seed_patches`, global `paths`) are honored ONLY from trusted layers (1–2).
+    """
+    base_root = (hroot or harness_root()).resolve()
     out: dict[str, Any] = {
         "paths": [],
         "libraries": [],
@@ -74,61 +140,95 @@ def load_domain_manifests(hroot: Path | None = None) -> dict[str, Any]:
         "media_tokens": {},
         "sniff_rules": [],
         "request_seed_patches": [],
+        "previewers": {},
         "schema_compatibility": {"aliases": [], "method_slots": {}},
         "format_map": {},
         "uri_shorthands": {},
     }
-    libs_dir = root / "gx_libs"
-    if not libs_dir.is_dir():
-        return out
-    dom_dir = libs_dir / "domains"
-    files = sorted(libs_dir.glob("direct_*_libraries.json")) + (sorted(dom_dir.glob("*.json")) if dom_dir.is_dir() else [])
-    for p in files:
-        try:
-            doc = strict_json_loads(p.read_bytes(), require_object=True)
-        except Exception:
-            continue
-        for x in doc.get("paths") or ():
-            sx = str(x)
-            if sx not in out["paths"]:
-                out["paths"].append(sx)
-        out["libraries"].extend(dict(x) for x in (doc.get("libraries") or ()) if isinstance(x, Mapping))
-        for k_map in ("search_aliases", "suffix_aliases", "media_types"):
-            for k, v in (doc.get(k_map) or {}).items():
-                if isinstance(v, str):
-                    out[k_map][str(k).lower()] = v.lower() if k_map != "media_types" else v
-        for k_lst, strip_dot in (("media_tokens", False), ("format_map", True)):
-            for k, vals in (doc.get(k_lst) or {}).items():
-                if isinstance(vals, Sequence) and not isinstance(vals, (str, bytes)):
-                    kk = str(k).lower().lstrip(".") if strip_dot else str(k).lower()
-                    out[k_lst].setdefault(kk, []).extend(str(t).lower() for t in vals)
-        out["sniff_rules"].extend(
-            dict(sr)
-            for sr in (doc.get("sniff_rules") or ())
-            if isinstance(sr, Mapping) and sr.get("prefixes") and sr.get("ext")
-        )
-        out["request_seed_patches"].extend(
-            {str(k): str(v) for k, v in sp.items() if isinstance(v, str)}
-            for sp in (doc.get("request_seed_patches") or ())
-            if isinstance(sp, Mapping) and sp.get("role") and sp.get("field")
-        )
-        sc = doc.get("schema_compatibility")
-        if isinstance(sc, Mapping):
-            out["schema_compatibility"]["aliases"].extend(
-                [str(x) for x in g]
-                for g in (sc.get("aliases") or ())
-                if isinstance(g, Sequence) and not isinstance(g, (str, bytes))
+    for rdir, origin, trusted in iter_pack_roots(base_root, allow_station=allow_station):
+        if trusted:
+            auto_lib = (rdir / "lib").resolve()
+            if auto_lib.is_dir() and str(auto_lib) not in out["paths"]:
+                out["paths"].append(str(auto_lib))
+        dom_dir = rdir / "domains"
+        files: list[Path] = []
+        if origin == "builtin":
+            files.extend(sorted(rdir.glob("direct_*_libraries.json")))
+        if dom_dir.is_dir() and (trusted or not dom_dir.is_symlink()):
+            for cand in sorted(dom_dir.glob("*.json")):
+                if trusted:
+                    if cand.is_file():
+                        files.append(cand)
+                else:
+                    safe = _safe_contained_file(cand, dom_dir)
+                    if safe is not None:
+                        files.append(safe)
+        path_base = base_root if origin == "builtin" else rdir
+        for p in files:
+            try:
+                doc = strict_json_loads(p.read_bytes(), require_object=True)
+            except Exception:
+                continue
+            if trusted:
+                for x in doc.get("paths") or ():
+                    raw_rel = str(x).strip()
+                    if not raw_rel:
+                        continue
+                    cand_dir = (path_base / raw_rel).resolve()
+                    if not cand_dir.is_dir() and origin == "builtin":
+                        cand_dir = (rdir / raw_rel).resolve()
+                    if cand_dir.is_dir() and str(cand_dir) not in out["paths"]:
+                        out["paths"].append(str(cand_dir))
+                out["libraries"].extend(dict(x) for x in (doc.get("libraries") or ()) if isinstance(x, Mapping))
+                out["request_seed_patches"].extend(
+                    {str(k): str(v) for k, v in sp.items() if isinstance(v, str)}
+                    for sp in (doc.get("request_seed_patches") or ())
+                    if isinstance(sp, Mapping) and sp.get("role") and sp.get("field")
+                )
+                for ext, target in (doc.get("previewers") or {}).items():
+                    if isinstance(target, str) and ":" in target:
+                        ek = str(ext).strip().lower()
+                        ek = ek if ek.startswith(".") else f".{ek}"
+                        out["previewers"].setdefault(ek, target.strip())
+            for k_map in ("search_aliases", "suffix_aliases", "media_types"):
+                for k, v in (doc.get(k_map) or {}).items():
+                    if isinstance(v, str):
+                        nk = str(k).lower()
+                        nv = v.lower() if k_map != "media_types" else v
+                        out[k_map].setdefault(nk, nv)
+            for k_lst, strip_dot in (("media_tokens", False), ("format_map", True)):
+                for k, vals in (doc.get(k_lst) or {}).items():
+                    if isinstance(vals, Sequence) and not isinstance(vals, (str, bytes)):
+                        kk = str(k).lower().lstrip(".") if strip_dot else str(k).lower()
+                        dst = out[k_lst].setdefault(kk, [])
+                        for t in vals:
+                            st = str(t).lower()
+                            if st not in dst:
+                                dst.append(st)
+            out["sniff_rules"].extend(
+                dict(sr)
+                for sr in (doc.get("sniff_rules") or ())
+                if isinstance(sr, Mapping) and sr.get("prefixes") and sr.get("ext")
             )
-            for mb, tps in (sc.get("method_slots") or {}).items():
-                if isinstance(tps, Sequence) and not isinstance(tps, (str, bytes)):
-                    out["schema_compatibility"]["method_slots"].setdefault(str(mb).lower(), []).extend(
-                        str(t) for t in tps
+            sc = doc.get("schema_compatibility")
+            if isinstance(sc, Mapping):
+                out["schema_compatibility"]["aliases"].extend(
+                    [str(x) for x in g]
+                    for g in (sc.get("aliases") or ())
+                    if isinstance(g, Sequence) and not isinstance(g, (str, bytes))
+                )
+                for mb, tps in (sc.get("method_slots") or {}).items():
+                    if isinstance(tps, Sequence) and not isinstance(tps, (str, bytes)):
+                        out["schema_compatibility"]["method_slots"].setdefault(str(mb).lower(), []).extend(
+                            str(t) for t in tps
+                        )
+            for pref, cfg in (doc.get("uri_shorthands") or {}).items():
+                if isinstance(cfg, Mapping) and isinstance(cfg.get("default"), str):
+                    pk = str(pref).lower().rstrip(":")
+                    out["uri_shorthands"].setdefault(
+                        pk,
+                        {str(k): str(v) for k, v in cfg.items() if isinstance(v, str)},
                     )
-        for pref, cfg in (doc.get("uri_shorthands") or {}).items():
-            if isinstance(cfg, Mapping) and isinstance(cfg.get("default"), str):
-                out["uri_shorthands"][str(pref).lower().rstrip(":")] = {
-                    str(k): str(v) for k, v in cfg.items() if isinstance(v, str)
-                }
     return out
 
 
@@ -145,6 +245,11 @@ def domain_uri_shorthands(hroot: Path | None = None) -> dict[str, dict[str, str]
 
 def domain_media_types(hroot: Path | None = None) -> dict[str, str]:
     return load_domain_manifests(hroot)["media_types"]
+
+
+def domain_previewers(hroot: Path | None = None) -> dict[str, str]:
+    """Return trusted domain previewer targets (`{ext: 'mod:fn'}`) from Layers 1–2 only."""
+    return dict(load_domain_manifests(hroot, allow_station=False)["previewers"])
 
 
 def schema_compatibility(hroot: Path | None = None) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
@@ -168,36 +273,56 @@ def schema_compatibility(hroot: Path | None = None) -> tuple[dict[str, set[str]]
 
 
 def domain_library_paths(hroot: Path | None = None) -> list[str]:
-    root = (hroot or harness_root()).resolve()
-    return [str((root / rel).resolve()) for rel in load_domain_manifests(root)["paths"] if (root / rel).is_dir()]
+    return list(load_domain_manifests(hroot, allow_station=False)["paths"])
 
 
 def direct_libraries(hroot: Path | None = None) -> list[dict[str, Any]]:
-    return load_domain_manifests(hroot)["libraries"]
+    return load_domain_manifests(hroot, allow_station=False)["libraries"]
+
+
+def discover_pack_method_files(
+    hroot: Path | None = None,
+    *,
+    allow_station: bool = True,
+    station_home: Path | str | None = None,
+    include_builtin: bool = False,
+) -> list[tuple[Path, str, bool]]:
+    """Discover `.py` method files across symmetric pack roots (`(path, origin, trusted)`)."""
+    out: list[tuple[Path, str, bool]] = []
+    for rdir, origin, trusted in iter_pack_roots(hroot, allow_station=allow_station, station_home=station_home):
+        if origin == "builtin" and not include_builtin:
+            continue
+        mdir = rdir / "methods"
+        if not mdir.is_dir() or (not trusted and mdir.is_symlink()):
+            continue
+        for pyf in sorted(mdir.rglob("*.py")):
+            try:
+                rel_parts = pyf.relative_to(mdir).parts
+            except ValueError:
+                continue
+            if any(part.startswith("_") or part.startswith(".") for part in rel_parts):
+                continue
+            if trusted:
+                if pyf.is_file():
+                    out.append((pyf.resolve(), origin, True))
+            else:
+                safe = _safe_contained_file(pyf, mdir)
+                if safe is not None:
+                    out.append((safe, origin, False))
+    return out
 
 
 def discover_station_method_files(*, allow_station: bool = True, station_home: Path | str | None = None) -> list[Path]:
     """Return regular non-symlink `.py` plugin files from `$GX_STATION_HOME/station_memory/methods/`."""
-    if not station_memory_enabled(allow_station=allow_station, station_home=station_home):
-        return []
-    sdir = station_memory_dir(station_home)
-    if sdir is None:
-        return []
-    mdir = sdir / "methods"
-    if mdir.is_symlink() or not mdir.is_dir():
-        return []
-    out: list[Path] = []
-    for pyf in sorted(mdir.rglob("*.py")):
-        try:
-            rel_parts = pyf.relative_to(mdir).parts
-        except ValueError:
-            continue
-        if any(part.startswith("_") or part.startswith(".") for part in rel_parts):
-            continue
-        safe = _safe_contained_file(pyf, mdir)
-        if safe is not None:
-            out.append(safe)
-    return out
+    return [
+        p
+        for p, origin, _trusted in discover_pack_method_files(
+            allow_station=allow_station,
+            station_home=station_home,
+            include_builtin=False,
+        )
+        if origin == "station_memory"
+    ]
 
 
 def _scan_database_dir(
@@ -255,22 +380,17 @@ def discover_databases(
     hroot: Path | None = None, *, include_keywords: bool = False, allow_station: bool = True
 ) -> list[dict[str, Any]]:
     seen_ids: set[str] = set()
-    builtin_dir = (hroot or harness_root()).resolve() / "gx_libs" / "databases"
-    out = _scan_database_dir(
-        builtin_dir, include_keywords=include_keywords, require_safe=False, seen_ids=seen_ids, origin="builtin"
-    )
-    if station_memory_enabled(allow_station=allow_station):
-        sdir = station_memory_dir()
-        if sdir is not None:
-            out.extend(
-                _scan_database_dir(
-                    sdir / "databases",
-                    include_keywords=include_keywords,
-                    require_safe=True,
-                    seen_ids=seen_ids,
-                    origin="station_memory",
-                )
+    out: list[dict[str, Any]] = []
+    for rdir, origin, trusted in iter_pack_roots(hroot, allow_station=allow_station):
+        out.extend(
+            _scan_database_dir(
+                rdir / "databases",
+                include_keywords=include_keywords,
+                require_safe=(not trusted),
+                seen_ids=seen_ids,
+                origin=origin,
             )
+        )
     return out
 
 
@@ -331,22 +451,17 @@ def discover_optional_skills(
     hroot: Path | None = None, *, include_keywords: bool = False, allow_station: bool = True
 ) -> list[dict[str, Any]]:
     seen_ids: set[str] = set()
-    builtin_dir = (hroot or harness_root()).resolve() / "gx_libs" / "skills"
-    out = _scan_skills_dir(
-        builtin_dir, include_keywords=include_keywords, require_safe=False, seen_ids=seen_ids, origin="builtin"
-    )
-    if station_memory_enabled(allow_station=allow_station):
-        sdir = station_memory_dir()
-        if sdir is not None:
-            out.extend(
-                _scan_skills_dir(
-                    sdir / "skills",
-                    include_keywords=include_keywords,
-                    require_safe=True,
-                    seen_ids=seen_ids,
-                    origin="station_memory",
-                )
+    out: list[dict[str, Any]] = []
+    for rdir, origin, trusted in iter_pack_roots(hroot, allow_station=allow_station):
+        out.extend(
+            _scan_skills_dir(
+                rdir / "skills",
+                include_keywords=include_keywords,
+                require_safe=(not trusted),
+                seen_ids=seen_ids,
+                origin=origin,
             )
+        )
     return out
 
 
@@ -354,16 +469,16 @@ def read_optional_skill(name: str, hroot: Path | None = None, *, allow_station: 
     stem = name[:-3] if name.endswith(".md") else name
     if not re.fullmatch(r"[A-Za-z0-9._-]+", stem):
         return None
-    builtin_dir = (hroot or harness_root()).resolve() / "gx_libs" / "skills"
-    if builtin_dir.is_dir():
-        p = (builtin_dir / f"{stem}.md").resolve()
-        if p.parent == builtin_dir.resolve() and p.is_file():
-            return {"id": stem, "kind": "skill", "path": str(p), "content": p.read_text(encoding="utf-8", errors="replace")}
-    if station_memory_enabled(allow_station=allow_station):
-        sdir = station_memory_dir()
-        if sdir is not None:
-            st_skills = sdir / "skills"
-            safe = _safe_contained_file(st_skills / f"{stem}.md", st_skills)
+    for rdir, _origin, trusted in iter_pack_roots(hroot, allow_station=allow_station):
+        sdir = rdir / "skills"
+        if not sdir.is_dir():
+            continue
+        if trusted:
+            p = (sdir / f"{stem}.md").resolve()
+            if p.parent == sdir.resolve() and p.is_file():
+                return {"id": stem, "kind": "skill", "path": str(p), "content": p.read_text(encoding="utf-8", errors="replace")}
+        else:
+            safe = _safe_contained_file(sdir / f"{stem}.md", sdir)
             if safe is not None:
                 return {"id": stem, "kind": "skill", "path": str(safe), "content": safe.read_text(encoding="utf-8", errors="replace")}
     return None
@@ -397,11 +512,102 @@ def _detect_science_root(root: Path) -> str | None:
     return None
 
 
+def _merge_env_cfg_file(
+    envs: dict[str, dict[str, Any]],
+    cfg: Path,
+    *,
+    base_vars: Mapping[str, str],
+    pack_root: Path | None = None,
+    override: bool = True,
+) -> None:
+    if not cfg.is_file():
+        return
+    try:
+        doc = strict_json_loads(cfg.read_bytes(), require_object=True)
+    except Exception:
+        return
+    vars_map: dict[str, str] = dict(base_vars)
+    if pack_root is not None:
+        vars_map["GX_PACK_ROOT"] = str(pack_root.resolve())
+    for rname, rmeta in (doc.get("roots") or {}).items():
+        if str(rname) not in vars_map:
+            if os.environ.get(str(rname)):
+                vars_map[str(rname)] = os.environ[str(rname)]
+            elif isinstance(rmeta, Mapping) and isinstance(rmeta.get("default"), str):
+                vars_map[str(rname)] = _expand_vars(rmeta["default"], vars_map)
+    items_raw: list[Mapping[str, Any]] = []
+    if isinstance(doc.get("environments"), list):
+        items_raw = [x for x in doc["environments"] if isinstance(x, Mapping) and x.get("env_id")]
+    else:
+        for k, v in doc.items():
+            if k not in ("roots", "schema", "version", "description") and isinstance(v, Mapping):
+                items_raw.append({"env_id": str(v.get("env_id") or k), **dict(v)})
+    for item in items_raw:
+        eid = str(item["env_id"])
+        if not override and eid in envs:
+            continue
+        prefix = _expand_vars(str(item.get("prefix") or ""), vars_map)
+        raw_py = str(item.get("python_executable") or item.get("python") or "")
+        py_exe = (
+            _expand_vars(raw_py.replace("{env.prefix}", prefix), vars_map)
+            if raw_py
+            else (str(Path(prefix) / "bin" / "python") if prefix else sys.executable)
+        )
+        bins = {
+            str(bk): _expand_vars(str(bv).replace("{env.prefix}", prefix), vars_map)
+            for bk, bv in (item.get("binaries") or {}).items()
+            if isinstance(bv, str)
+        }
+        rt_pref = [
+            _expand_vars(str(t).replace("{env.prefix}", prefix), vars_map)
+            for t in (item.get("argv_prefix") or ())
+            if isinstance(t, str) and str(t).strip()
+        ]
+        env_allow = [str(k) for k in (item.get("env_allowlist") or ()) if isinstance(k, str) and k.strip()]
+        static_env = {
+            str(ek): _expand_vars(str(ev).replace("{env.prefix}", prefix), vars_map)
+            for ek, ev in (item.get("env") or {}).items()
+            if isinstance(ek, str) and ek.strip() and isinstance(ev, str)
+        }
+        envs[eid] = {
+            "env_id": eid,
+            "python": py_exe,
+            "prefix": prefix,
+            "binaries": bins,
+            **({"argv_prefix": rt_pref} if rt_pref else {}),
+            **({"env_allowlist": env_allow} if env_allow else {}),
+            **({"env": static_env} if static_env else {}),
+        }
+
+
 def load_site_environments(hroot: Path | None = None) -> dict[str, dict[str, Any]]:
+    """Load site environments: built-in > earlier GX_PACK_PATHS > later GX_PACK_PATHS, overridden by GX_SITE_ENVIRONMENTS."""
     root = (hroot or harness_root()).resolve()
     sci_root = _detect_science_root(root) or ""
     ash_root_env = os.environ.get("GX_ASH_PROJ_ROOT") or ""
-    key = (str(root), sci_root, ash_root_env)
+    pack_env = os.environ.get("GX_PACK_PATHS") or ""
+    site_env_overlay = os.environ.get("GX_SITE_ENVIRONMENTS") or ""
+    cfg_files: list[tuple[Path, Path | None, bool]] = [(root / "config" / "science_environments.json", None, True)]
+    for rdir, origin, trusted in iter_pack_roots(root, allow_station=False):
+        if trusted and origin != "builtin":
+            cfg_files.append((rdir / "environments.json", rdir, False))
+    for raw_cfg in site_env_overlay.split(os.pathsep):
+        c_str = raw_cfg.strip()
+        if not c_str:
+            continue
+        try:
+            cp = Path(c_str).expanduser().resolve()
+        except OSError:
+            continue
+        cfg_files.append((cp, cp.parent, True))
+    stamps: list[tuple[str, int, int]] = []
+    for cf, _pr, _ov in cfg_files:
+        try:
+            st = cf.stat()
+            stamps.append((str(cf), int(st.st_mtime_ns), int(st.st_size)))
+        except OSError:
+            continue
+    key = (str(root), sci_root, ash_root_env, pack_env, site_env_overlay, tuple(stamps))
     if key in _SITE_ENV_CACHE:
         return _SITE_ENV_CACHE[key]
     envs: dict[str, dict[str, Any]] = {
@@ -412,54 +618,14 @@ def load_site_environments(hroot: Path | None = None) -> dict[str, dict[str, Any
             "binaries": {},
         }
     }
-    cfg = root / "config" / "science_environments.json"
-    if cfg.is_file():
-        try:
-            doc = strict_json_loads(cfg.read_bytes(), require_object=True)
-            ash_cand = root.parent.parent.parent / "ash_proj"
-            base_root = ash_root_env or sci_root or str(ash_cand if ash_cand.is_dir() else root.parent)
-            vars_map: dict[str, str] = {
-                "GX_ASH_PROJ_ROOT": base_root,
-                **({"GX_SCIENCE_ROOT": sci_root} if sci_root else {}),
-            }
-            for rname, rmeta in (doc.get("roots") or {}).items():
-                if str(rname) not in vars_map:
-                    if os.environ.get(str(rname)):
-                        vars_map[str(rname)] = os.environ[str(rname)]
-                    elif isinstance(rmeta, Mapping) and isinstance(rmeta.get("default"), str):
-                        vars_map[str(rname)] = _expand_vars(rmeta["default"], vars_map)
-            for item in doc.get("environments") or ():
-                if not isinstance(item, Mapping) or not item.get("env_id"):
-                    continue
-                eid = str(item["env_id"])
-                prefix = _expand_vars(str(item.get("prefix") or ""), vars_map)
-                raw_py = str(item.get("python_executable") or "")
-                py_exe = (
-                    _expand_vars(raw_py.replace("{env.prefix}", prefix), vars_map)
-                    if raw_py
-                    else (str(Path(prefix) / "bin" / "python") if prefix else sys.executable)
-                )
-                bins = {
-                    str(bk): _expand_vars(str(bv).replace("{env.prefix}", prefix), vars_map)
-                    for bk, bv in (item.get("binaries") or {}).items()
-                    if isinstance(bv, str)
-                }
-                rt_pref = [
-                    _expand_vars(str(t).replace("{env.prefix}", prefix), vars_map)
-                    for t in (item.get("argv_prefix") or ())
-                    if isinstance(t, str) and str(t).strip()
-                ]
-                env_allow = [str(k) for k in (item.get("env_allowlist") or ()) if isinstance(k, str) and k.strip()]
-                envs[eid] = {
-                    "env_id": eid,
-                    "python": py_exe,
-                    "prefix": prefix,
-                    "binaries": bins,
-                    **({"argv_prefix": rt_pref} if rt_pref else {}),
-                    **({"env_allowlist": env_allow} if env_allow else {}),
-                }
-        except Exception:
-            pass
+    ash_cand = root.parent.parent.parent / "ash_proj"
+    base_root = ash_root_env or sci_root or str(ash_cand if ash_cand.is_dir() else root.parent)
+    base_vars: dict[str, str] = {
+        "GX_ASH_PROJ_ROOT": base_root,
+        **({"GX_SCIENCE_ROOT": sci_root} if sci_root else {}),
+    }
+    for cf, pr, ov in cfg_files:
+        _merge_env_cfg_file(envs, cf, base_vars=base_vars, pack_root=pr, override=ov)
     _SITE_ENV_CACHE[key] = envs
     return envs
 
@@ -565,7 +731,7 @@ def build_ambient_station_snapshot(
     diag_pick: Any = None
     seen_ids: set[str] = set()
     if task:
-        hits = catalog.search(query=task[:4000], kind="method", limit=12, compact=True)
+        hits = catalog.search(query=task[:4000], kind="method", limit=12, compact=True, ambient=True)
         for h in hits:
             mid = str(h.get("id") or "")
             if h.get("kind") != "method" or mid in seen_ids:
@@ -576,7 +742,7 @@ def build_ambient_station_snapshot(
             elif mid in diag_by_id and diag_pick is None:
                 diag_pick = diag_by_id[mid]
                 seen_ids.add(mid)
-    if not gen_chosen and diag_pick is None:
+    if not task and not gen_chosen and diag_pick is None:
         for sp in sorted(gen_by_id.values(), key=lambda x: x.method_id):
             if sp.method_id not in seen_ids:
                 gen_chosen.append(sp)
@@ -614,14 +780,17 @@ def build_ambient_station_snapshot(
         present_n = 0
         for eid, einfo in envs_loader().items():
             ep = str(einfo.get("python") or "")
-            if eid != "control-plane-python" and ep and os.path.isfile(ep):
+            has_container = bool(einfo.get("argv_prefix"))
+            if eid != "control-plane-python" and ((ep and os.path.isfile(ep)) or has_container):
                 present_n += 1
                 pref = str(einfo.get("prefix") or "").strip()
                 if pref:
                     proot = str(Path(os.path.normpath(pref)).parent)
-                else:
+                elif ep and os.path.isfile(ep):
                     ep_parents = Path(os.path.normpath(ep)).parents
                     proot = str(ep_parents[min(2, len(ep_parents) - 1)])
+                else:
+                    proot = "container"
                 present_dirs[proot] = present_dirs.get(proot, 0) + 1
         if present_n > 0 and present_dirs:
             top_root, top_n = max(present_dirs.items(), key=lambda kv: (kv[1], kv[0]))
@@ -630,7 +799,25 @@ def build_ambient_station_snapshot(
     except Exception:
         env_line = ""
 
-    mem_n = count_live_valid_studies(current_run_id=run_id)
+    mem_n = 0
+    if (
+        os.environ.get("GX_HELDOUT_RUN") != "1"
+        and os.environ.get("GX_STUDY_MEMORY") != "0"
+        and os.environ.get("GX_AUTO_REUSE") != "0"
+    ):
+        sdir_b = station_memory_dir()
+        if sdir_b is not None and not sdir_b.is_symlink() and (sdir_b / "studies").is_dir() and not (sdir_b / "studies").is_symlink():
+            try:
+                for p in sorted((sdir_b / "studies").glob("*.json"), reverse=True)[:32]:
+                    if p.is_symlink() or not p.is_file() or p.stat().st_size > 4096:
+                        continue
+                    cdoc = strict_json_loads(p.read_bytes(), require_object=True)
+                    orig = cdoc.get("origin") if isinstance(cdoc.get("origin"), Mapping) else {}
+                    srun = str(orig.get("source_run") or "")
+                    if srun and (not run_id or srun != run_id):
+                        mem_n += 1
+            except Exception:
+                mem_n = 0
     mem_seg = f" | mem {mem_n}" if mem_n > 0 else ""
     budget_b = 1100
     max_lines = 9

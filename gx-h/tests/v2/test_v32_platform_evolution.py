@@ -489,7 +489,7 @@ class TestGXv32PlatformEvolution(unittest.TestCase):
     def test_06_track2_optional_skills_zero_ceremony_and_deletable(self) -> None:
         """All 4 Track 2 optional skills are concise (<=150 LOC), leak-free, discoverable on demand, never injected, and cleanly deletable."""
         skills = discover_optional_skills()
-        self.assertEqual([s["id"] for s in skills], ["control-first-design", "experimental-feedback", "literature-novelty", "scientific-critique"])
+        self.assertTrue({"control-first-design", "experimental-feedback", "literature-novelty", "scientific-critique"}.issubset({s["id"] for s in skills}))
         for s in skills:
             text = Path(s["path"]).read_text(encoding="utf-8")
             self.assertLessEqual(len(text.splitlines()), 150, f"Skill {s['id']} exceeded 150 lines")
@@ -502,7 +502,7 @@ class TestGXv32PlatformEvolution(unittest.TestCase):
             self.assertEqual(discover_optional_skills(root), [])
             store, _arts, _bud, _eng, _run, sess = _make_session(root)
             try:
-                self.assertEqual(len(sess.dispatch("gx_find", {"kind": "skill"})["items"]), 4)
+                self.assertEqual(len(sess.dispatch("gx_find", {"kind": "skill"})["items"]), len(skills))
                 card = sess.dispatch("gx_find", {"ref": "control-first-design"})
                 self.assertEqual(card["kind"], "skill")
             finally:

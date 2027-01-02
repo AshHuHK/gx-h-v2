@@ -31,7 +31,7 @@ from gx_libs.services.station_cache import (
     try_reuse as _try_reuse_impl,
     validate_reuse_replay as _validate_reuse_replay_impl,
 )
-from gx_libs.services.station_discovery import station_memory_dir
+from gx_libs.services.station_discovery import is_trusted_method_path, station_memory_dir
 
 from ..errors import IdempotencyConflict, ResourceDenied, SchemaInvalid, ScopeDenied
 from ..v2.artifacts import ArtifactStore
@@ -367,11 +367,23 @@ class ResearchSession:
             eff_blind = bool(p.get("blind") or (pmod and self._modules.get(str(pmod), {}).get("blind")))
             if k == "module.opened":
                 self._modules[sid] = {"module_id": sid, "blind": eff_blind, "refs": list(p.get("refs") or ())}
+            raw_st_ts = p.get("started_ts")
+            if not isinstance(raw_st_ts, (int, float)):
+                ev_ts = ev.get("ts")
+                if isinstance(ev_ts, (int, float)) and ev_ts > 0:
+                    raw_st_ts = int(ev_ts // 1000) if ev_ts > 10_000_000_000 else int(ev_ts)
+                elif isinstance(ev_ts, str) and ev_ts.strip():
+                    try:
+                        from datetime import datetime
+                        raw_st_ts = int(datetime.fromisoformat(ev_ts.strip().replace("Z", "+00:00")).timestamp())
+                    except Exception:
+                        raw_st_ts = None
             self._seats[sid] = {
                 "seat_id": sid, "kind": "module" if k == "module.opened" else "subagent", "module_id": pmod,
                 "blind": eff_blind, "parent": ev.get("actor") if k == "module.opened" else p.get("parent"),
                 "allowed_refs": list(p.get("refs") or ()), "bundle_dir": p.get("bundle_dir"),
                 "question": str(p.get("question") or ""), "opened_event_id": eid, "completed_event_id": None,
+                "started_ts": int(raw_st_ts) if isinstance(raw_st_ts, (int, float)) and raw_st_ts > 0 else None,
                 "background": bool(p.get("background")), "bg_mode": p.get("bg_mode"), "owner_pid": p.get("owner_pid"),
                 "work_dir": p.get("work_dir") or (prev_s.get("work_dir") if is_res else None),
                 "base_checkpoint": p.get("base_checkpoint") or (prev_s.get("base_checkpoint") if is_res else None),
@@ -739,8 +751,14 @@ class ResearchSession:
             if job["status"] == "CREATED":
                 queued_rule = "gpu_gang_reserved"
         else:
+            hw_u = str((extra_exec or {}).get("hot_weights_gpu_uuid") or "").strip()
+            gpu_cnt = int((call.resolved.gpu or {}).get("count") or 1) if call.resolved.gpu is not None else 0
+            launch_gopts = {"expected_uuid": hw_u} if (hw_u and gpu_cnt == 1) else None
             try:
-                job = self._launch_with_cpu_spread(job["job_id"], int(call.resolved.cpu_threads))
+                if launch_gopts:
+                    job = self._launch_with_cpu_spread(job["job_id"], int(call.resolved.cpu_threads), gpu_opts=launch_gopts)
+                else:
+                    job = self._launch_with_cpu_spread(job["job_id"], int(call.resolved.cpu_threads))
             except ResourceDenied as exc:
                 rule = str((exc.details or {}).get("rule") or "")
                 if self._is_transient_gpu_denial(rule):
@@ -1367,7 +1385,7 @@ class ResearchSession:
             if self._global_cache_dir() is not None:
                 self._publish_job_cache_from_db(jid_ok)
         launched: list[str] = []
-        queued_rows = self.store.conn.execute("SELECT job_id, resources_json FROM jobs WHERE run_id=? AND status='CREATED' ORDER BY rowid ASC", (self.run_id,)).fetchall()
+        queued_rows = self.store.conn.execute("SELECT job_id, resources_json, exec_json FROM jobs WHERE run_id=? AND status='CREATED' ORDER BY rowid ASC", (self.run_id,)).fetchall()
         free_uuids: set[str] | None = None
         reserved_gang = 0
         reserved_uuids: set[str] = set()
@@ -1384,10 +1402,14 @@ class ResearchSession:
             jid = str(r["job_id"])
             try:
                 res = strict_json_loads(r["resources_json"], require_object=True) if r["resources_json"] else {}
+                ex_q = strict_json_loads(r["exec_json"], require_object=True) if r["exec_json"] else {}
                 g_res = res.get("gpu")
                 need_g = max(1, int(g_res.get("count") or 1)) if isinstance(g_res, Mapping) else 0
                 exp_gpu = (res.get("guard_policy") or {}).get("expected_gpu")
                 pinned_u = {u.strip() for u in str(exp_gpu.get("uuid") or "").split(",") if u.strip()} if isinstance(exp_gpu, Mapping) else set()
+                hw_q_uuid = str(ex_q.get("hot_weights_gpu_uuid") or "").strip() if need_g == 1 else ""
+                if hw_q_uuid and not pinned_u:
+                    pinned_u = {hw_q_uuid}
                 if need_g > 0 and free_uuids is not None:
                     avail_unreserved = free_uuids - reserved_uuids
                     if pinned_u:
@@ -1397,7 +1419,7 @@ class ResearchSession:
                         continue
                     elif reserved_uuids and len(avail_unreserved) < need_g:
                         continue
-                launch_gopts = {"exclude_uuids": sorted(reserved_uuids)} if (need_g > 0 and reserved_uuids and not pinned_u) else None
+                launch_gopts = {"expected_uuid": hw_q_uuid} if (hw_q_uuid and need_g == 1) else ({"exclude_uuids": sorted(reserved_uuids)} if (need_g > 0 and reserved_uuids and not pinned_u) else None)
                 if launch_gopts:
                     self._launch_with_cpu_spread(jid, int(res.get("cpu_threads") or 1), gpu_opts=launch_gopts)
                 else:
@@ -1544,8 +1566,7 @@ class ResearchSession:
         hw_cfg = (spec.method_card or {}).get("hot_weights") if isinstance(spec.method_card, Mapping) else None
         if not st_home or not isinstance(hw_cfg, Mapping) or not hw_cfg.get("handler"):
             return None
-        trusted = (Path(__file__).resolve().parents[2] / "gx_libs" / "methods").resolve()
-        if not (spec.entry_script and Path(spec.entry_script).resolve().is_relative_to(trusted)):
+        if not is_trusted_method_path(spec.entry_script):
             return None
         try:
             from gx_libs.services.hot_weights import ensure_method_hot_weights
@@ -1592,8 +1613,11 @@ class ResearchSession:
             return {"kind": "cancel", "job_id": jid, "status": done["status"], "completion_ref": done.get("completion_ref"), "reason": reason}
 
         effective_seeds: list[int] | None = None
-        is_heldout = "heldout_seeds" in p_dict
-        if is_heldout:
+        has_heldout_seeds = "heldout_seeds" in p_dict
+        is_env_heldout = os.environ.get("GX_HELDOUT_RUN") == "1"
+        is_heldout = has_heldout_seeds or is_env_heldout
+        ho: list[int] = []
+        if has_heldout_seeds:
             ho = parse_seeds(p_dict["heldout_seeds"])
             ov = sorted(set(parse_seeds(p_dict.get("search_seeds"))) & set(ho))
             if not ho or ov:
@@ -1606,7 +1630,7 @@ class ResearchSession:
 
         # 1. Registered Python callable / MCP tool (instant execution, auto-sealed + source.derived!)
         if (fn := self.catalog.get_callable(method)) is not None:
-            if is_heldout and not getattr(fn, "_supports_heldout_seeds", False):
+            if has_heldout_seeds and not getattr(fn, "_supports_heldout_seeds", False):
                 raise SchemaInvalid(f"callable method {method!r} cannot enforce heldout_seeds={effective_seeds}")
             req_sha = canonical_sha256({"method": method, "inputs": in_list, "params": p_dict, "ops": ops_dict})
             parent_edges = [{"origin_run": self.run_id, "role": e.get("role"), "ref": art_in.ref, "sha256": art_in.sha256} for e in in_list for art_in in (self.artifacts.verify(str(e["ref"]), run_id=self.run_id),)]
@@ -1640,11 +1664,11 @@ class ResearchSession:
         if is_heldout:
             want_reuse = False
 
-        res_pnames = [k for k in p_dict if not (is_heldout and k in ("heldout_seeds", "search_seeds"))]
+        res_pnames = [k for k in p_dict if not (has_heldout_seeds and k in ("heldout_seeds", "search_seeds"))]
         spec = self.catalog.resolve_method(method, work_dir=self.work_dir, input_roles=[str(e["role"]) for e in in_list], param_names=res_pnames, allow_station=not is_heldout)
         if spec is None:
             raise SchemaInvalid(f"unknown method or script: {method!r} (tip: pass a .py path in work/ or search via gx_find)")
-        if is_heldout:
+        if has_heldout_seeds:
             decl_p = set(spec.parameter_defaults) | {tok for tok in spec.argv_template if "heldout_seeds" in tok or "search_seeds" in tok}
             for hk in ("heldout_seeds", "search_seeds"):
                 if hk in p_dict and hk not in decl_p:
@@ -1681,7 +1705,9 @@ class ResearchSession:
                     elif prev_imp is None and isinstance(prev_res.get("wall_seconds"), (int, float)) and int(prev_res["wall_seconds"]) != 300:
                         ops_dict["wall_seconds"] = int(prev_res["wall_seconds"])
             else:
-                fitted_w = self._fit_implicit_wall(300, int(ops_dict.get("cpu_threads") or spec.resources.get("cpu_threads") or 1)) if not caller_explicit_wall else 300
+                raw_ct = ops_dict.get("cpu_threads") if ops_dict.get("cpu_threads") is not None else spec.resources.get("cpu_threads")
+                fit_ct = int(spec.resources.get("cpu_min") or 1) if isinstance(raw_ct, str) else int(raw_ct or 1)
+                fitted_w = self._fit_implicit_wall(300, fit_ct) if not caller_explicit_wall else 300
                 if not caller_explicit_wall and fitted_w < 300:
                     ops_dict["wall_seconds"] = fitted_w
                 extra_exec.update({"implicit_wall_fit": not caller_explicit_wall, "implicit_wall_fitted": fitted_w if fitted_w < 300 else None})
@@ -1719,6 +1745,8 @@ class ResearchSession:
             gpu_alloc = getattr(self.engine, "gpu_allocator", None)
             gpu_db_env = str(gpu_alloc.path.resolve()) if (gpu_alloc is not None and getattr(gpu_alloc, "path", None)) else os.environ.get("GX_GPU_LOCK_DB")
             hw_info = None if prior_job_row is not None else self._ensure_method_hot_weights(spec, call)
+            if hw_info and hw_info.get("gpu_uuid"):
+                extra_exec["hot_weights_gpu_uuid"] = str(hw_info["gpu_uuid"])
             call.launch_env.update({
                 "GX_STATION_HOME": str(Path(st_home).expanduser().resolve()),
                 "GX_AUTO_REUSE": "1" if (want_reuse and not has_untrusted_manifest) else "0",
@@ -1740,6 +1768,8 @@ class ResearchSession:
                         call.launch_env.pop(vk, None)
                         if vk in penv:
                             call.launch_env[vk] = penv[vk]
+                    if penv.get("GX_HOT_WEIGHTS_GPU_UUID") and "hot_weights_gpu_uuid" not in extra_exec:
+                        extra_exec["hot_weights_gpu_uuid"] = str(penv["GX_HOT_WEIGHTS_GPU_UUID"])
             except Exception:
                 pass
 
@@ -1907,6 +1937,7 @@ class ResearchSession:
         payload = {
             "issue": issue, "seat_id": child_id, "module_id": module_id or (child_id if kind == "module" else None),
             "parent": seat_id, "question": question, "refs": ref_list, "blind": eff_blind,
+            "started_ts": int(time.time()),
             **({"background": True, "bg_mode": ("detached" if is_det_bg else "thread"), **({} if is_det_bg else {"owner_pid": os.getpid()})} if (background and self._child_runner is not None) else {}),
             "bundle_dir": sandbox_info["bundle_dir"] if sandbox_info else None,
             **({"work_dir": str(branch_work_dir)} if branch_work_dir is not None else {}),
@@ -1979,10 +2010,11 @@ class ResearchSession:
                     res["status"] = "COMPLETED"
                     return res
                 def _run_bg() -> None:
+                    bound_bg = bool(getattr(self._child_runner, "_binds_gpu_lease", False))
                     try:
-                        _persist_bg(cres=self._child_runner(child_id, question, res))
+                        _persist_bg(cres=self._child_runner(child_id, question, res), never_started=not bound_bg)
                     except Exception as exc:
-                        _persist_bg(err=exc)
+                        _persist_bg(err=exc, never_started=not bound_bg)
                 t = threading.Thread(target=_run_bg, name=f"gx-child-{child_id}-e{eid}", daemon=True)
                 self._bg_threads[f"{child_id}:{eid}"] = t
                 t.start()

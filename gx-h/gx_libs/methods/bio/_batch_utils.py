@@ -2,14 +2,128 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import shutil
+import tarfile
+import tempfile
 from typing import Any, Mapping, Sequence
+import uuid
 
 
-def parse_batch_manifest(path: Path) -> list[dict[str, Any]]:
-    """Parse a `gx.batch/1` JSON manifest, JSON list, or JSONL file into normalized item dicts."""
-    raw = path.read_text(encoding="utf-8", errors="replace").strip()
+def _safe_extract_batch_tar(tar_path: Path, dest_dir: Path) -> tuple[Path, set[Path]]:
+    """Safely extract a self-contained `gx.batch/1` `.tar` into an exclusive fresh dir (blocks symlinks, traversal, abs paths & stale files)."""
+    parent_res = dest_dir.resolve()
+    parent_res.mkdir(parents=True, exist_ok=True)
+    dest_res = (parent_res / f"_bundle_{uuid.uuid4().hex[:10]}") if any(parent_res.iterdir()) else parent_res
+    dest_res.mkdir(parents=True, exist_ok=True)
+    seen_targets: set[Path] = set()
+    with tarfile.open(tar_path, "r:*") as tf:
+        for member in tf.getmembers():
+            if not (member.isfile() or member.isdir()):
+                raise ValueError(f"Unsafe tar member type in batch archive: {member.name!r}")
+            orig = member.name
+            if "\x00" in orig or "\\" in orig or orig.startswith("/"):
+                raise ValueError(f"Unsafe tar member path in batch archive: {orig!r}")
+            if member.isdir() and orig in (".", "./"):
+                continue
+            raw_nm = orig
+            while raw_nm.startswith("./"):
+                raw_nm = raw_nm[2:]
+            raw_nm = raw_nm.rstrip("/")
+            if not raw_nm or raw_nm.startswith("/"):
+                raise ValueError(f"Unsafe tar member path in batch archive: {orig!r}")
+            parts = PurePosixPath(raw_nm).parts
+            if any(pt in ("", ".", "..") for pt in parts):
+                raise ValueError(f"Unsafe tar member path in batch archive: {orig!r}")
+            target = (dest_res / Path(*parts)).resolve()
+            if not target.is_relative_to(dest_res) or target == dest_res:
+                raise ValueError(f"Tar member escapes extraction directory: {orig!r}")
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+            else:
+                if target in seen_targets:
+                    raise ValueError(f"Duplicate normalized member path in batch archive: {orig!r}")
+                seen_targets.add(target)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                src_fh = tf.extractfile(member)
+                if src_fh is not None:
+                    target.write_bytes(src_fh.read())
+    manifest = (dest_res / "batch.json").resolve()
+    if manifest not in seen_targets or not manifest.is_file():
+        raise ValueError(f"Batch tar archive missing required root batch.json: {tar_path}")
+    return manifest, seen_targets
+
+
+def write_batch_tar(
+    tar_path: Path,
+    items: Sequence[Mapping[str, Any]],
+    *,
+    files: Mapping[str, Path] | None = None,
+    producer: str = "",
+) -> Path:
+    """Write a deterministic, uncompressed self-contained `gx.batch/1` `.tar` bundle (`batch.json` + relative files)."""
+    tar_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest: dict[str, Any] = {
+        "schema": "gx.batch/1",
+        **({"producer": producer} if producer else {}),
+        "items": [dict(it) for it in items],
+    }
+    manifest_bytes = (json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
+
+    def _zero_meta(info: tarfile.TarInfo) -> tarfile.TarInfo:
+        info.mtime = 0
+        info.uid = 0
+        info.gid = 0
+        info.uname = ""
+        info.gname = ""
+        info.mode = 0o644
+        return info
+
+    seen_rel: set[str] = {"batch.json"}
+    with tarfile.open(tar_path, "w") as tf:
+        mi = _zero_meta(tarfile.TarInfo("batch.json"))
+        mi.size = len(manifest_bytes)
+        tf.addfile(mi, io.BytesIO(manifest_bytes))
+        for rel_name, src_p in sorted((files or {}).items()):
+            raw_r = str(rel_name)
+            if "\x00" in raw_r or "\\" in raw_r or raw_r.startswith("/"):
+                raise ValueError(f"Invalid relative path in batch tar: {rel_name!r}")
+            while raw_r.startswith("./"):
+                raw_r = raw_r[2:]
+            parts = PurePosixPath(raw_r).parts
+            norm_rel = "/".join(parts)
+            if not norm_rel or any(pt in ("", ".", "..") for pt in parts) or norm_rel in seen_rel:
+                raise ValueError(f"Invalid or duplicate relative path in batch tar: {rel_name!r}")
+            seen_rel.add(norm_rel)
+            raw_b = Path(src_p).read_bytes()
+            fi = _zero_meta(tarfile.TarInfo(norm_rel))
+            fi.size = len(raw_b)
+            tf.addfile(fi, io.BytesIO(raw_b))
+    return tar_path
+
+
+def parse_batch_manifest(path: Path, *, extract_dir: Path | None = None) -> list[dict[str, Any]]:
+    """Parse a `gx.batch/1` JSON manifest, JSON list, JSONL file, OR self-contained `.tar` batch bundle."""
+    base_dir: Path | None = None
+    extracted_files: set[Path] | None = None
+    auto_tmp: Path | None = None
+    manifest_path = path
+    if path.suffix.lower() == ".tar" or tarfile.is_tarfile(str(path)):
+        if extract_dir is not None:
+            base_dir = extract_dir
+        else:
+            auto_tmp = Path(tempfile.mkdtemp(prefix="gx_batch_tar_", dir="/tmp"))
+            base_dir = auto_tmp
+        try:
+            manifest_path, extracted_files = _safe_extract_batch_tar(path, base_dir)
+            base_dir = manifest_path.parent
+        except Exception:
+            if auto_tmp is not None:
+                shutil.rmtree(auto_tmp, ignore_errors=True)
+            raise
+    raw = manifest_path.read_text(encoding="utf-8", errors="replace").strip()
     if not raw:
         raise ValueError(f"Empty batch manifest: {path}")
     items_raw: list[Any]
@@ -58,6 +172,28 @@ def parse_batch_manifest(path: Path) -> list[dict[str, Any]]:
         seen_ids.add(iid)
         item["item_id"] = iid
         item["_index"] = idx
+        if base_dir is not None:
+            base_res = base_dir.resolve()
+            item["_batch_dir"] = str(base_res)
+            for pk in ("structure_path", "file_path", "msa_path"):
+                pv = item.get(pk)
+                if pv is None or (isinstance(pv, str) and not pv.strip()):
+                    continue
+                if not isinstance(pv, str):
+                    raise ValueError(f"Batch tar item {iid!r} has non-string {pk!r}: {pv!r}")
+                pv_s = pv.strip()
+                if "\x00" in pv_s or "\\" in pv_s or pv_s.startswith("/") or ".." in PurePosixPath(pv_s).parts:
+                    raise ValueError(f"Batch tar item {iid!r} {pk!r} must be a relative in-bundle path, got {pv!r}")
+                cand = (base_res / pv_s).resolve()
+                in_archive = (
+                    (cand in extracted_files) or any(ef.is_relative_to(cand) for ef in extracted_files)
+                    if (pk == "msa_path" and extracted_files is not None)
+                    else (extracted_files is not None and cand in extracted_files)
+                )
+                ok_exist = cand.exists() if pk == "msa_path" else cand.is_file()
+                if not cand.is_relative_to(base_res) or not ok_exist or not in_archive:
+                    raise ValueError(f"Batch tar item {iid!r} {pk!r} missing from current bundle: {pv!r}")
+                item[pk] = str(cand)
         out.append(item)
     return out
 

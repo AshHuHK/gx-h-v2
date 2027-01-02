@@ -581,6 +581,20 @@ def main() -> None:
         for k, w in lst:
             A_ca[i, v_idx[k]] += w
     orders_tr = np.array([int(np.sum(np.abs(A_tr[i]) > 1e-12)) for i in range(n_tr)], dtype=int) if A_tr.shape[1] else np.zeros(n_tr, dtype=int)
+    auto_excluded_order_cols: list[str] = []
+    if not args.features.strip() and A_tr.shape[1] > 0 and feat_cols and np.unique(orders_tr).size >= 2:
+        keep_idx: list[int] = []
+        ord_f = orders_tr.astype(float)
+        for j, fc in enumerate(feat_cols):
+            col_v = X_tr_raw[:, j]
+            if np.all(np.isfinite(col_v)) and np.allclose(col_v, ord_f, atol=1e-9, rtol=0.0):
+                auto_excluded_order_cols.append(fc)
+            else:
+                keep_idx.append(j)
+        if auto_excluded_order_cols:
+            feat_cols = [feat_cols[j] for j in keep_idx]
+            X_tr_raw = X_tr_raw[:, keep_idx] if keep_idx else np.zeros((n_tr, 0), dtype=float)
+            X_ca_raw = X_ca_raw[:, keep_idx] if keep_idx else np.zeros((n_ca, 0), dtype=float)
 
     gmap = json.loads(args.group_map) if args.group_map.strip() else {}
     g_vocab = sorted({str(gmap[k]) for k in vocab if k in gmap})
@@ -837,6 +851,7 @@ def main() -> None:
         "n_candidates": n_ca,
         "target_col": target_col,
         "features_used": kept_feats,
+        **({"auto_excluded_order_cols": auto_excluded_order_cols} if auto_excluded_order_cols else {}),
         "ridge_lambda": best_lam,
         "identifiability": {k: v for k, v in ident.items() if k != "candidate_identifiable"},
         "cv": cv_results,

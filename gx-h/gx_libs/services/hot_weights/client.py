@@ -26,6 +26,7 @@ class HotWeightsClient:
         gpu_slots_db: Path | str | None = None,
         need_mib: int = 8192,
         use_gpu: bool = True,
+        gpu_uuid: str | None = None,
         python_exe: str | None = None,
         auto_start: bool = True,
     ) -> None:
@@ -40,6 +41,7 @@ class HotWeightsClient:
         self.gpu_slots_db = str(Path(gpu_slots_db).resolve()) if gpu_slots_db else None
         self.need_mib = int(need_mib)
         self.use_gpu = bool(use_gpu)
+        self.gpu_uuid = str(gpu_uuid).strip() if gpu_uuid and str(gpu_uuid).strip() else None
         self.python_exe = python_exe or sys.executable
         self.auto_start = bool(auto_start)
         self._proc: subprocess.Popen[Any] | None = None
@@ -149,7 +151,13 @@ class HotWeightsClient:
                         else:
                             return live_st
                 hroot = str(Path(__file__).resolve().parents[3])
-                env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": f"{hroot}:{os.environ.get('PYTHONPATH', '')}".rstrip(":")}
+                try:
+                    from gx_libs.services.station_discovery import domain_library_paths
+                    extra_pp = domain_library_paths()
+                except Exception:
+                    extra_pp = []
+                pp_parts = [hroot, *extra_pp, *(x for x in (os.environ.get("PYTHONPATH") or "").split(os.pathsep) if x)]
+                env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": os.pathsep.join(dict.fromkeys(pp_parts))}
                 cmd = [
                     self.python_exe, "-B", "-m", "gx_libs.services.hot_weights.server",
                     "--socket", str(self.socket_path),
@@ -160,6 +168,8 @@ class HotWeightsClient:
                 ]
                 if self.gpu_slots_db:
                     cmd.extend(["--gpu-slots-db", self.gpu_slots_db])
+                if self.gpu_uuid:
+                    cmd.extend(["--gpu-uuid", self.gpu_uuid])
                 if not self.use_gpu:
                     cmd.append("--no-gpu")
                 err_tf = tempfile.TemporaryFile(mode="w+b")
@@ -277,20 +287,58 @@ def ensure_method_hot_weights(
 ) -> dict[str, Any] | None:
     """Peripheral host-owned startup with VRAM co-tenancy check (avoids 24-32 GiB self-preemption)."""
     need_mib = int(hw_cfg.get("need_mib") or 10240)
-    # Co-tenancy safety: skip daemon spawn on GPUs too small to hold daemon + worker + 8 GiB reserve cleanly
+    svc_name = str(hw_cfg.get("service_name") or method_id.replace("@", "_")).strip()
+    target_gpu_uuid: str | None = None
+    devs: list[Mapping[str, Any]] = []
+    # Co-tenancy safety & 1-8 GPU least-loaded placement using existing GpuAllocator state
     if gpu_allocator is not None:
         try:
             probe_fn = getattr(gpu_allocator, "_device_probe", None)
             raw = probe_fn(1.5) if callable(probe_fn) else None
-            devs = list(raw.get("devices") or ()) if isinstance(raw, Mapping) and raw.get("ok") is True else []
+            devs = [d for d in (raw.get("devices") or ()) if isinstance(d, Mapping)] if isinstance(raw, Mapping) and raw.get("ok") is True else []
             if devs:
-                max_total = max(int(d.get("memory_total_mib") or d.get("total_mib") or 0) for d in devs if isinstance(d, Mapping))
+                max_total = max(int(d.get("memory_total_mib") or d.get("total_mib") or 0) for d in devs)
                 if max_total > 0 and max_total < (need_mib + int(worker_gpu_mib) + 8192):
                     return None
+                if len(devs) > 1:
+                    slots = list(gpu_allocator.list_slots()) if hasattr(gpu_allocator, "list_slots") else []
+                    active_non_svc: dict[str, int] = {}
+                    has_my_svc: set[str] = set()
+                    for sl in slots:
+                        su = str(sl.get("uuid") or "")
+                        meta = sl.get("owner") if isinstance(sl.get("owner"), Mapping) else (sl.get("owner_meta") if isinstance(sl.get("owner_meta"), Mapping) else {})
+                        if meta.get("kind") == "service_lease" and meta.get("service") == svc_name:
+                            has_my_svc.add(su)
+                        elif meta.get("kind") != "service_lease":
+                            active_non_svc[su] = active_non_svc.get(su, 0) + 1
+                    elig = []
+                    for d in devs:
+                        du = str(d.get("uuid") or "")
+                        if not du:
+                            continue
+                        tot_m = int(d.get("memory_total_mib") if d.get("memory_total_mib") is not None else (d.get("total_mib") if d.get("total_mib") is not None else 0))
+                        raw_free = d.get("memory_free_mib") if d.get("memory_free_mib") is not None else d.get("free_mib")
+                        free_m = int(raw_free) if raw_free is not None else tot_m
+                        req_free = (int(worker_gpu_mib) + 4096) if du in has_my_svc else (need_mib + int(worker_gpu_mib) + 4096)
+                        if tot_m >= (need_mib + int(worker_gpu_mib) + 8192) and free_m >= req_free:
+                            elig.append(d)
+                    if elig:
+                        # Prefer an idle already-warm GPU with sufficient free VRAM, else fewest active jobs & most free VRAM
+                        elig.sort(
+                            key=lambda d: (
+                                active_non_svc.get(str(d["uuid"]), 0),
+                                0 if str(d["uuid"]) in has_my_svc else 1,
+                                -int(d.get("memory_free_mib") or d.get("free_mib") or 0),
+                            )
+                        )
+                        target_gpu_uuid = str(elig[0]["uuid"])
         except Exception:
             pass
-    svc_name = str(hw_cfg.get("service_name") or method_id.replace("@", "_")).strip()
-    sock_p = Path(station_home).expanduser().resolve() / "hot_weights" / f"{svc_name}.sock"
+    sock_stem = svc_name
+    if target_gpu_uuid:
+        g_short = target_gpu_uuid.replace("GPU-", "").replace("-", "")[:12]
+        sock_stem = f"{svc_name}_{g_short}"
+    sock_p = Path(station_home).expanduser().resolve() / "hot_weights" / f"{sock_stem}.sock"
     gpu_db = (
         str(gpu_allocator.path.resolve())
         if (gpu_allocator is not None and getattr(gpu_allocator, "path", None))
@@ -302,6 +350,10 @@ def ensure_method_hot_weights(
     if ":" in fp_spec:
         try:
             import importlib
+            from ..station_discovery import domain_library_paths
+            for lp in domain_library_paths():
+                if lp not in sys.path:
+                    sys.path.insert(0, lp)
             mod_n, fn_n = fp_spec.split(":", 1)
             expected_fp = str(getattr(importlib.import_module(mod_n), fn_n)() or "") or None
         except Exception:
@@ -314,6 +366,7 @@ def ensure_method_hot_weights(
         gpu_slots_db=gpu_db,
         need_mib=need_mib,
         use_gpu=True,
+        gpu_uuid=target_gpu_uuid,
         python_exe=python_exe or sys.executable,
     )
     st = cli.ensure_started(startup_timeout=30.0, expected_fingerprint=expected_fp)

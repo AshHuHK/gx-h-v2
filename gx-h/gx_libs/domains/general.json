@@ -1,5 +1,8 @@
 {
   "domain": "general",
+  "paths": [
+    "gx_libs/lib"
+  ],
   "uri_shorthands": {
     "epmc": {
       "default": "https://www.ebi.ac.uk/europepmc/webservices/rest/search?query={id_quoted}&format=json&pageSize=15&resultType=core"

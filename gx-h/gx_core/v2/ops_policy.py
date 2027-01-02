@@ -234,13 +234,7 @@ def load_package_method(catalog: Catalog, package_key: tuple[str, str], capabili
     raise KeyError(f"capability {capability_version!r} not found in package {package_key[0]}@{package_key[1]}")
 
 
-def _effective_cpu_cap(cpu_limits: Mapping[str, Any]) -> tuple[int, str]:
-    raw_cap = cpu_limits.get("max_pool_workers")
-    if raw_cap is not None:
-        if isinstance(raw_cap, bool) or not isinstance(raw_cap, int) or raw_cap < 1:
-            raise SchemaInvalid(f"cpu.max_pool_workers must be positive int, got {raw_cap!r}")
-        return int(raw_cap), "cpu.max_pool_workers"
-    return max(1, int(math.floor((os.cpu_count() or 1) * float(cpu_limits.get("max_quota_fraction", 0.85))))), "cpu.effective_pool_limit"
+from ..jobs.cpu_cap import effective_cpu_cap as _effective_cpu_cap
 
 
 _ALLOWED_MATCH_KEYS = frozenset({"capabilities", "capability", "provider_pin", "resource_class"})

@@ -1,6 +1,0 @@
-"""Generated from release-assets/lock.json by scripts/render_codex_pin.py."""
-VERSION = "0.180.0"
-TAG = "rust-v0.180.0"
-BINARY_SHA256 = "046cfe6da4cb02263537141873d63f8a7b457062aabc4a47d99a08c37ccec51b"
-SCHEMA_SHA256 = "78712150f7e3a22ad6eda6221af5bc50f05573241c063e435018dd40af850fe6"
-BINARY_MEMBER = "vendor/x86_64-unknown-linux-musl/bin/codex"

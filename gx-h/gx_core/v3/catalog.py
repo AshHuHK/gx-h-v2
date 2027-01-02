@@ -635,8 +635,8 @@ class MethodSpec:
             else:
                 eff_base_resources["cpu_threads"] = int(req_cpu_threads)
         if isinstance(eff_base_resources.get("cpu_threads"), str) and eff_base_resources["cpu_threads"].strip().lower() == "auto":
-            from ..jobs.capacity import effective_cpu_pool_limit
-            pool_lim, _ = effective_cpu_pool_limit(limits_now.get("cpu") or {})
+            from ..jobs.cpu_cap import effective_cpu_cap
+            pool_lim, _ = effective_cpu_cap(limits_now.get("cpu") or {})
             c_min = max(1, min(int(raw_cpu_min or 4), pool_lim))
             c_max = max(c_min, min(int(raw_cpu_max or 64), pool_lim))
             n_cpu = max(c_min, min(c_max, max(1, (pool_lim * 4) // 5)))

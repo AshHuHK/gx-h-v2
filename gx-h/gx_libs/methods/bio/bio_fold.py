@@ -30,7 +30,7 @@ from _batch_utils import derive_item_seed, item_out_dir, parse_batch_manifest, w
 GX_METHOD_SPEC = {
     "id": "bio-fold@1",
     "tier": "general",
-    "description": "General all-atom protein/complex/ligand co-folding & binding affinity on GPU (Boltz-2 single-load batch-warm w/ affinity, Protenix) from raw PDB/FASTA/SMILES + mutations or gx.batch/1.",
+    "description": "All-atom protein/complex/ligand GPU co-folding & affinity (Boltz-2 batch-warm, Protenix) from PDB/FASTA/SMILES.",
     "env_id": "boltz2_latest",
     "inputs": [
         {"role": "structure", "required": False},

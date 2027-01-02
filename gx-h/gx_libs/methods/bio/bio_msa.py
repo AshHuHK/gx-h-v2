@@ -20,7 +20,7 @@ from typing import Any
 GX_METHOD_SPEC = {
     "id": "bio-msa@1",
     "tier": "general",
-    "description": "Offline local 1.8 TB MMseqs2 MSA generation (.a3m) + evolutionary profiling (Neff, site entropy, conservation, PSSM) from raw FASTA or PDB/mmCIF.",
+    "description": "Local 1.8 TB MMseqs2 MSA (.a3m) + evolutionary Neff, entropy, conservation & PSSM from FASTA/PDB.",
     "env_id": "colabfold-af2",
     "inputs": [
         {"role": "fasta", "required": False},

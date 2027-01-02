@@ -1,12 +1,19 @@
 """Minimal pure-stdlib MCP stdio server exposing GX v3's 7 tools to Codex OAuth / Kimi / any MCP brain (zero p0, zero bio imports)."""
 from __future__ import annotations
 
-import argparse, json, os, re, select, shutil, subprocess, sys, uuid
+import argparse, json, os, re, select, shutil, subprocess, sys, time, uuid
 from pathlib import Path
 from typing import Any, Mapping
 
 from .evidence import compact_publish_receipt
-from .session import CLASH_HTTP_PROXY, CLASH_SOCKS_PROXY, ResearchSession, persist_subagent_completion, sync_steer_inbox
+from .session import (
+    CLASH_HTTP_PROXY,
+    CLASH_SOCKS_PROXY,
+    ResearchSession,
+    _READONLY_FIND_KINDS,
+    persist_subagent_completion,
+    sync_steer_inbox,
+)
 
 
 def resolve_child_route(req_model: str | None, req_effort: str | None, *, default_model: str, default_effort: str) -> dict[str, Any]:
@@ -172,7 +179,7 @@ def build_codex_exec_cmd(
     ephem_flags = ["--ephemeral"] if blind else []
     cmd = [
         codex_bin, "-a", "never", "exec", *ephem_flags, "--skip-git-repo-check", *sandbox_flags,
-        "-m", model, "-c", f'model_reasoning_effort="{effort}"', *mcp_cfg,
+        "-m", model, "--effort", effort, *mcp_cfg,
         "-C", str(cwd.resolve()), *out_flags, "-",
     ]
     return cmd, py_path
@@ -370,11 +377,133 @@ class GXv3MCPServer:
         self._pending_bind_opened_eid: int | None = None
         self._delivered_eids: set[int] = set()
         self._pending_ack_keys: list[str] = []
+        self._pending_ack_eids: list[int] = []
+        self._last_status_sig: tuple[Any, ...] | None = None
 
-    def _collect_notifications(self) -> tuple[list[str], list[str], list[int]]:
+    def _active_work_snapshot(self) -> tuple[list[dict[str, str]], bool]:
+        """Collect active jobs + background seats for Lead passive STATUS.tsv / _gx_active (blind=True always empty)."""
+        if self.seat_id != "lead":
+            return [], False
+        try:
+            if self.session._seat(self.seat_id).get("blind"):
+                return [], False
+        except Exception:
+            return [], False
+        rows: list[dict[str, str]] = []
+        has_pending = False
+        q_jobs = self.session.store.conn.execute(
+            "SELECT job_id, status, resources_json, exec_json FROM jobs WHERE run_id=? "
+            "AND (status IN ('CREATED','SUBMITTING','RUNNING') OR (status='OUTCOME_UNKNOWN' AND completion_ref IS NULL)) "
+            "ORDER BY rowid ASC",
+            (self.session.run_id,),
+        ).fetchall()
+        for r in q_jobs:
+            has_pending = True
+            jid, st = str(r["job_id"]), str(r["status"])
+            lbl, started = "job", ""
+            if r["resources_json"]:
+                try:
+                    lbl = str(json.loads(r["resources_json"]).get("capability_version") or lbl)
+                except Exception:
+                    pass
+            if r["exec_json"]:
+                try:
+                    ex = json.loads(r["exec_json"])
+                    if ex.get("work_exec"):
+                        lbl = "exec.shell@1"
+                    ts_v = ex.get("cpu_cores_ts") or ex.get("started_ts")
+                    if isinstance(ts_v, (int, float)):
+                        started = str(int(ts_v))
+                except Exception:
+                    pass
+            rows.append({"id": jid, "kind": "job", "label": lbl[:40], "status": st, "started_ts": started, "out_path": f"results/{jid}"})
+        if not has_pending:
+            for r in self.session.store.conn.execute(
+                "SELECT job_id FROM jobs WHERE run_id=? AND status='SUCCEEDED' AND completion_ref IS NOT NULL",
+                (self.session.run_id,),
+            ).fetchall():
+                jid = str(r["job_id"])
+                if jid not in self.session._materialized_jobs and self.session._materialize_attempts.get(jid, 0) < 3:
+                    has_pending = True
+                    break
+        sh_dir = self.session.work_dir / ".gx_exec_jobs"
+        if sh_dir.is_dir():
+            for sf in sorted(sh_dir.glob("gxj_sh_*.json")):
+                try:
+                    sdoc = json.loads(sf.read_bytes().decode("utf-8"))
+                except Exception:
+                    continue
+                if sdoc.get("run_id") == self.session.run_id and not sdoc.get("finalized"):
+                    has_pending = True
+                    rows.append(
+                        {
+                            "id": str(sdoc.get("job_id") or sf.stem),
+                            "kind": "shell",
+                            "label": "exec.shell@1",
+                            "status": str(sdoc.get("status") or "RUNNING"),
+                            "started_ts": str(int(sdoc["started_ts"])) if isinstance(sdoc.get("started_ts"), (int, float)) else "",
+                            "out_path": "out",
+                        }
+                    )
+        self.session._sync_seats()
+        my_pid = os.getpid()
+        for sid, sinfo in sorted(self.session._seats.items()):
+            if sid != "lead" and sinfo.get("background") and sinfo.get("completed_event_id") is None:
+                if sinfo.get("bg_mode") == "thread" and sinfo.get("owner_pid") and int(sinfo["owner_pid"]) != my_pid:
+                    continue
+                has_pending = True
+                rows.append(
+                    {
+                        "id": sid,
+                        "kind": "seat",
+                        "label": "blind" if sinfo.get("blind") else "subagent",
+                        "status": "RUNNING",
+                        "started_ts": str(int(sinfo.get("opened_event_id") or 0)),
+                        "out_path": "inbox",
+                    }
+                )
+        return rows, has_pending
+
+    def _sync_status_tsv(self, rows: list[dict[str, str]]) -> None:
+        """Atomically update work/results/STATUS.tsv ONLY when active row state changes (zero 0.5s disk churn)."""
+        if self.seat_id != "lead":
+            return
+        sig = tuple((r["id"], r["kind"], r["label"], r["status"], r["started_ts"], r["out_path"]) for r in rows)
+        status_p = self.session.work_dir / "results" / "STATUS.tsv"
+        if sig == self._last_status_sig:
+            return
+        if not rows and self._last_status_sig is None and not status_p.exists():
+            self._last_status_sig = sig
+            return
+        try:
+            status_p.parent.mkdir(parents=True, exist_ok=True)
+            lines = ["id\tkind\tlabel\tstatus\tstarted_ts\tout_path"]
+            for r in rows:
+                lines.append("\t".join(str(r.get(k) or "").replace("\t", " ").replace("\n", " ") for k in ("id", "kind", "label", "status", "started_ts", "out_path")))
+            tmp = status_p.parent / f".STATUS.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp"
+            tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            os.replace(tmp, status_p)
+            self._last_status_sig = sig
+        except OSError:
+            pass
+
+    def _format_active_banner(self, rows: list[dict[str, str]]) -> str | None:
+        if not rows or self.seat_id != "lead":
+            return None
+        items = [f"{r['id']}({r['label']}:{r['status']})" for r in rows[:4]]
+        more = f" +{len(rows) - 4}" if len(rows) > 4 else ""
+        return f"{len(rows)} active: {' '.join(items)}{more} [results/STATUS.tsv]"[:220]
+
+    def _collect_notifications(
+        self,
+        *,
+        suppress_jobs: Mapping[str, str] | None = None,
+        suppress_seats: set[tuple[str, int | None]] | frozenset[tuple[str, int | None]] = frozenset(),
+        skip_reconcile: bool = False,
+    ) -> tuple[list[str], list[str], list[int]]:
         seat = self.session._seat(self.seat_id)
         blind = bool(seat["blind"])
-        if not blind:
+        if not blind and not skip_reconcile:
             try:
                 self.session._reconcile_and_pump()
             except Exception:
@@ -393,6 +522,8 @@ class GXv3MCPServer:
                     completed_opened_eids.add(oeid)
                 else:
                     legacy_completed_max_eid[str(r["subject_id"])] = max(legacy_completed_max_eid.get(str(r["subject_id"]), 0), int(r["event_id"]))
+        sup_job_status = dict(suppress_jobs or {})
+        sync_exec_set = set(self.session._sync_exec_jobs)
         for ob in self.session.store.pending_outbox(self.session.run_id):
             eid = int(ob["event_id"])
             if eid in self._delivered_eids:
@@ -425,12 +556,20 @@ class GXv3MCPServer:
                 if p.get("to") == self.seat_id or (p.get("to") == "all" and self.seat_id == "lead"):
                     ack_keys.append(okey)
             elif not blind and k == "job.terminal" and self.seat_id == "lead":
-                notes.append(self.session.format_job_notification(p))
+                jid_t = str(p.get("job_id") or "")
+                st_t = str(p.get("status") or "")
+                is_sup = (jid_t in sync_exec_set) or (jid_t in sup_job_status and (not st_t or st_t == sup_job_status[jid_t]))
+                if not is_sup:
+                    notes.append(self.session.format_job_notification(p))
                 eids.append(eid)
                 ack_keys.append(okey)
             elif k == "subagent.completed" and p.get("parent") == self.seat_id:
-                tail = str(p.get("output_tail") or p.get("error") or p.get("stderr_tail") or "")[-500:]
-                notes.append(f"[Subagent finished]: seat_id={p.get('seat_id')} status={p.get('status')} rc={p.get('returncode')} tail={tail}")
+                sid_c = str(p.get("seat_id") or "")
+                oeid_c = int(p["opened_event_id"]) if isinstance(p.get("opened_event_id"), int) else None
+                suppressed_seat = (sid_c, oeid_c) in suppress_seats or (sid_c, None) in suppress_seats
+                if not suppressed_seat:
+                    tail = str(p.get("output_tail") or p.get("error") or p.get("stderr_tail") or "")[-500:]
+                    notes.append(f"[Subagent finished]: seat_id={sid_c} status={p.get('status')} rc={p.get('returncode')} tail={tail}")
                 eids.append(eid)
                 ack_keys.append(okey)
         return notes, ack_keys, eids
@@ -466,7 +605,33 @@ class GXv3MCPServer:
                 res = self.session.dispatch(tname, targs, seat_id=self.seat_id, issue=self.issue, opened_event_id=self._bound_opened_event_id)
                 if tname == "gx_publish" and isinstance(res, Mapping):
                     res = compact_publish_receipt(res)
-                notes, ack_keys, eids = self._collect_notifications()
+                suppress_jobs: dict[str, str] = {}
+                suppress_seats: set[tuple[str, int | None]] = set()
+                if isinstance(res, Mapping) and res.get("kind") == "wait":
+                    for jid_w, jinfo in (res.get("jobs") or {}).items():
+                        if isinstance(jinfo, Mapping):
+                            st_w = str(jinfo.get("status") or "")
+                            is_term = st_w in ("SUCCEEDED", "FAILED", "CANCELLED") or (
+                                st_w == "OUTCOME_UNKNOWN" and bool(jinfo.get("completion_ref") or jinfo.get("unknown_reason"))
+                            )
+                            if is_term:
+                                suppress_jobs[str(jid_w)] = st_w
+                    for sid_w, sinfo in (res.get("seats") or {}).items():
+                        if isinstance(sinfo, Mapping) and sinfo.get("completed"):
+                            comp_w = sinfo.get("completion") if isinstance(sinfo.get("completion"), Mapping) else {}
+                            oe_w = int(comp_w["opened_event_id"]) if isinstance(comp_w.get("opened_event_id"), int) else None
+                            suppress_seats.add((str(sid_w), oe_w))
+                kind_low = str(targs.get("kind") or "").strip().lower()
+                is_ro_find = (tname == "gx_find") and (targs.get("ref") is None) and ((not kind_low) or (kind_low in _READONLY_FIND_KINDS))
+                notes, ack_keys, eids = self._collect_notifications(
+                    suppress_jobs=suppress_jobs, suppress_seats=suppress_seats, skip_reconcile=is_ro_find
+                )
+                if self.seat_id == "lead":
+                    rows_now, _ = self._active_work_snapshot()
+                    self._sync_status_tsv(rows_now)
+                    active_banner = self._format_active_banner(rows_now)
+                    if active_banner and isinstance(res, Mapping):
+                        res = {**res, "_gx_active": active_banner}
                 if notes:
                     res = {**res, "_gx_notifications": notes}
                 if auto_ack:
@@ -483,31 +648,15 @@ class GXv3MCPServer:
         return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
 
     def _background_reconcile_tick(self) -> None:
-        """Advance completed workers into terminal state & materialize results/<job_id>/ without waiting for brain calls."""
+        """Advance completed workers, materialize results/<job_id>/, and refresh passive STATUS.tsv without polling."""
         if self.seat_id != "lead":
             return
         try:
-            seat = self.session._seat(self.seat_id)
-            if seat.get("blind"):
-                return
-            has_pending = self.session.store.conn.execute(
-                "SELECT 1 FROM jobs WHERE run_id=? AND (status IN ('CREATED','SUBMITTING','RUNNING') OR (status='OUTCOME_UNKNOWN' AND completion_ref IS NULL)) LIMIT 1",
-                (self.session.run_id,),
-            ).fetchone() is not None
-            if not has_pending:
-                for r in self.session.store.conn.execute(
-                    "SELECT job_id FROM jobs WHERE run_id=? AND status='SUCCEEDED' AND completion_ref IS NOT NULL",
-                    (self.session.run_id,),
-                ).fetchall():
-                    jid = str(r["job_id"])
-                    if jid not in self.session._materialized_jobs and self.session._materialize_attempts.get(jid, 0) < 3:
-                        has_pending = True
-                        break
-            if not has_pending:
-                sh_dir = self.session.work_dir / ".gx_exec_jobs"
-                has_pending = sh_dir.is_dir() and any(sh_dir.glob("gxj_sh_*.json"))
+            rows, has_pending = self._active_work_snapshot()
             if has_pending:
                 self.session._reconcile_and_pump()
+                rows, _ = self._active_work_snapshot()
+            self._sync_status_tsv(rows)
         except Exception:
             pass
 
@@ -569,19 +718,25 @@ class GXv3MCPServer:
         if fd is not None:
             buf = bytearray()
             eof = False
+            next_tick = time.monotonic() + 0.5
             while True:
                 frame = self._pop_frame(buf)
                 while frame is not None:
                     self._dispatch_wire_frame(frame[0], frame[1], out)
+                    if time.monotonic() >= next_tick:
+                        self._background_reconcile_tick()
+                        next_tick = time.monotonic() + 0.5
                     frame = self._pop_frame(buf)
                 if eof:
                     break
+                rem_t = max(0.0, next_tick - time.monotonic())
                 try:
-                    ready, _, _ = select.select([fd], [], [], 0.5)
+                    ready, _, _ = select.select([fd], [], [], rem_t)
                 except Exception:
                     ready = [fd]
                 if not ready:
                     self._background_reconcile_tick()
+                    next_tick = time.monotonic() + 0.5
                     continue
                 chunk = os.read(fd, 65536)
                 if not chunk:

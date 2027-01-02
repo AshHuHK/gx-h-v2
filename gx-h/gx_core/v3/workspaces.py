@@ -37,7 +37,9 @@ def _walk_snapshot_files(root: Path) -> dict[str, Path]:
                 continue
             p = cur / fn
             if not p.is_symlink() and p.is_file():
-                files[p.relative_to(root_res).as_posix()] = p
+                rel = p.relative_to(root_res).as_posix()
+                if rel != "results/STATUS.tsv":
+                    files[rel] = p
     return files
 
 

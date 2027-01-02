@@ -7,10 +7,28 @@ One seamless path from discovery (`search`) to execution (`to_bound_call`):
 """
 from __future__ import annotations
 
-import ast, hashlib, json, math, os, re, shutil, sys, uuid
+import ast, hashlib, json, math, os, re, sys, uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
+
+from gx_libs.services.station_discovery import (
+    build_ambient_station_snapshot as _build_ambient_station_snapshot_impl,
+    direct_libraries as _direct_libraries,
+    discover_databases,
+    discover_optional_skills,
+    discover_station_method_files,
+    domain_library_paths,
+    domain_media_types,
+    domain_uri_shorthands,
+    harness_root,
+    load_domain_manifests as _load_domain_manifests,
+    load_site_environments as _load_site_environments_impl,
+    read_database,
+    read_optional_skill,
+    resolve_default_science_python,
+    schema_compatibility as _schema_compatibility,
+)
 
 from ..capabilities import pkg_digest
 from ..errors import ArtifactHashMismatch, SchemaInvalid
@@ -23,9 +41,13 @@ from ..v2.verifier import LoadedVerifier, VerifierContribution, VerifierRegistry
 
 _IN_PH_RE = re.compile(r"\{in\.([A-Za-z0-9_-]+)(?:\.(\d+))?(\?)?\}")
 _PARAM_PH_RE = re.compile(r"\{param\.([A-Za-z0-9_-]+)\}")
-_ENV_VAR_RE = re.compile(r"\$\{([A-Za-z0-9_]+)\}")
 _DEFAULT_RESOURCES: dict[str, Any] = {"cpu_threads": 1, "wall_seconds": 60, "memory_mib": 256}
 _DEFAULT_SCRIPT_RESOURCES: dict[str, Any] = {"cpu_threads": 1, "wall_seconds": 300, "memory_mib": None}
+bio_library_paths = domain_library_paths
+
+
+def load_site_environments(hroot: Path | None = None) -> dict[str, dict[str, Any]]:
+    return _load_site_environments_impl(hroot)
 WS_MAX_FILE_BYTES = 256 * 1024 * 1024
 WS_MAX_TOTAL_BYTES = 512 * 1024 * 1024
 WS_MAX_ENTRIES = 1024
@@ -120,9 +142,6 @@ def validate_dataset_manifest(raw: bytes | Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-_SITE_ENV_CACHE: dict[tuple[str, str, str], dict[str, dict[str, Any]]] = {}
-
-
 def _with_gx_out_dir(argv: Sequence[str]) -> tuple[str, ...]:
     """Ensure every script sees GX_OUT_DIR={out.dir} in its environment without touching Stage 0 compute.py."""
     toks = [str(x) for x in argv]
@@ -134,82 +153,6 @@ def _with_gx_out_dir(argv: Sequence[str]) -> tuple[str, ...]:
     return ("/usr/bin/env", "GX_OUT_DIR={out.dir}", *toks)
 
 
-def harness_root() -> Path:
-    return Path(__file__).resolve().parents[2]
-
-
-def _load_domain_manifests(hroot: Path | None = None) -> dict[str, Any]:
-    """Load declarative domain manifests from gx_libs/domains/*.json and gx_libs/direct_*_libraries.json (0 domain bias in core)."""
-    root = (hroot or harness_root()).resolve()
-    out: dict[str, Any] = {
-        "paths": [], "libraries": [], "search_aliases": {}, "suffix_aliases": {},
-        "media_types": {}, "media_tokens": {}, "sniff_rules": [], "request_seed_patches": [],
-        "schema_compatibility": {"aliases": [], "method_slots": {}}, "format_map": {}, "uri_shorthands": {},
-    }
-    libs_dir = root / "gx_libs"
-    if not libs_dir.is_dir():
-        return out
-    files = sorted(libs_dir.glob("direct_*_libraries.json")) + (sorted((libs_dir / "domains").glob("*.json")) if (libs_dir / "domains").is_dir() else [])
-    for p in files:
-        try:
-            doc = strict_json_loads(p.read_bytes(), require_object=True)
-        except Exception:
-            continue
-        out["paths"].extend(str(x) for x in (doc.get("paths") or ()) if str(x) not in out["paths"])
-        out["libraries"].extend(dict(x) for x in (doc.get("libraries") or ()) if isinstance(x, Mapping))
-        for k_map in ("search_aliases", "suffix_aliases", "media_types"):
-            for k, v in (doc.get(k_map) or {}).items():
-                if isinstance(v, str):
-                    out[k_map][str(k).lower()] = v.lower() if k_map != "media_types" else v
-        for k_lst, strip_dot in (("media_tokens", False), ("format_map", True)):
-            for k, vals in (doc.get(k_lst) or {}).items():
-                if isinstance(vals, Sequence) and not isinstance(vals, (str, bytes)):
-                    kk = str(k).lower().lstrip(".") if strip_dot else str(k).lower()
-                    out[k_lst].setdefault(kk, []).extend(str(t).lower() for t in vals)
-        out["sniff_rules"].extend(dict(sr) for sr in (doc.get("sniff_rules") or ()) if isinstance(sr, Mapping) and sr.get("prefixes") and sr.get("ext"))
-        out["request_seed_patches"].extend({str(k): str(v) for k, v in sp.items() if isinstance(v, str)} for sp in (doc.get("request_seed_patches") or ()) if isinstance(sp, Mapping) and sp.get("role") and sp.get("field"))
-        if isinstance(sc := doc.get("schema_compatibility"), Mapping):
-            out["schema_compatibility"]["aliases"].extend([str(x) for x in g] for g in (sc.get("aliases") or ()) if isinstance(g, Sequence) and not isinstance(g, (str, bytes)))
-            for mb, tps in (sc.get("method_slots") or {}).items():
-                if isinstance(tps, Sequence) and not isinstance(tps, (str, bytes)):
-                    out["schema_compatibility"]["method_slots"].setdefault(str(mb).lower(), []).extend(str(t) for t in tps)
-        for pref, cfg in (doc.get("uri_shorthands") or {}).items():
-            if isinstance(cfg, Mapping) and isinstance(cfg.get("default"), str):
-                out["uri_shorthands"][str(pref).lower().rstrip(":")] = {str(k): str(v) for k, v in cfg.items() if isinstance(v, str)}
-    return out
-
-
-def resolve_default_science_python() -> str:
-    for cand in (os.environ.get("GX_SCI_PYTHON"), shutil.which("python3"), shutil.which("python"), sys.executable):
-        if cand and os.access(cand, os.X_OK):
-            return os.path.abspath(cand)
-    return sys.executable
-
-
-def domain_uri_shorthands(hroot: Path | None = None) -> dict[str, dict[str, str]]:
-    return _load_domain_manifests(hroot)["uri_shorthands"]
-
-
-def domain_media_types(hroot: Path | None = None) -> dict[str, str]:
-    return _load_domain_manifests(hroot)["media_types"]
-
-
-def _schema_compatibility(hroot: Path | None = None) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
-    raw = _load_domain_manifests(hroot).get("schema_compatibility")
-    aliases, method_slots = {}, {}
-    if isinstance(raw, Mapping):
-        for group in raw.get("aliases") or ():
-            if isinstance(group, Sequence) and not isinstance(group, (str, bytes)):
-                norm = {str(x).strip().lower() for x in group if str(x).strip()}
-                for t in norm:
-                    aliases.setdefault(t, set()).update(norm)
-        if isinstance(raw_ms := raw.get("method_slots"), Mapping):
-            for mbase, types in raw_ms.items():
-                if isinstance(types, Sequence) and not isinstance(types, (str, bytes)):
-                    method_slots[str(mbase).strip().lower()] = {str(t).strip().lower() for t in types if str(t).strip()}
-    return aliases, method_slots
-
-
 def v3_limits_provider() -> dict[str, Any]:
     from .. import config as _gx_config
     base = dict(_gx_config.limits())
@@ -218,86 +161,6 @@ def v3_limits_provider() -> dict[str, Any]:
         switches["gpu_jobs"] = {**gpu_sw, "scope": None}
     base["switches"] = switches
     return base
-
-
-def domain_library_paths(hroot: Path | None = None) -> list[str]:
-    root = (hroot or harness_root()).resolve()
-    return [str((root / rel).resolve()) for rel in _load_domain_manifests(root)["paths"] if (root / rel).is_dir()]
-
-
-bio_library_paths = domain_library_paths
-_DB_META_CACHE: dict[tuple[str, int, int], tuple[dict[str, Any], str]] = {}
-
-
-def discover_databases(hroot: Path | None = None, *, include_keywords: bool = False) -> list[dict[str, Any]]:
-    ddir = (hroot or harness_root()).resolve() / "gx_libs" / "databases"
-    if not ddir.is_dir():
-        return []
-    out: list[dict[str, Any]] = []
-    for p in sorted(ddir.iterdir()):
-        if not p.is_file() or p.name.startswith(".") or p.suffix.lower() not in (".json", ".md"):
-            continue
-        st = p.stat()
-        ckey = (str(p.resolve()), int(st.st_mtime_ns), int(st.st_size))
-        if ckey not in _DB_META_CACHE:
-            raw, pid, title, desc = p.read_text(encoding="utf-8", errors="replace"), p.stem, p.stem, p.stem
-            if p.suffix.lower() == ".json":
-                try:
-                    doc = strict_json_loads(raw, require_object=True)
-                    pid = str(doc.get("id") or p.stem)
-                    title = str(doc.get("title") or doc.get("name") or pid)
-                    desc = str(doc.get("description") or title)
-                except Exception:
-                    pass
-            _DB_META_CACHE[ckey] = ({"id": pid, "kind": "database", "path": ckey[0], "title": title[:120], "description": desc[:160]}, raw[:2000].lower())
-        base_ent, kw = _DB_META_CACHE[ckey]
-        out.append({**base_ent, **({"_keywords": kw} if include_keywords else {})})
-    return out
-
-
-def read_database(name: str, hroot: Path | None = None) -> dict[str, Any] | None:
-    if not (target := str(name or "").strip()):
-        return None
-    for it in discover_databases(hroot=hroot):
-        p = Path(it["path"])
-        if target in (it["id"], p.stem, p.name):
-            text = p.read_text(encoding="utf-8", errors="replace")
-            res: dict[str, Any] = {"id": it["id"], "kind": "database", "path": it["path"], "title": it["title"], "content": text}
-            if p.suffix.lower() == ".json":
-                try:
-                    res["data"] = strict_json_loads(text, require_object=True)
-                except Exception:
-                    pass
-            return res
-    return None
-
-
-def discover_optional_skills(hroot: Path | None = None, *, include_keywords: bool = False) -> list[dict[str, Any]]:
-    sdir = (hroot or harness_root()).resolve() / "gx_libs" / "skills"
-    if not sdir.is_dir():
-        return []
-    out: list[dict[str, Any]] = []
-    for p in sorted(sdir.glob("*.md")):
-        raw = p.read_text(encoding="utf-8", errors="replace")
-        lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
-        title = lines[0].lstrip("#").strip() if lines else p.stem
-        desc = next((ln for ln in lines[1:] if not ln.startswith("#")), title)
-        out.append({"id": p.stem, "kind": "skill", "path": str(p), "title": title, "description": desc[:160], **({"_keywords": raw[:2000].lower()} if include_keywords else {})})
-    return out
-
-
-def read_optional_skill(name: str, hroot: Path | None = None) -> dict[str, Any] | None:
-    sdir = (hroot or harness_root()).resolve() / "gx_libs" / "skills"
-    if not sdir.is_dir():
-        return None
-    stem = name[:-3] if name.endswith(".md") else name
-    if not re.fullmatch(r"[A-Za-z0-9._-]+", stem):
-        return None
-    p = (sdir / f"{stem}.md").resolve()
-    if p.parent != sdir.resolve() or not p.is_file():
-        return None
-    text = p.read_text(encoding="utf-8", errors="replace")
-    return {"id": stem, "kind": "skill", "path": str(p), "content": text}
 
 
 def parse_seeds(raw: Any) -> list[int]:
@@ -323,10 +186,6 @@ def _version_sort_key(cap_ver: str) -> tuple[Any, ...]:
     ver = cap_ver.split("@", 1)[1] if "@" in cap_ver else ""
     parts = re.split(r"([0-9]+)", ver)
     return tuple((1, int(p)) if p.isdigit() else (0, p) for p in parts if p)
-
-
-def _direct_libraries(hroot: Path | None = None) -> list[dict[str, Any]]:
-    return _load_domain_manifests(hroot)["libraries"]
 
 
 class _CompatVerifierContext:
@@ -408,70 +267,6 @@ class V3VerifierRegistry(VerifierRegistry):
         wrapped = LoadedVerifier(base.verifier_id, base.package_id, base.package_version, base.package_sha, VerifierContribution(base.contribution.verifier_id, base.contribution.operator_version, _adapted_evaluate))
         self._wrapped_cache[ckey] = wrapped
         return wrapped
-
-
-def _expand_vars(text: str, vars_map: Mapping[str, str]) -> str:
-    out = text
-    for _ in range(4):
-        nxt = _ENV_VAR_RE.sub(lambda m: vars_map.get(m.group(1), m.group(0)), out)
-        if nxt == out:
-            break
-        out = nxt
-    return out
-
-
-def _detect_science_root(root: Path) -> str | None:
-    if os.environ.get("GX_SCIENCE_ROOT"):
-        return os.environ["GX_SCIENCE_ROOT"]
-    cands = [
-        root.parent / "science-root",
-        root.parent.parent / "science-root",
-        root.parent.parent.parent / "gx" / "science-root",
-        root.parent.parent.parent / "science-root",
-    ]
-    for cand in cands:
-        if (cand / "conda" / "envs").is_dir():
-            return str(cand.resolve())
-    for cand in cands:
-        if cand.is_dir():
-            return str(cand.resolve())
-    return None
-
-
-def load_site_environments(hroot: Path | None = None) -> dict[str, dict[str, Any]]:
-    root = (hroot or harness_root()).resolve()
-    sci_root = _detect_science_root(root) or ""
-    ash_root_env = os.environ.get("GX_ASH_PROJ_ROOT") or ""
-    key = (str(root), sci_root, ash_root_env)
-    if key in _SITE_ENV_CACHE:
-        return _SITE_ENV_CACHE[key]
-    envs: dict[str, dict[str, Any]] = {"control-plane-python": {"env_id": "control-plane-python", "python": sys.executable, "prefix": str(Path(sys.executable).resolve().parent.parent), "binaries": {}}}
-    cfg = root / "config" / "science_environments.json"
-    if cfg.is_file():
-        try:
-            doc = strict_json_loads(cfg.read_bytes(), require_object=True)
-            base_root = ash_root_env or sci_root or str(root.parent.parent.parent / "ash_proj" if (root.parent.parent.parent / "ash_proj").is_dir() else root.parent)
-            vars_map: dict[str, str] = {"GX_ASH_PROJ_ROOT": base_root, **({"GX_SCIENCE_ROOT": sci_root} if sci_root else {})}
-            for rname, rmeta in (doc.get("roots") or {}).items():
-                if str(rname) not in vars_map:
-                    if os.environ.get(str(rname)):
-                        vars_map[str(rname)] = os.environ[str(rname)]
-                    elif isinstance(rmeta, Mapping) and isinstance(rmeta.get("default"), str):
-                        vars_map[str(rname)] = _expand_vars(rmeta["default"], vars_map)
-            for item in doc.get("environments") or ():
-                if not isinstance(item, Mapping) or not item.get("env_id"):
-                    continue
-                eid, prefix = str(item["env_id"]), _expand_vars(str(item.get("prefix") or ""), vars_map)
-                raw_py = str(item.get("python_executable") or "")
-                py_exe = _expand_vars(raw_py.replace("{env.prefix}", prefix), vars_map) if raw_py else (str(Path(prefix) / "bin" / "python") if prefix else sys.executable)
-                bins = {str(bk): _expand_vars(str(bv).replace("{env.prefix}", prefix), vars_map) for bk, bv in (item.get("binaries") or {}).items() if isinstance(bv, str)}
-                rt_pref = [_expand_vars(str(t).replace("{env.prefix}", prefix), vars_map) for t in (item.get("argv_prefix") or ()) if isinstance(t, str) and str(t).strip()]
-                env_allow = [str(k) for k in (item.get("env_allowlist") or ()) if isinstance(k, str) and k.strip()]
-                envs[eid] = {"env_id": eid, "python": py_exe, "prefix": prefix, "binaries": bins, **({"argv_prefix": rt_pref} if rt_pref else {}), **({"env_allowlist": env_allow} if env_allow else {})}
-        except Exception:
-            pass
-    _SITE_ENV_CACHE[key] = envs
-    return envs
 
 
 def validate_or_infer_upstream_output_name(store: Store, artifacts: ArtifactStore, run_id: str, art: Any, *, out_name: str | None = None, src_ref: str | None = None, role: str = "input") -> str | None:
@@ -1003,6 +798,7 @@ class UnifiedCatalog:
         self._work_dir = Path(work_dir).resolve() if work_dir else None
         self._methods: dict[str, MethodSpec] = {}
         self._callables: dict[str, tuple[Callable[..., Any], dict[str, Any]]] = {}
+        self._station_spec_cache: dict[tuple[str, int, int], MethodSpec] = {}
         self._libs_loaded = False
         self._load_installed = load_installed
 
@@ -1023,6 +819,42 @@ class UnifiedCatalog:
                 except Exception:
                     continue
 
+    def _station_methods(self, *, allow_station: bool = True) -> dict[str, MethodSpec]:
+        """Dynamically scan `$GX_STATION_HOME/station_memory/methods/` (built-in family wins, live heldout-gated)."""
+        if not self._load_installed or not allow_station:
+            return {}
+        self._ensure_library_methods()
+        builtin_bases = {mid.split("@", 1)[0].lower() for mid in self._methods}
+        builtin_bases |= {(sp.package_id or "").lower() for sp in self._methods.values() if sp.package_id}
+        out: dict[str, MethodSpec] = {}
+        for pyf in discover_station_method_files(allow_station=allow_station):
+            try:
+                st = pyf.stat()
+            except OSError:
+                continue
+            ckey = (str(pyf), int(st.st_mtime_ns), int(st.st_size))
+            sp = self._station_spec_cache.get(ckey)
+            if sp is None:
+                try:
+                    sp = load_python_script_spec(pyf)
+                except Exception:
+                    continue
+                self._station_spec_cache[ckey] = sp
+            mbase_low = sp.method_id.split("@", 1)[0].lower()
+            pkg_low = (sp.package_id or "").lower()
+            if mbase_low in builtin_bases or (pkg_low and pkg_low in builtin_bases):
+                continue
+            if sp.method_id not in out:
+                out[sp.method_id] = sp
+        return out
+
+    def _all_methods(self, *, allow_station: bool = True) -> dict[str, MethodSpec]:
+        self._ensure_library_methods()
+        st_methods = self._station_methods(allow_station=allow_station)
+        if not st_methods:
+            return self._methods
+        return {**st_methods, **self._methods}
+
     def add_tool(self, name: str, fn: Callable[..., Any], *, description: str = "", kind: str = "tool") -> dict[str, Any]:
         meta = {"id": name, "kind": kind, "description": description or ((fn.__doc__ or "").strip().splitlines()[0] if fn.__doc__ else "")}
         self._callables[name] = (fn, meta)
@@ -1040,13 +872,21 @@ class UnifiedCatalog:
     def get_callable(self, name: str) -> Callable[..., Any] | None:
         return self._callables[name][0] if name in self._callables else None
 
-    def _lookup_loaded_method(self, name: str) -> MethodSpec | None:
-        if name in self._methods:
-            return self._methods[name]
-        matches = sorted((m for mid, m in self._methods.items() if mid.split("@", 1)[0] == name), key=lambda m: _version_sort_key(m.capability_version))
+    def _lookup_in_pool(self, name: str, pool: Mapping[str, MethodSpec]) -> MethodSpec | None:
+        if name in pool:
+            return pool[name]
+        matches = sorted((m for mid, m in pool.items() if mid.split("@", 1)[0] == name), key=lambda m: _version_sort_key(m.capability_version))
         return matches[-1] if matches else None
 
-    def resolve_method(self, name: str, *, work_dir: Path | None = None, input_roles: Sequence[str] = (), param_names: Sequence[str] = ()) -> MethodSpec | None:
+    def resolve_method(
+        self,
+        name: str,
+        *,
+        work_dir: Path | None = None,
+        input_roles: Sequence[str] = (),
+        param_names: Sequence[str] = (),
+        allow_station: bool = True,
+    ) -> MethodSpec | None:
         if name in self._methods:
             return self._methods[name]
         wdir = work_dir or self._work_dir
@@ -1056,17 +896,21 @@ class UnifiedCatalog:
         if wdir is not None and not name.endswith(".py") and (cand_py := wdir / f"{name}.py").is_file():
             return load_python_script_spec(cand_py, input_roles=input_roles, param_names=param_names)
         self._ensure_library_methods()
-        return self._lookup_loaded_method(name)
+        if (builtin := self._lookup_in_pool(name, self._methods)) is not None:
+            return builtin
+        if allow_station:
+            return self._lookup_in_pool(name, self._station_methods(allow_station=True))
+        return None
 
-    def describe_method(self, name: str, *, work_dir: Path | None = None) -> dict[str, Any] | None:
+    def describe_method(self, name: str, *, work_dir: Path | None = None, allow_station: bool = True) -> dict[str, Any] | None:
         if name in self._callables:
             return dict(self._callables[name][1])
-        spec = self.resolve_method(name, work_dir=work_dir)
+        spec = self.resolve_method(name, work_dir=work_dir, allow_station=allow_station)
         return spec.to_detail() if spec is not None else None
 
-    def _dedup_methods(self) -> list[tuple[MethodSpec, list[str]]]:
+    def _dedup_methods(self, *, allow_station: bool = True) -> list[tuple[MethodSpec, list[str]]]:
         groups: dict[str, list[MethodSpec]] = {}
-        for spec in self._methods.values():
+        for spec in self._all_methods(allow_station=allow_station).values():
             groups.setdefault(spec.method_id.split("@", 1)[0], []).append(spec)
         return [
             (specs[-1], [s.capability_version for s in specs])
@@ -1076,7 +920,7 @@ class UnifiedCatalog:
 
     def compatible_methods_for(
         self, *, object_type: str | None = None, media_type: str | None = None, filename: str | None = None,
-        json_schema: str | None = None, limit: int = 8, only_general: bool = False,
+        json_schema: str | None = None, limit: int = 8, only_general: bool = False, allow_station: bool = True,
     ) -> list[dict[str, Any]]:
         """Suggest compatible downstream methods by object_type, JSON schema, media_type, or file extension."""
         if not self._load_installed:
@@ -1102,7 +946,7 @@ class UnifiedCatalog:
         if not toks:
             return []
         scored: list[tuple[int, str, dict[str, Any]]] = []
-        for spec, _ in self._dedup_methods():
+        for spec, _ in self._dedup_methods(allow_station=allow_station):
             if only_general and spec.tier != "general":
                 continue
             mbase = spec.method_id.split("@", 1)[0].lower()
@@ -1148,7 +992,7 @@ class UnifiedCatalog:
 
     def search(
         self, *, query: str | None = None, kind: str | None = None, limit: int = 30,
-        extra_work_dirs: Sequence[Path] = (), compact: bool = False,
+        extra_work_dirs: Sequence[Path] = (), compact: bool = False, allow_station: bool = True,
     ) -> list[dict[str, Any]]:
         kn = {
             "skills": "skill", "methods": "method", "scripts": "script", "tools": "tool",
@@ -1166,13 +1010,14 @@ class UnifiedCatalog:
         if kn in (None, "method", "plugins"):
             fmt = (lambda sp: sp.to_compact_summary()) if compact else (lambda sp: {"kind": "method", **sp.to_summary()})
             if "@" in q:
-                method_items = [{**fmt(self._methods[m]), "_meta": self._methods[m]} for m in sorted(self._methods)]
+                pool = self._all_methods(allow_station=allow_station)
+                method_items = [{**fmt(pool[m]), "_meta": pool[m]} for m in sorted(pool)]
             else:
-                deduped = self._dedup_methods()
+                deduped = self._dedup_methods(allow_station=allow_station)
                 deduped.sort(key=lambda pair: (0 if pair[0].tier == "general" else 1, pair[0].method_id))
                 method_items = [{**fmt(sp), **({"versions": vs} if len(vs) > 1 else {}), "_meta": sp} for sp, vs in deduped]
-        skill_items = discover_optional_skills(include_keywords=bool(q)) if (kn == "skill" or (kn is None and q)) else []
-        db_items = discover_databases(include_keywords=bool(q)) if (kn in ("database", "plugins") or (kn is None and q)) else []
+        skill_items = discover_optional_skills(include_keywords=bool(q), allow_station=allow_station) if (kn == "skill" or (kn is None and q)) else []
+        db_items = discover_databases(include_keywords=bool(q), allow_station=allow_station) if (kn in ("database", "plugins") or (kn is None and q)) else []
         clean = lambda it: {k: v for k, v in it.items() if not k.startswith("_")}
 
         if q:
@@ -1230,105 +1075,9 @@ class UnifiedCatalog:
         return [*out, *(clean(x) for x in method_items[:rem]), *(clean(x) for x in script_items[: max(0, rem - len(method_items))])][:limit]
 
 
-def build_ambient_station_snapshot(catalog: UnifiedCatalog, *, gpu_allocator: Any = None, task: str = "") -> str:
-    """Observational <=1100 B station capability manifest for Lead boot (0 imperatives, never shown to blind seats)."""
-    py_exe = resolve_default_science_python()
-    gpu_line = f"Station CPU-only | {py_exe}"
-    if gpu_allocator is not None:
-        try:
-            probe_fn = getattr(gpu_allocator, "_device_probe", None)
-            dp_obj = getattr(gpu_allocator, "device_probe", None)
-            raw_probe = probe_fn(1.5) if callable(probe_fn) else (dp_obj.probe() if hasattr(dp_obj, "probe") else ())
-            devs: Sequence[Any] = ()
-            if isinstance(raw_probe, Mapping):
-                if raw_probe.get("ok") is False:
-                    gpu_line = f"Station GPU probe error: {str(raw_probe.get('error') or 'probe_failed')[:48]} | {py_exe}"
-                else:
-                    devs = list(raw_probe.get("devices") or ())
-            elif isinstance(raw_probe, (list, tuple)):
-                devs = list(raw_probe)
-            if devs:
-                free_mibs = [
-                    float(
-                        (dv.get("memory_free_mib") if dv.get("memory_free_mib") is not None else dv.get("free_mib", 0))
-                        if isinstance(dv, Mapping)
-                        else getattr(dv, "memory_free_mib", getattr(dv, "free_mib", 0)) or 0
-                    )
-                    for dv in devs
-                ]
-                dev_names = [
-                    str((dv.get("name", "GPU") if isinstance(dv, Mapping) else getattr(dv, "name", "GPU")) or "GPU").replace("NVIDIA ", "").strip()[:24] or "GPU"
-                    for dv in devs
-                ]
-                dname = dev_names[0] if len(set(dev_names)) == 1 else "mixed GPU"
-                tot_g, min_g = int(round(sum(free_mibs) / 1024.0)), int(round(min(free_mibs) / 1024.0))
-                gpu_line = f"Station {len(devs)}x {dname} free {tot_g} GiB (min {min_g}) | {py_exe}" if len(devs) > 1 else f"Station 1x {dname} free {tot_g} GiB | {py_exe}"
-        except Exception as exc:
-            gpu_line = f"Station GPU probe error: {type(exc).__name__} | {py_exe}"
-
-    catalog._ensure_library_methods()
-    cand_specs = [sp for sp, _ in catalog._dedup_methods() if sp.tier == "general"]
-    cand_by_id = {sp.method_id: sp for sp in cand_specs}
-    chosen: list[MethodSpec] = []
-    seen_ids: set[str] = set()
-    if task:
-        hits = catalog.search(query=task[:4000], kind="method", limit=8, compact=True)
-        for h in hits:
-            mid = str(h.get("id") or "")
-            if h.get("kind") == "method" and mid in cand_by_id and mid not in seen_ids:
-                chosen.append(cand_by_id[mid])
-                seen_ids.add(mid)
-    if not chosen:
-        for sp in sorted(cand_specs, key=lambda x: x.method_id):
-            if sp.method_id not in seen_ids:
-                chosen.append(sp)
-                seen_ids.add(sp.method_id)
-
-    def _fit_utf8(s: str, limit_b: int) -> str:
-        raw = s.encode("utf-8")
-        return raw[:limit_b].decode("utf-8", errors="ignore") if len(raw) > limit_b else s
-
-    def _short_desc(text: str, max_b: int = 92) -> str:
-        clean = " ".join(str(text or "").split())
-        if len(clean.encode("utf-8")) <= max_b:
-            return clean
-        cut = _fit_utf8(clean, max_b - 3).rsplit(" ", 1)[0].rstrip(",;:-")
-        return f"{cut}..." if cut else _fit_utf8(clean, max_b)
-
-    def _fmt_method(sp: MethodSpec) -> str:
-        g_spec = sp.resources.get("gpu") or sp.gpu_resources.get("gpu")
-        g_txt = f"{int(round(int(g_spec.get('memory_mib', 0)) / 1024.0))} GiB" if isinstance(g_spec, Mapping) and g_spec.get("memory_mib") else "CPU"
-        if not sp.resources.get("gpu") and sp.gpu_resources:
-            g_txt = f"CUDA {g_txt} opt"
-        b_tag = " | batch" if isinstance((sp.method_card or {}).get("batch"), Mapping) else ""
-        return f"- {sp.method_id} ({g_txt}{b_tag}): {_short_desc(sp.description, 68)}"
-
-    env_line = ""
-    try:
-        present_dirs: dict[str, int] = {}
-        present_n = 0
-        for eid, einfo in load_site_environments().items():
-            if eid != "control-plane-python" and (ep := str(einfo.get("python") or "")) and os.path.isfile(ep):
-                present_n += 1
-                pref = str(einfo.get("prefix") or "").strip()
-                proot = str(Path(os.path.normpath(pref)).parent) if pref else str(Path(os.path.normpath(ep)).parents[min(2, len(Path(os.path.normpath(ep)).parents) - 1)])
-                present_dirs[proot] = present_dirs.get(proot, 0) + 1
-        if present_n > 0 and present_dirs:
-            top_root, top_n = max(present_dirs.items(), key=lambda kv: (kv[1], kv[0]))
-            env_line = _fit_utf8(f"Envs ({f'{top_n}/{present_n}' if len(present_dirs) > 1 else top_n}): {top_root}", 120)
-    except Exception:
-        env_line = ""
-
-    budget_b = 1100
-    header = _fit_utf8(gpu_line, 140)
-    footer = f"Inspect via gx_find(ref=<id>); outputs auto-materialize to results/<job_id>/; wait via gx_run('wait', params={{'job_ids':[...]}}) | skills {len(discover_optional_skills())} | dbs {len(discover_databases())}"
-    tail_lines = ([env_line] if env_line else []) + [footer]
-    mid_lines: list[str] = []
-    for sp in chosen[:6]:
-        line = _fmt_method(sp)
-        if len("\n".join([header, *mid_lines, line, *tail_lines]).encode("utf-8")) <= budget_b:
-            mid_lines.append(line)
-        else:
-            break
-    lines_out = [header, *mid_lines, *tail_lines]
-    return _fit_utf8("\n".join(lines_out), budget_b)
+def build_ambient_station_snapshot(
+    catalog: UnifiedCatalog, *, gpu_allocator: Any = None, task: str = "", store: Any = None, run_id: str | None = None
+) -> str:
+    return _build_ambient_station_snapshot_impl(
+        catalog, gpu_allocator=gpu_allocator, task=task, store=store, run_id=run_id, site_envs_fn=load_site_environments
+    )

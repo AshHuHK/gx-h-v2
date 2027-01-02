@@ -34,7 +34,7 @@ from scipy.stats import rankdata
 GX_METHOD_SPEC = {
     "id": "stat-joint-model@1",
     "tier": "diagnostic",
-    "description": "Domain-general joint multi-order statistical inference, identifiability audit, nested/grouped CV & per-item divergence forensics (pure NumPy/SciPy).",
+    "description": "Domain-general joint multi-order inference, identifiability & CV divergence audit (NumPy/SciPy).",
     "env_id": "control-plane-python",
     "inputs": [
         {"role": "measured", "required": True},
@@ -64,7 +64,9 @@ GX_METHOD_SPEC = {
         "applicable_domain": {
             "inputs": [
                 "csv", "json", "table", "tabular", "regression", "statistics", "cv",
+                "prediction", "modeling", "ranking", "calibration", "combinations",
                 "identifiability", "combinatorial", "extrapolation", "epistasis",
+                "multi_mutant", "variants", "ddg", "binding", "alloys", "materials", "hardness",
                 "uncertainty", "divergence", "gp", "ridge", "diagnostics",
             ],
         },
@@ -143,7 +145,24 @@ def _metrics(y_true: np.ndarray, y_pred: np.ndarray, sd: np.ndarray | None = Non
     err = yp - yt
     rmse = float(np.sqrt(np.mean(err * err)))
     mae = float(np.mean(np.abs(err)))
-    res: dict[str, Any] = {"n": n, "rmse": round(rmse, 5), "mae": round(mae, 5)}
+    mse_bias = float(np.mean(err))
+    mse_r = round(mse_bias, 5)
+    res: dict[str, Any] = {
+        "n": n,
+        "rmse": round(rmse, 5),
+        "mae": round(mae, 5),
+        "mean_signed_error": 0.0 if mse_r == 0.0 else mse_r,
+    }
+    var_t = float(np.var(yt))
+    var_p = float(np.var(yp))
+    if n >= 3 and var_p > max(1e-18, 1e-12 * var_t):
+        mu_t = float(np.mean(yt))
+        mu_p = float(np.mean(yp))
+        cov_pt = float(np.mean((yp - mu_p) * (yt - mu_t)))
+        slope = cov_pt / var_p
+        intercept = mu_t - slope * mu_p
+        res["calibration_slope"] = round(slope, 5)
+        res["calibration_intercept"] = round(intercept, 5)
     if n >= 3 and np.std(yt) > 1e-12 and np.std(yp) > 1e-12:
         res["pearson"] = round(float(np.corrcoef(yt, yp)[0, 1]), 5)
         rt = rankdata(yt, method="average")
@@ -536,8 +555,15 @@ def main() -> None:
     X_tr_raw = np.asarray(X_tr_rows, dtype=float).reshape(n_tr, len(feat_cols))
 
     ids_ca, comps_ca, X_ca_rows = [], [], []
+    seen_ca_ids: set[str] = set()
     for r in c_rows:
-        ids_ca.append(str(r.get(id_col) or "").strip())
+        cid = str(r.get(id_col) or "").strip()
+        if not cid:
+            raise ValueError("candidates table contains row with empty identifier")
+        if cid in seen_ca_ids:
+            raise ValueError(f"candidates table contains duplicate identifier: {cid!r}")
+        seen_ca_ids.add(cid)
+        ids_ca.append(cid)
         comps_ca.append(_parse_components(str(r.get(comp_col) or ""), args.component_sep) if comp_col else [])
         X_ca_rows.append([(_to_float(r.get(fc)) if _to_float(r.get(fc)) is not None else float("nan")) for fc in feat_cols])
     n_ca = len(ids_ca)
@@ -554,7 +580,7 @@ def main() -> None:
     for i, lst in enumerate(comps_ca):
         for k, w in lst:
             A_ca[i, v_idx[k]] += w
-    orders_tr = np.array([len(lst) for lst in comps_tr], dtype=int)
+    orders_tr = np.array([int(np.sum(np.abs(A_tr[i]) > 1e-12)) for i in range(n_tr)], dtype=int) if A_tr.shape[1] else np.zeros(n_tr, dtype=int)
 
     gmap = json.loads(args.group_map) if args.group_map.strip() else {}
     g_vocab = sorted({str(gmap[k]) for k in vocab if k in gmap})
@@ -572,8 +598,9 @@ def main() -> None:
 
     ident = _identifiability_and_cycles(A_tr, y_tr, ids_tr, orders_tr, A_ca)
 
-    def _run_cv_splits(splits: list[tuple[np.ndarray, np.ndarray]]) -> dict[str, Any]:
-        """Accumulate concatenated fold evaluations (never overwrites multi-group test rows!)."""
+    def _run_cv_splits(splits: list[tuple[np.ndarray, np.ndarray]]) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Accumulate concatenated fold evaluations and per-observation index records."""
+        idx_chunks: list[np.ndarray] = []
         yt_chunks: list[np.ndarray] = []
         pred_chunks: dict[str, list[np.ndarray]] = {
             k: [] for k in ("mean_baseline", "additive_only", "additive_ridge", "joint_anova2_gp")
@@ -583,6 +610,7 @@ def main() -> None:
             if tr_i.size < 2 or te_i.size == 0:
                 continue
             y_sub = y_tr[tr_i]
+            idx_chunks.append(te_i)
             yt_chunks.append(y_tr[te_i])
             pred_chunks["mean_baseline"].append(np.full(te_i.size, float(np.mean(y_sub))))
             X_tr_s, X_te_s, _ = _fit_scale_features(X_tr_raw[tr_i], X_tr_raw[te_i])
@@ -597,19 +625,24 @@ def main() -> None:
             pred_chunks["joint_anova2_gp"].append(gp_f["mu"])
             sd_chunks.append(gp_f["sd_pred"])
 
+        active_keys = (
+            ("mean_baseline", "additive_only", "additive_ridge", "joint_anova2_gp")
+            if A_tr.shape[1]
+            else ("mean_baseline", "additive_ridge", "joint_anova2_gp")
+        )
         if not yt_chunks:
-            keys = ("mean_baseline", "additive_only", "additive_ridge", "joint_anova2_gp") if A_tr.shape[1] else ("mean_baseline", "additive_ridge", "joint_anova2_gp")
-            return {k: {"n": 0} for k in keys}
+            return {k: {"n": 0} for k in active_keys}, {}
 
+        idx_all = np.concatenate(idx_chunks)
         yt_all = np.concatenate(yt_chunks)
         sd_all = np.concatenate(sd_chunks)
+        yp_map: dict[str, np.ndarray] = {}
         out_m: dict[str, Any] = {}
-        for k, chunks in pred_chunks.items():
-            if k == "additive_only" and A_tr.shape[1] == 0:
-                continue
-            yp_all = np.concatenate(chunks)
+        for k in active_keys:
+            yp_all = np.concatenate(pred_chunks[k])
+            yp_map[k] = yp_all
             out_m[k] = _metrics(yt_all, yp_all, sd_all if k == "joint_anova2_gp" else None)
-        return out_m
+        return out_m, {"idx": idx_all, "yt": yt_all, "yp": yp_map, "sd": sd_all}
 
     # 1. Exact LOO up to n <= 80; deterministically shuffled 10-fold CV for larger n
     idx_all = np.arange(n_tr)
@@ -621,14 +654,40 @@ def main() -> None:
         folds = np.array_split(perm, 10)
         loo_splits = [(np.setdiff1d(idx_all, f), f) for f in folds]
         cv_name = "kfold_10"
-    cv_results: dict[str, Any] = {cv_name: _run_cv_splits(loo_splits)}
+    primary_cv, primary_raw = _run_cv_splits(loo_splits)
+    cv_results: dict[str, Any] = {cv_name: primary_cv}
 
-    # 2. Leave-Group-Out (when components or groups exist)
-    if comps_tr and any(comps_tr):
-        row_groups = [
-            frozenset(str(gmap.get(k, k)) for k, _ in lst) if lst else frozenset({"__BASE__"})
-            for lst in comps_tr
-        ]
+    # Sibling by_order stratification from primary OOF predictions (supports order_0, 1, 2, exact order_k, and order_3plus)
+    if primary_raw and A_tr.shape[1] > 0:
+        p_idx = primary_raw["idx"]
+        p_ord = orders_tr[p_idx]
+        p_yt = primary_raw["yt"]
+        p_yp = primary_raw["yp"]
+        p_sd = primary_raw["sd"]
+        by_order: dict[str, Any] = {}
+        uniq_ords = sorted(int(o) for o in np.unique(p_ord))
+        for ord_k in uniq_ords:
+            m_k = p_ord == ord_k
+            if np.any(m_k):
+                by_order[f"order_{ord_k}"] = {
+                    mk: _metrics(p_yt[m_k], yv[m_k], p_sd[m_k] if mk == "joint_anova2_gp" else None)
+                    for mk, yv in p_yp.items()
+                }
+        m_3p = p_ord >= 3
+        if np.any(m_3p) and len([o for o in uniq_ords if o >= 3]) >= 2:
+            by_order["order_3plus"] = {
+                mk: _metrics(p_yt[m_3p], yv[m_3p], p_sd[m_3p] if mk == "joint_anova2_gp" else None)
+                for mk, yv in p_yp.items()
+            }
+        if by_order:
+            cv_results["by_order"] = by_order
+
+    # 2. Leave-Group-Out (derived from same nonzero A_tr mask as orders_tr, + deduplicated unique-obs Gaussian mixture)
+    if A_tr.shape[1] > 0 and np.any(orders_tr > 0):
+        row_groups = []
+        for i in range(n_tr):
+            nz_keys = [vocab[j] for j in range(len(vocab)) if abs(A_tr[i, j]) > 1e-12]
+            row_groups.append(frozenset(str(gmap.get(k, k)) for k in nz_keys) if nz_keys else frozenset({"__BASE__"}))
         uniq_g = sorted({g for gs in row_groups for g in gs})
         if 2 <= len(uniq_g) <= 80:
             lgo_splits = []
@@ -638,13 +697,34 @@ def main() -> None:
                 if tr_i.size >= 2 and te_i.size > 0:
                     lgo_splits.append((tr_i, te_i))
             if lgo_splits:
-                cv_results["leave_group_out"] = _run_cv_splits(lgo_splits)
+                lgo_cv, lgo_raw = _run_cv_splits(lgo_splits)
+                cv_results["leave_group_out"] = lgo_cv
+                if lgo_raw:
+                    l_idx = lgo_raw["idx"]
+                    uniq_rows = sorted(set(int(i) for i in l_idx))
+                    yt_u = np.array([y_tr[i] for i in uniq_rows], dtype=float)
+                    lgo_uniq: dict[str, Any] = {}
+                    for mk, yv in lgo_raw["yp"].items():
+                        mu_u = np.array([float(np.mean(yv[l_idx == i])) for i in uniq_rows], dtype=float)
+                        sd_u = None
+                        if mk == "joint_anova2_gp":
+                            # Exact Gaussian-mixture total variance: E[sigma^2] + Var(mu)
+                            sd_vals = []
+                            for r_pos, r_i in enumerate(uniq_rows):
+                                mask_i = l_idx == r_i
+                                mu_k = yv[mask_i]
+                                sd_k = lgo_raw["sd"][mask_i]
+                                tot_v = float(np.mean(sd_k * sd_k) + np.mean((mu_k - mu_u[r_pos]) ** 2))
+                                sd_vals.append(math.sqrt(max(0.0, tot_v)))
+                            sd_u = np.array(sd_vals, dtype=float)
+                        lgo_uniq[mk] = _metrics(yt_u, mu_u, sd_u)
+                    cv_results["leave_group_out_unique_obs"] = lgo_uniq
 
     # 3. Multi-order extrapolation (train order <= 1, test order >= 2)
     idx_low = np.where(orders_tr <= 1)[0]
     idx_hi = np.where(orders_tr >= 2)[0]
     if idx_low.size >= 2 and idx_hi.size >= 1:
-        cv_results["multi_order_extrap"] = _run_cv_splits([(idx_low, idx_hi)])
+        cv_results["multi_order_extrap"], _ = _run_cv_splits([(idx_low, idx_hi)])
 
     # Optional external predictions comparison (blocks target-column leakage & duplicate IDs!)
     ext_by_id: dict[str, dict[str, float]] = {}

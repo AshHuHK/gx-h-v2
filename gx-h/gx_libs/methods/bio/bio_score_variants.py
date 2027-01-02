@@ -28,7 +28,7 @@ from _item_cache import code_fingerprint, compute_item_key, file_fingerprint, lo
 GX_METHOD_SPEC = {
     "id": "bio-score-variants@1",
     "tier": "general",
-    "description": "Fast H800 GPU zero-shot variant & multi-mutant epistasis scorer (ESM-2 650M/3B + GPU encoder-cached LigandMPNN complex-vs-monomer binding ddNLL) with single-load batch-warm mode.",
+    "description": "Warm H800 GPU zero-shot & multi-mutant epistasis scorer (ESM-2 650M/3B + LigandMPNN/ProteinMPNN ddNLL).",
     "env_id": "gx-protenix",
     "inputs": [
         {"role": "structure", "required": False},
@@ -71,6 +71,7 @@ GX_METHOD_SPEC = {
                 "lmpnn/pmpnn/pmpnn_ens_bind_ddnll": "joint complex dNLL minus intact-partner monomer dNLL averaged over num_orders matched decoding orders; lower favors tighter binding (captures multi-site epistasis)",
             },
             "caching": "per-(model, variant) cross-project item cache + host-owned reclaimable warm H800 weights daemon (weights-only, zero cross-job user data)",
+            "signal_complementarity": "proteinmpnn_ens/ligandmpnn capture local 3D complex-vs-monomer packing & epistasis; esm2_*_masked_llr captures evolutionary conservation; compare both across interface vs buried sites",
         },
         "hot_weights": {
             "service_name": "bio_score_variants",

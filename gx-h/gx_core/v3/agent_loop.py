@@ -22,8 +22,6 @@ SYSTEM_PROMPT_LEAD = (
     "using deterministic checks for routine verification. "
     "Note that blind=True seats run in a CPU-only offline sandbox (suitable for logic, statistics, "
     "denominator, and leakage audits, not GPU or 3D molecular relaxation). "
-    "Treat reviewer estimates as independent hypotheses and combine quantitative predictions "
-    "only when relevant validation supports the weighting. "
     "Think like a rigorous scientist: test rival hypotheses, inspect data/units/denominators directly, "
     "preserve cross-model disagreements, and never fabricate results. "
     "Optional gx_delegate(base='.'|'cp_...', session='resume'|'fork:<seat>') gives isolated branch workspaces, recoverable checkpoints, and warm continuation. "
@@ -98,7 +96,7 @@ class ResearchAgentLoop:
     def _reconstruct_messages(self, seat_id: str, initial_prompt: str, *, blind: bool) -> tuple[list[dict[str, Any]], set[int]]:
         sys_msg = SYSTEM_PROMPT_BLIND if blind else self.system_prompt
         if not blind and seat_id == "lead":
-            sys_msg = f"{sys_msg}\n\n{build_ambient_station_snapshot(self.session.catalog, gpu_allocator=self.session.engine.gpu_allocator, task=initial_prompt)}"
+            sys_msg = f"{sys_msg}\n\n{build_ambient_station_snapshot(self.session.catalog, gpu_allocator=self.session.engine.gpu_allocator, task=initial_prompt, run_id=self.session.run_id)}"
         messages: list[dict[str, Any]] = [{"role": "system", "content": sys_msg}]
         seat = self.session._seat(seat_id)
         min_eid = 0 if (seat_id == "lead" or seat.get("session_mode") == "resume") else int(seat.get("opened_event_id") or 0)
@@ -212,8 +210,9 @@ class ResearchAgentLoop:
                 sub_str = f" submissions={p['submissions']}" if p.get("submissions") else ""
                 notes.append(f"[Inbox from {p.get('from')}]: {p.get('text')} (refs={p.get('refs') or []}{sub_str})")
                 new_eids.append(eid)
-            elif not blind and k == "job.terminal" and seat_id == "lead" and str(p.get("job_id") or "") not in self.session._sync_exec_jobs:
-                notes.append(self.session.format_job_notification(p))
+            elif not blind and k == "job.terminal" and seat_id == "lead":
+                if str(p.get("job_id") or "") not in self.session._sync_exec_jobs:
+                    notes.append(self.session.format_job_notification(p))
                 new_eids.append(eid)
             elif k == "subagent.completed" and p.get("parent") == seat_id:
                 tail = str(p.get("output_tail") or p.get("error") or p.get("stderr_tail") or "")[-500:]

@@ -33,7 +33,7 @@ from _item_cache import code_fingerprint, compute_item_key, lookup_items, merge_
 GX_METHOD_SPEC = {
     "id": "bio-physics-energy@1",
     "tier": "general",
-    "description": "All-atom physics engine: GNINA 3D-CNN protein-ligand docking and fast PyRosetta ref2015/beta_nov16 pre-minimized CRN ddG_bind with 6-term energy decomposition & intra-partner sub-interface energies.",
+    "description": "PyRosetta ref2015/beta_nov16 CRN ddG_bind (6-term/cart) & GNINA 3D-CNN protein-ligand docking.",
     "env_id": "gx-rosetta-mcp",
     "inputs": [
         {"role": "structure", "required": True},
@@ -283,6 +283,18 @@ def _premin_wt_worker(task: dict[str, Any]) -> dict[str, Any]:
         mm.set_jump(True)
         mm.set_bb(vroot, False)
         mm.set_chi(vroot, False)
+        ft = pose.fold_tree()
+        for ri in range(1, n_orig + 1):
+            if pose.residue(ri).is_metal():
+                mm.set_bb(ri, False)
+                mm.set_chi(ri, False)
+                j_num = ft.get_jump_that_builds_residue(ri)
+                if (
+                    j_num > 0
+                    and ft.downstream_jump_residue(j_num) == ri
+                    and (ri == n_orig or ft.is_cutpoint(ri) or pose.chain(ri) != pose.chain(ri + 1))
+                ):
+                    mm.set_jump(j_num, False)
         minm = MinMover(mm, sfxn_cst, "lbfgs_armijo_nonmonotone", 0.01, True)
         if use_cart:
             minm.cartesian(True)
@@ -424,7 +436,7 @@ def _eval_pyrosetta_worker(task: dict[str, Any]) -> dict[str, Any]:
                     mm.set_jump(False)
                     nbr_vec = nbr.apply(pose)
                     for ri in range(1, pose.total_residue() + 1):
-                        if nbr_vec[ri]:
+                        if nbr_vec[ri] and not pose.residue(ri).is_metal():
                             mm.set_bb(ri, True)
                             mm.set_chi(ri, True)
                     minm = MinMover(mm, sfxn, "lbfgs_armijo_nonmonotone", 0.01, True)
@@ -837,6 +849,12 @@ def _run_pyrosetta_protocol(args: argparse.Namespace) -> dict[str, Any]:
 
     elapsed = round(time.monotonic() - t0, 2)
     units_note = f"PyRosetta {scorefxn} scores are in Rosetta Energy Units (REU), not calibrated experimental kcal/mol."
+    tight_shell_warning = (
+        f"pyrosetta_cart with repack_radius={float(args.repack_radius):g}A (<7.5A) can trap bulky interface substitutions "
+        "in steric clash against frozen neighbors; check ddg_fa_rep or widen repack_radius (>=8A)."
+        if (args.protocol == "pyrosetta_cart" and float(args.repack_radius) < 7.5)
+        else None
+    )
     if batch_items is not None:
         by_vid = {str(r["variant_id"]): r for r in rows}
         brecs: list[dict[str, Any]] = []
@@ -845,11 +863,32 @@ def _run_pyrosetta_protocol(args: argparse.Namespace) -> dict[str, Any]:
             r_it = by_vid.get(iid, {"status": "FAILED", "error": "missing result"})
             idir = item_out_dir(args.out, idx_b)
             (idir / "energy.json").write_text(json.dumps(r_it, indent=2) + "\n", encoding="utf-8")
-            brecs.append({
-                "item_id": iid, "index": idx_b, "status": r_it.get("status", "FAILED"),
-                "seed": item_meta_by_vid[iid][2], "item_dir": f"items/{idx_b:06d}",
-                **({"metrics": {k: round(r_it[k], 4) for k in ("ddg_bind_frozen_reu", "ddg_bind_reu", "dg_separated", "ddg_total_reu", "total_score", "ddg_intrapartner_reu") if isinstance(r_it.get(k), (int, float))}} if r_it.get("status") == "SUCCEEDED" else {"error": r_it.get("error") or "failed"}),
-            })
+            rec_b: dict[str, Any] = {
+                "item_id": iid,
+                "index": idx_b,
+                "status": r_it.get("status", "FAILED"),
+                "seed": item_meta_by_vid[iid][2],
+                "item_dir": f"items/{idx_b:06d}",
+            }
+            if r_it.get("status") == "SUCCEEDED":
+                metric_keys = (
+                    "ddg_bind_frozen_reu",
+                    "ddg_bind_reu",
+                    "dg_separated",
+                    "ddg_fa_atr",
+                    "ddg_fa_rep",
+                    "ddg_total_reu",
+                    "total_score",
+                    "ddg_intrapartner_reu",
+                )
+                rec_b["metrics"] = {
+                    k: round(r_it[k], 4)
+                    for k in metric_keys
+                    if isinstance(r_it.get(k), (int, float))
+                }
+            else:
+                rec_b["error"] = r_it.get("error") or "failed"
+            brecs.append(rec_b)
         return write_batch_outputs(
             args.out, method="bio-physics-energy@1", protocol=args.protocol,
             warm_state="warm_verified", records=brecs,
@@ -861,7 +900,9 @@ def _run_pyrosetta_protocol(args: argparse.Namespace) -> dict[str, Any]:
                 "pack_separated": want_pack_sep,
                 "binding_mode": "repacked_separated" if want_pack_sep else "rigid_frozen_interface",
                 "workers_used": eff_workers,
+                "energies_csv_columns": cols,
                 "units_note": units_note,
+                **({"tight_shell_warning": tight_shell_warning} if tight_shell_warning else {}),
                 "wt_metrics": {k: round(v, 4) if isinstance(v, float) else v for k, v in wt_row.items()},
                 "item_cache_hits": item_cache_hits,
                 **({"item_cache_origins": item_cache_origins} if item_cache_origins else {}),
@@ -889,7 +930,9 @@ def _run_pyrosetta_protocol(args: argparse.Namespace) -> dict[str, Any]:
         "warm_state": "warm_verified",
         "partner_chains": args.partner_chains,
         "n_total": len(rows), "n_succeeded": n_succeeded, "n_failed": n_failed,
+        "energies_csv_columns": cols,
         "units_note": units_note,
+        **({"tight_shell_warning": tight_shell_warning} if tight_shell_warning else {}),
         "wt_metrics": {k: round(v, 4) if isinstance(v, float) else v for k, v in wt_row.items()},
         "item_cache_hits": item_cache_hits,
         **({"item_cache_origins": item_cache_origins} if item_cache_origins else {}),

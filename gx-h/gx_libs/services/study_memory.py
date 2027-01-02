@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import time
 from typing import Any, Mapping
 from urllib.parse import quote as _url_quote
@@ -30,13 +31,18 @@ from gx_core.v3.evidence import (
     decode_retraction_graph,
     descendant_runs,
     fold,
+    has_concurrent_retraction,
     resolve_retraction,
     scan_all_events,
 )
 
 MAX_CARD_BYTES = 2048
-_ABS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_.:])(?:/[A-Za-z0-9._-]+){2,}/?")
+LARGE_BLOB_VERIFY_LIMIT = 8 * 1024 * 1024
+_SCHEME_PATH_RE = re.compile(r"\b(?:sandbox|file|path):(?:/+[^\s)\"'>`]+)+", re.IGNORECASE)
+_ABS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_.:/])(?:/[A-Za-z0-9._-]+){2,}/?")
 _BLOB_PATH_RE = re.compile(r"objects/blobs/[0-9a-f]{2}/[0-9a-f]{64}", re.IGNORECASE)
+_MD_PREFIX_RE = re.compile(r"^(?:#+\s+|[-*•]\s+|\d+\.\s+)")
+_MD_LINK_ONLY_RE = re.compile(r"^\[[^\]]+\]\([^)]*(?:\([^)]*\)[^)]*)*\)[.。]?$")
 
 
 def _canon_bytes(obj: Mapping[str, Any]) -> bytes:
@@ -44,10 +50,11 @@ def _canon_bytes(obj: Mapping[str, Any]) -> bytes:
 
 
 def _sanitize_notes(text: str) -> str:
-    """Redact absolute filesystem paths and CAS blob paths before storing or recalling notes."""
+    """Redact absolute filesystem paths, sandbox:/file:/path: URIs, and CAS blob paths while preserving https:// URLs."""
     if not text:
         return ""
     s = _BLOB_PATH_RE.sub("<cas-blob>", str(text))
+    s = _SCHEME_PATH_RE.sub("<path>", s)
     s = _ABS_PATH_RE.sub("<path>", s)
     return " ".join(s.split())
 
@@ -62,24 +69,87 @@ def _studies_dir(station_home: Path | str | None = None) -> Path | None:
     raw = str(station_home) if station_home is not None else (os.environ.get("GX_STATION_HOME") or "")
     if not raw.strip():
         return None
-    return Path(raw).expanduser().resolve() / "station_memory" / "studies"
+    smem = Path(raw).expanduser().resolve() / "station_memory"
+    if smem.is_symlink():
+        return None
+    studies = smem / "studies"
+    if studies.is_symlink():
+        return None
+    return studies
 
 
-def _extract_compact_notes(work_dir: Path | None, milestone_report: str | None = None) -> str:
-    """Extract compact, sanitized diagnostic notes from milestone text or out/*summary*.json."""
+def _extract_text_summary(raw_text: str | None, *, max_lines: int = 4, max_chars: int = 480) -> str:
+    if not raw_text or not str(raw_text).strip():
+        return ""
+    picked: list[str] = []
+    in_fence = False
+    for raw_ln in str(raw_text).splitlines():
+        ln = raw_ln.strip()
+        if ln.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence or not ln:
+            continue
+        if ln.startswith("|") and ln.endswith("|"):
+            continue
+        if set(ln) <= set("-=_*# "):
+            continue
+        cleaned = _MD_PREFIX_RE.sub("", ln).strip()
+        if not cleaned or _MD_LINK_ONLY_RE.fullmatch(cleaned):
+            continue
+        picked.append(cleaned)
+        if len(picked) >= max_lines:
+            break
+    return " | ".join(p for p in picked if p)[:max_chars]
+
+
+def _extract_compact_notes(
+    work_dir: Path | None,
+    milestone_report: str | None = None,
+    final_response: str | None = None,
+    *,
+    allow_workspace_notes: bool = True,
+) -> str:
+    """Extract compact, sanitized notes. Published milestones NEVER mix in mutable workspace JSON or unverified chatter."""
+    if not allow_workspace_notes:
+        ms_txt = _extract_text_summary(milestone_report, max_lines=4, max_chars=680)
+        return _sanitize_notes(ms_txt)[:700]
     parts: list[str] = []
-    if milestone_report and milestone_report.strip():
-        lines = [ln.strip() for ln in milestone_report.splitlines() if ln.strip() and not ln.strip().startswith("```")]
-        parts.append(" | ".join(lines[:4])[:480])
+    if ms_txt := _extract_text_summary(milestone_report, max_lines=4, max_chars=480):
+        parts.append(ms_txt)
     if work_dir is not None and (out_d := work_dir / "out").is_dir():
-        for fp in sorted(out_d.glob("*summary*.json"))[:2]:
+        seen_paths: set[Path] = set()
+        cand_files: list[Path] = []
+        for pat in ("*summary*.json", "*report*.json", "*metrics*.json"):
+            for fp in sorted(out_d.glob(pat)):
+                if fp not in seen_paths:
+                    seen_paths.add(fp)
+                    cand_files.append(fp)
+        note_keys = (
+            "key_findings",
+            "findings",
+            "conclusions",
+            "hypotheses_falsified",
+            "falsified_hypotheses",
+            "failure_modes",
+            "warnings",
+            "limitations",
+            "caveats",
+            "summary",
+            "model_selected",
+            "best_model",
+            "cv_metrics",
+            "metrics",
+            "diagnostics",
+        )
+        for fp in cand_files[:3]:
             try:
                 if fp.is_symlink() or fp.stat().st_size > 262_144:
                     continue
                 doc = strict_json_loads(fp.read_bytes(), require_object=True)
             except Exception:
                 continue
-            for key in ("key_findings", "hypotheses_falsified", "falsified_hypotheses", "failure_modes", "warnings", "limitations", "caveats", "summary"):
+            for key in note_keys:
                 val = doc.get(key)
                 if not val:
                     continue
@@ -90,9 +160,12 @@ def _extract_compact_notes(work_dir: Path | None, milestone_report: str | None =
                     if items:
                         parts.append(f"{key}: {'; '.join(items)}")
                 elif isinstance(val, Mapping):
-                    kv = [f"{k}={str(v)[:60]}" for k, v in list(val.items())[:3]]
+                    kv = [f"{k}={str(v)[:60]}" for k, v in list(val.items())[:4]]
                     if kv:
                         parts.append(f"{key}: {', '.join(kv)}")
+    if not milestone_report and final_response and len(" ; ".join(parts)) < 360:
+        if fr_txt := _extract_text_summary(final_response, max_lines=4, max_chars=480):
+            parts.append(fr_txt)
     return _sanitize_notes(" ; ".join(p.strip() for p in parts if p.strip()))[:700]
 
 
@@ -181,6 +254,7 @@ def write_study_card(
     work_dir: Path | None = None,
     deliverables: Mapping[str, str] | None = None,
     milestone_report: str | None = None,
+    final_response: str | None = None,
     station_home: Path | str | None = None,
 ) -> Path | None:
     """Atomically write a <=2048 B signed Study Card without downgrading or clobbering published milestones."""
@@ -201,26 +275,28 @@ def write_study_card(
 
     card_path = sdir / f"{run_id}.json"
     existing_ms: dict[str, Any] | None = None
-    existing_notes = ""
     if card_path.is_file() and not card_path.is_symlink():
         try:
             old = strict_json_loads(card_path.read_bytes(), require_object=True)
             if isinstance(old.get("milestone"), Mapping) and old["milestone"].get("report_ref"):
                 existing_ms = dict(old["milestone"])
-                existing_notes = _sanitize_notes(str(old.get("notes") or ""))
         except Exception:
             pass
 
     eff_ms = milestone or existing_ms
-    # Never let an ordinary turn capture clobber an already-published milestone's notes!
-    if (
-        existing_ms is not None
-        and not milestone_report
-        and (milestone is None or milestone.get("report_ref") == existing_ms.get("report_ref"))
-    ):
-        notes = existing_notes
+    # Published milestone notes MUST derive exclusively from verified sealed milestone text (never disk existing_notes, mutable work/out JSON, or final_response).
+    if eff_ms and eff_ms.get("report_ref"):
+        if milestone_report:
+            notes = _extract_compact_notes(None, milestone_report=milestone_report, allow_workspace_notes=False)
+        else:
+            ms_text = ""
+            try:
+                ms_text = artifacts.read_bytes(str(eff_ms["report_ref"]), run_id=run_id).decode("utf-8", errors="replace")
+            except Exception:
+                ms_text = ""
+            notes = _extract_compact_notes(None, milestone_report=ms_text or None, allow_workspace_notes=False) if ms_text else ""
     else:
-        notes = _extract_compact_notes(work_dir, milestone_report=milestone_report)
+        notes = _extract_compact_notes(work_dir, milestone_report=milestone_report, final_response=final_response, allow_workspace_notes=True)
 
     deliv_list = [{"name": Path(k).name[:48], "ref": str(v)} for k, v in list((deliverables or {}).items())[:8]]
     ver_status = "published_milestone" if (eff_ms and eff_ms.get("report_ref")) else "unverified_prior_note"
@@ -242,15 +318,9 @@ def write_study_card(
         return _canon_bytes({**doc, "card_sha256": sig})
 
     # Strictly enforce serialized UTF-8 byte budget <= MAX_CARD_BYTES (2048 B).
-    # Safe to trim card summary lists because `verify_study_card_live` always verifies ALL live DB anchors!
+    # Trim noisy lists (deliverables, methods_used, job_ids) BEFORE scientific `notes`,
+    # while keeping compact `input_refs` SHA fingerprints for cross-project matching!
     raw_bytes = _sign(unsigned)
-    while len(raw_bytes) > MAX_CARD_BYTES and unsigned.get("notes"):
-        trimmed = _trim_utf8_chars(str(unsigned["notes"]), len(raw_bytes) - MAX_CARD_BYTES)
-        if not trimmed or len(trimmed) >= len(str(unsigned["notes"])):
-            unsigned.pop("notes", None)
-        else:
-            unsigned["notes"] = trimmed
-        raw_bytes = _sign(unsigned)
     if len(raw_bytes) > MAX_CARD_BYTES:
         unsigned.pop("deliverables", None)
         unsigned["methods_used"] = list(unsigned.get("methods_used") or ())[:4]
@@ -258,19 +328,32 @@ def write_study_card(
     while len(raw_bytes) > MAX_CARD_BYTES and len(unsigned.get("job_ids") or ()) > 1:
         unsigned["job_ids"] = list(unsigned["job_ids"])[:-1]
         raw_bytes = _sign(unsigned)
-    while len(raw_bytes) > MAX_CARD_BYTES and len(unsigned.get("input_refs") or ()) > 2:
+    if len(raw_bytes) > MAX_CARD_BYTES and unsigned.get("methods_used"):
+        unsigned["methods_used"] = list(unsigned["methods_used"])[:2]
+        raw_bytes = _sign(unsigned)
+    if len(raw_bytes) > MAX_CARD_BYTES:
+        unsigned["job_ids"] = []
+        unsigned["methods_used"] = []
+        raw_bytes = _sign(unsigned)
+    while len(raw_bytes) > MAX_CARD_BYTES and len(unsigned.get("input_refs") or ()) > 4:
+        unsigned["input_refs"] = list(unsigned["input_refs"])[:-1]
+        raw_bytes = _sign(unsigned)
+    while len(raw_bytes) > MAX_CARD_BYTES and unsigned.get("notes"):
+        trimmed = _trim_utf8_chars(str(unsigned["notes"]), len(raw_bytes) - MAX_CARD_BYTES)
+        if not trimmed or len(trimmed) >= len(str(unsigned["notes"])):
+            unsigned.pop("notes", None)
+        else:
+            unsigned["notes"] = trimmed
+        raw_bytes = _sign(unsigned)
+    while len(raw_bytes) > MAX_CARD_BYTES and len(unsigned.get("input_refs") or ()) > 1:
         unsigned["input_refs"] = list(unsigned["input_refs"])[:-1]
         raw_bytes = _sign(unsigned)
     if len(raw_bytes) > MAX_CARD_BYTES:
-        unsigned["methods_used"] = []
-        unsigned["job_ids"] = []
-        unsigned["input_refs"] = list(unsigned.get("input_refs") or ())[:1]
-        raw_bytes = _sign(unsigned)
-    if len(raw_bytes) > MAX_CARD_BYTES:
-        try:
-            card_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+        if existing_ms is None or milestone_report:
+            try:
+                card_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         return None
 
     tmp = sdir / f".{run_id}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp"
@@ -336,11 +419,45 @@ def verify_study_card_live(card: Mapping[str, Any]) -> tuple[str, list[str], dic
         desc_runs = descendant_runs(ro_conn, src_run)
         # Validate at LIVE HEAD across source_run + all transitive descendants + recursive external origins!
         graph = collect_provenance_graph(src_store, src_arts, [src_run, *desc_runs], watermark_event_id=None)
+        local_snap_heads = {
+            str(rid_s): max(
+                (
+                    int(e["event_id"])
+                    for e in graph["all_evs"]
+                    if str(e.get("run_id") or "") == str(rid_s) and int(e.get("event_id") or 0) > 0
+                ),
+                default=0,
+            )
+            for rid_s in {src_run, *desc_runs, *(r for r in (graph.get("run_heads") or {}) if not str(r).startswith("ext:"))}
+        }
         brd = fold(graph["all_evs"], watermark_event_id=None, primary_run_id=src_run)
         r_src, r_ref, d_par, d_row = decode_retraction_graph(brd)
 
         check_edges: list[dict[str, Any]] = []
         seen_edges: set[tuple[str, str]] = set()
+        verified_arts: dict[tuple[str, str], tuple[Any, bool]] = {}
+
+        def _verify_anchor(orun: str, ref: str, *, force_full_sha: bool = False) -> Any:
+            key = (orun, ref)
+            cached = verified_arts.get(key)
+            if cached is not None and (cached[1] or not force_full_sha):
+                return cached[0]
+            art = src_arts.describe(ref, run_id=orun)
+            do_full = force_full_sha or art.bytes <= LARGE_BLOB_VERIFY_LIMIT
+            if do_full:
+                art = src_arts.verify(ref, run_id=orun)
+            else:
+                if not re.fullmatch(r"[0-9a-f]{64}", str(art.sha256 or "")):
+                    raise ValueError(f"large_blob_bad_sha:{ref}")
+                shard_dir = blobs_dir / art.sha256[:2]
+                if shard_dir.is_symlink():
+                    raise ValueError(f"large_blob_symlink_shard:{ref}")
+                bpath = shard_dir / art.sha256
+                st_b = os.lstat(bpath)
+                if not stat.S_ISREG(st_b.st_mode) or int(st_b.st_size) != int(art.bytes):
+                    raise ValueError(f"large_blob_stat_invalid:{ref}")
+            verified_arts[key] = (art, do_full)
+            return art
 
         def _add_edge(orun: str, ref: str) -> None:
             key = (orun, ref)
@@ -348,12 +465,12 @@ def verify_study_card_live(card: Mapping[str, Any]) -> tuple[str, list[str], dic
                 seen_edges.add(key)
                 check_edges.append({"origin_run": orun, "ref": ref})
 
-        # 1. Verify card-listed input refs (respecting ancestor origin_run on continuations)
+        # 1. Verify card-listed input refs (full SHA verify on every card anchor)
         for ent in card.get("input_refs") or ():
             if isinstance(ent, Mapping) and ent.get("ref"):
                 ref_i = str(ent["ref"])
                 orun_i = str(ent.get("origin_run") or src_run)
-                art_i = src_arts.verify(ref_i, run_id=orun_i)
+                art_i = _verify_anchor(orun_i, ref_i, force_full_sha=True)
                 if ent.get("sha256") and art_i.sha256 != str(ent["sha256"]):
                     return "UNASSESSED", [f"input_blob_tampered:{ref_i}"], {}
                 _add_edge(orun_i, ref_i)
@@ -366,39 +483,39 @@ def verify_study_card_live(card: Mapping[str, Any]) -> tuple[str, list[str], dic
                 ref_i = str(ep.get("ref") or ev.get("subject_id") or "").strip()
                 orun_i = str(ep.get("origin_run") or src_run).strip() or src_run
                 if ref_i:
-                    src_arts.verify(ref_i, run_id=orun_i)
+                    _verify_anchor(orun_i, ref_i)
                     _add_edge(orun_i, ref_i)
             elif ek == "job.reused":
                 outs = ep.get("outputs") if isinstance(ep.get("outputs"), Mapping) else {}
                 for ent in outs.values():
                     rref = str(ent.get("artifact_ref") or ent.get("ref") or "") if isinstance(ent, Mapping) else str(ent or "")
                     if rref:
-                        src_arts.verify(rref, run_id=src_run)
+                        _verify_anchor(src_run, rref)
                         _add_edge(src_run, rref)
                 if ep.get("ref"):
                     rref = str(ep["ref"])
                     if not ep.get("item_cache_job"):
-                        src_arts.verify(rref, run_id=src_run)
+                        _verify_anchor(src_run, rref)
                     _add_edge(src_run, rref)
             elif ek == "exec.completed":
                 for so in ep.get("sealed_outputs") or ():
                     if isinstance(so, Mapping) and so.get("ref"):
                         sref = str(so["ref"])
-                        src_arts.verify(sref, run_id=src_run)
+                        _verify_anchor(src_run, sref)
                         _add_edge(src_run, sref)
         for row in ro_conn.execute(
             "SELECT ref FROM artifacts WHERE run_id=? AND object_type='gx.local_input/1'",
             (src_run,),
         ).fetchall():
             lref = str(row["ref"])
-            src_arts.verify(lref, run_id=src_run)
+            _verify_anchor(src_run, lref)
             _add_edge(src_run, lref)
 
         # 3. Verify card-listed deliverables
         for dent in card.get("deliverables") or ():
             if isinstance(dent, Mapping) and dent.get("ref"):
                 dref = str(dent["ref"])
-                src_arts.verify(dref, run_id=src_run)
+                _verify_anchor(src_run, dref, force_full_sha=True)
                 _add_edge(src_run, dref)
 
         # 4. Verify live milestone.sealed events (never trust static card verdict/tier!)
@@ -407,7 +524,7 @@ def verify_study_card_live(card: Mapping[str, Any]) -> tuple[str, list[str], dic
             (src_run,),
         ).fetchall()
         live_ms_by_ref: dict[str, dict[str, Any]] = {}
-        latest_ms: dict[str, Any] | None = None
+        latest_ms_by_issue: dict[str, dict[str, Any]] = {}
         for mrow in live_ms_rows:
             mp = strict_json_loads(mrow["payload_json"], require_object=True)
             m_info = {
@@ -419,7 +536,7 @@ def verify_study_card_live(card: Mapping[str, Any]) -> tuple[str, list[str], dic
             }
             if m_info["report_ref"]:
                 live_ms_by_ref[m_info["report_ref"]] = m_info
-            latest_ms = m_info
+                latest_ms_by_issue[m_info["issue"]] = m_info
 
         ms_card = card.get("milestone")
         ms_live: dict[str, Any] = {}
@@ -427,18 +544,21 @@ def verify_study_card_live(card: Mapping[str, Any]) -> tuple[str, list[str], dic
             mref = str(ms_card["report_ref"])
             if mref not in live_ms_by_ref:
                 return "UNASSESSED", [f"milestone_event_missing:{mref}"], {}
-            src_arts.verify(mref, run_id=src_run)
+            _verify_anchor(src_run, mref, force_full_sha=True)
             _add_edge(src_run, mref)
-            eff_live = latest_ms or live_ms_by_ref[mref]
-            if eff_live["report_ref"] != mref:
-                src_arts.verify(eff_live["report_ref"], run_id=src_run)
-                _add_edge(src_run, eff_live["report_ref"])
+            card_issue = str(live_ms_by_ref[mref]["issue"])
+            eff_live = latest_ms_by_issue.get(card_issue, live_ms_by_ref[mref])
+            eff_report_run = src_run
+            eff_report_ref = str(eff_live["report_ref"])
+            if eff_report_ref != mref:
+                _verify_anchor(src_run, eff_report_ref, force_full_sha=True)
+                _add_edge(src_run, eff_report_ref)
             ms_live = {
                 "claim_verdict": eff_live.get("claim_verdict"),
                 "verification_tier": eff_live.get("verification_tier"),
-                "issue": eff_live.get("issue"),
+                "issue": card_issue,
             }
-            # Check descendant continuation runs for superseding milestones on the same issue
+            # Check descendant continuation runs for superseding milestones on the SAME issue (verify blob + R15!)
             for drun in desc_runs:
                 for drow_m in ro_conn.execute(
                     "SELECT payload_json FROM events WHERE run_id=? AND kind='milestone.sealed' ORDER BY event_id ASC",
@@ -446,10 +566,23 @@ def verify_study_card_live(card: Mapping[str, Any]) -> tuple[str, list[str], dic
                 ).fetchall():
                     dmp = strict_json_loads(drow_m["payload_json"], require_object=True)
                     d_issue = str(dmp.get("issue") or "default")
-                    if d_issue == ms_live.get("issue") or dmp.get("claim_verdict") in ("REFUTED", "INCONCLUSIVE", "NEGATIVE"):
+                    if d_issue == card_issue:
+                        dmref = str(dmp.get("report_ref") or "").strip()
+                        if not dmref:
+                            return "UNASSESSED", [f"descendant_milestone_missing_ref:{drun}"], {}
+                        _verify_anchor(drun, dmref, force_full_sha=True)
+                        _add_edge(drun, dmref)
+                        eff_report_run = drun
+                        eff_report_ref = dmref
                         ms_live["claim_verdict"] = dmp.get("claim_verdict")
                         ms_live["verification_tier"] = dmp.get("verification_tier")
                         ms_live["superseded_by_run"] = drun
+            # Regenerate published milestone notes live from the SHA-256 verified sealed report (never trust disk notes!).
+            try:
+                eff_ms_txt = src_arts.read_bytes(eff_report_ref, run_id=eff_report_run).decode("utf-8", errors="replace")
+            except Exception:
+                return "UNASSESSED", [f"milestone_report_unreadable:{eff_report_ref}"], {}
+            ms_live["verified_notes"] = _extract_compact_notes(None, milestone_report=eff_ms_txt, allow_workspace_notes=False)
         elif card.get("verification_status") == "published_milestone":
             return "UNASSESSED", ["milestone_status_without_event"], {}
 
@@ -474,12 +607,25 @@ def verify_study_card_live(card: Mapping[str, Any]) -> tuple[str, list[str], dic
             for cent in (comp.get("outputs") or {}).values():
                 if isinstance(cent, Mapping) and cent.get("artifact_ref"):
                     oref = str(cent["artifact_ref"])
-                    src_arts.verify(oref, run_id=src_run)
+                    _verify_anchor(src_run, oref)
                     _add_edge(src_run, oref)
 
         if not check_edges:
             return "UNASSESSED", ["no_verifiable_anchors"], {}
         rstat, reasons = resolve_retraction(check_edges, r_src, r_ref, d_par, derived_row_parents=d_row)
+        if rstat == "VALID":
+            # Recheck live descendants, local run heads & external heads before returning VALID!
+            if descendant_runs(ro_conn, src_run) != desc_runs:
+                return "UNASSESSED", ["concurrent_descendant_mutation"], {}
+            if has_concurrent_retraction(src_store, graph.get("run_heads") or {}):
+                return "UNASSESSED", ["concurrent_source_mutation"], {}
+            for rid_chk, prev_hd in local_snap_heads.items():
+                cur_row = ro_conn.execute(
+                    "SELECT COALESCE(MAX(event_id), 0) AS mx FROM events WHERE run_id=?",
+                    (rid_chk,),
+                ).fetchone()
+                if cur_row is None or int(cur_row["mx"]) != int(prev_hd):
+                    return "UNASSESSED", ["concurrent_source_mutation"], {}
         return rstat, reasons, ms_live
     except Exception as exc:
         return "UNASSESSED", [f"study_card_verify_error:{type(exc).__name__}"], {}
@@ -496,13 +642,14 @@ def safe_write_study_card(
     work_dir: Path | None = None,
     deliverables: Mapping[str, str] | None = None,
     milestone_report: str | None = None,
+    final_response: str | None = None,
     station_home: Path | str | None = None,
 ) -> Path | None:
     """Best-effort wrapper around `write_study_card` that never interrupts callers."""
     try:
         return write_study_card(
             store, artifacts, run_id, work_dir=work_dir, deliverables=deliverables,
-            milestone_report=milestone_report, station_home=station_home,
+            milestone_report=milestone_report, final_response=final_response, station_home=station_home,
         )
     except Exception:
         return None
@@ -573,17 +720,22 @@ def query_study_memory(
         if not srun or srun == current_run_id:
             continue
 
-        # Pre-rank relevance before opening source SQLite DB
+        # Pre-rank relevance before opening source SQLite DB (published milestones defer keyword matching until live verified_notes!)
         card_in_shas = {
             str(e.get("sha256") or ""): str(e.get("name") or "")
             for e in (card.get("input_refs") or ())
             if isinstance(e, Mapping) and e.get("sha256")
         }
         matched_inputs = [card_in_shas[s] for s in cur_shas if s in card_in_shas]
-        blob = json.dumps({k: card.get(k) for k in ("methods_used", "notes", "input_refs", "deliverables")}, ensure_ascii=False).lower()
-        q_hits = sum(1 for t in q_toks if t in blob)
-        if q_toks and not matched_inputs and q_hits == 0:
-            continue
+        is_pub_card = card.get("verification_status") == "published_milestone" or (
+            isinstance(card.get("milestone"), Mapping) and bool(card["milestone"].get("report_ref"))
+        )
+        q_hits = 0
+        if not is_pub_card:
+            blob = json.dumps({k: card.get(k) for k in ("methods_used", "notes", "input_refs", "deliverables")}, ensure_ascii=False).lower()
+            q_hits = sum(1 for t in q_toks if t in blob)
+            if q_toks and not matched_inputs and q_hits == 0:
+                continue
 
         st, _reasons, ms_live = verify_study_card_live(card)
         if st == "RETRACTED":
@@ -594,8 +746,21 @@ def query_study_memory(
             continue
 
         ver_status = "published_milestone" if ms_live else "unverified_prior_note"
+        clean_notes = str(ms_live.get("verified_notes") or "") if ms_live else _sanitize_notes(str(card.get("notes") or ""))
+        if is_pub_card or ms_live:
+            blob = json.dumps(
+                {
+                    "methods_used": card.get("methods_used"),
+                    "notes": clean_notes,
+                    "input_refs": card.get("input_refs"),
+                    "deliverables": card.get("deliverables"),
+                },
+                ensure_ascii=False,
+            ).lower()
+            q_hits = sum(1 for t in q_toks if t in blob)
+            if q_toks and not matched_inputs and q_hits == 0:
+                continue
         score = len(matched_inputs) * 50 + q_hits * 10 + (5 if ver_status == "published_milestone" else 0)
-        clean_notes = _sanitize_notes(str(card.get("notes") or ""))
         safe_card: dict[str, Any] = {
             "source_run": srun,
             "verification_status": ver_status,

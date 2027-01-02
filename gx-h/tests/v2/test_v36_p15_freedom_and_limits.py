@@ -286,7 +286,8 @@ class TestV36P15FreedomAndLimits(unittest.TestCase):
 
         # 5. Prompt freedom + schema budget + 0 semicolon-packed lines
         self.assertIn("Use native shell and editing freely", SYSTEM_PROMPT_LEAD)
-        self.assertIn("relevant validation supports the weighting", SYSTEM_PROMPT_LEAD)
+        self.assertNotIn("relevant validation supports the weighting", SYSTEM_PROMPT_LEAD)
+        self.assertIn("blind=True seats run in a CPU-only offline sandbox", SYSTEM_PROMPT_LEAD)
         lead_tools = resident_tool_schemas(blind=False)
         self.assertEqual(len(lead_tools), 7)
         self.assertLessEqual(len(json.dumps(lead_tools, ensure_ascii=False, separators=(",", ":")).encode("utf-8")), 4200)
